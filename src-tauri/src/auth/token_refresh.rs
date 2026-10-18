@@ -106,16 +106,22 @@ pub async fn ensure_chatgpt_tokens_fresh(account: &StoredAccount) -> Result<Stor
         return Ok(account.clone());
     }
     let _guard = lock_account_store().await?;
-    ensure_chatgpt_tokens_fresh_locked(&account.id).await
+    ensure_chatgpt_tokens_fresh_locked(&account.id, true).await
 }
 
 /// The caller holds the Switcher store lock throughout.
 pub(crate) async fn ensure_chatgpt_tokens_fresh_locked(
     account_id: &str,
+    allow_refresh: bool,
 ) -> Result<StoredAccount> {
     let (store, account) = load_account_reconciling_live_auth(account_id)?;
     check_refresh_attempt(&store, &account)?;
-    if chatgpt_tokens_need_refresh(&account) {
+    if !allow_refresh {
+        anyhow::ensure!(
+            !access_has_expired(&account),
+            "Access token expired. Select the account manually to renew it"
+        );
+    } else if chatgpt_tokens_need_refresh(&account) {
         return refresh_chatgpt_tokens_locked(store, account, DEFAULT_ISSUER).await;
     }
     Ok(account)
