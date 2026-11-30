@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import {
   AUTO_SWITCH_COOLDOWN_MS, AUTO_SWITCH_INTERVAL_MS, checkQuotaAutoSwitch,
-  type AutoSwitchPool, type ReadUsage, type SourceObservation,
+  type AutoSwitchPool, type ReadUsage, type AuthFailureObservation,
 } from "../lib/quotaAutoSwitch";
 
 export function useQuotaAutoSwitch(options: {
   enabled: boolean;
   pool: AutoSwitchPool;
+  observation: AuthFailureObservation;
   blocked: () => boolean;
   isEnabled: () => boolean;
   readUsage: ReadUsage;
@@ -26,7 +27,7 @@ export function useQuotaAutoSwitch(options: {
     if (!options.enabled || !isTauriRuntime()) return;
     let disposed = false;
     const pool = options.pool;
-    const observation: { current: SourceObservation | null } = { current: null };
+    const observation = options.observation;
     const active = () => !disposed && latest.current.pool === pool && latest.current.isEnabled();
     const cancelled = () => !active() || latest.current.blocked();
     const check = async () => {
@@ -84,7 +85,7 @@ export function useQuotaAutoSwitch(options: {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [options.enabled, options.pool]);
+  }, [options.enabled, options.pool, options.observation]);
 
   return { busy, inFlight, status };
 }

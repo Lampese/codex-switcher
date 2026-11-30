@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
-import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AutoSwitchPool, type SwitchOutcome } from "./lib/quotaAutoSwitch";
+import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AuthFailureObservation, type AutoSwitchPool, type SwitchOutcome } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
@@ -186,7 +186,10 @@ function matchesAccountSearch(
 
 function App() {
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
-  const autoSwitchPool = useMemo<AutoSwitchPool>(() => new Map(), [autoSwitchEnabled]);
+  const { pool: autoSwitchPool, observation: authFailureObservation } = useMemo(
+    (): { pool: AutoSwitchPool; observation: AuthFailureObservation } => ({ pool: new Map(), observation: { current: null } }),
+    [autoSwitchEnabled],
+  );
   const {
     accounts,
     loading,
@@ -208,7 +211,7 @@ function App() {
     cancelOAuthLogin,
     loadMaskedAccountIds,
     saveMaskedAccountIds,
-  } = useAccounts(isTauriRuntime() && autoSwitchEnabled ? autoSwitchPool : undefined);
+  } = useAccounts(isTauriRuntime() && autoSwitchEnabled ? autoSwitchPool : undefined, authFailureObservation);
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
@@ -908,6 +911,7 @@ function App() {
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
     pool: autoSwitchPool,
+    observation: authFailureObservation,
     isEnabled: () => autoSwitchEnabledRef.current,
     readUsage: pollUsage,
     blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
@@ -944,8 +948,9 @@ function App() {
         }
       }
       try {
-        await validate();
+        const beforeSwitch = await validate();
         if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
+        beforeSwitch?.();
         const outcome = await activate();
         return outcome.status === "committed"
           ? { switched: true, message: "Account switched automatically." }

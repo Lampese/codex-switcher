@@ -4,7 +4,9 @@ import {
   automaticUsageAccounts,
   checkQuotaAutoSwitch,
   createAccountUsageReader,
-  type SourceObservation,
+  type AuthFailureObservation,
+  applyAccountMetadata,
+  createAccountCatalogue,
   type SwitchOutcome,
   observeAccountUsage,
   type AutoSwitchPool,
@@ -49,6 +51,7 @@ function fixture(options: {
   reset?: boolean;
   cancel?: boolean;
   cancelDuringUsage?: string;
+  beforePreflight?: () => Promise<void>;
   fail?: boolean;
 } = {}) {
   const calls: string[] = [];
@@ -58,7 +61,7 @@ function fixture(options: {
   let now = 0;
   let cancelled = false;
   const pool: AutoSwitchPool = new Map();
-  const observation: { current: SourceObservation | null } = { current: null };
+  const observation: AuthFailureObservation = { current: null };
   const invoke = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
     calls.push(`${command}:${args?.accountId ?? ""}`);
     let value: unknown;
@@ -93,34 +96,41 @@ function fixture(options: {
         active_count: options.activeCount ?? options.processCount ?? (options.running ? 1 : 0),
       };
     } else if (command === "preflight_auto_switch") {
+      await options.beforePreflight?.();
       assert.equal(typeof args?.expectedSourceRevision, "string");
       assert.equal(typeof args?.expectedTargetRevision, "string");
     } else throw new Error(command);
     return value as T;
   };
+  const reader = createAccountUsageReader({
+    context: () => ({ pool, mounted: true, observation }),
+    resolveAccount: () => undefined,
+    removalVersion: () => 0,
+    started: () => {},
+    published: () => {},
+    discarded: () => {},
+    fromError: (_, error) => usage(null, null, { error: error instanceof Error ? error.message : String(error) }),
+    now: () => now,
+  });
+  const readCard = (id: string, data: UsageInfo) =>
+    reader(account(id), async <T>() => data as T, () => false, false);
   const run = () => checkQuotaAutoSwitch({
     invoke,
     pool, observation,
     active: () => !options.cancel && !cancelled,
-    readUsage: async (item, read, stopped, probe) => {
-      let observed: UsageInfo;
-      try { observed = await read<UsageInfo>("get_usage", { accountId: item.id }); }
-      catch (error) { observed = usage(null, null, { error: error instanceof Error ? error.message : String(error) }); }
-      if (stopped()) return null;
-      observeAccountUsage(pool, item, observed, now, probe);
-      return observed;
-    },
+    readUsage: reader,
     now: () => now,
     allowQuotaSwitch: options.allowQuotaSwitch,
     cancelled: () => !!options.cancel || cancelled,
     switchAccount: async (target, selection, reopen, _reason, validate) => {
-      await validate();
+      const ready = await validate();
+      ready?.();
       if (options.fail) throw new Error("Close failed");
       switched.push(`${selection.expectedActiveId}->${target.id}:${reopen}`);
       return { switched: true, message: "Switched" };
     },
   });
-  return { run, calls, switched, pool, setTime: (time: number) => { now = time; } };
+  return { run, calls, switched, pool, readCard, setTime: (time: number) => { now = time; } };
 }
 
 test("checks fresh quota, skips API keys and failed requests, selects next saved account", async () => {
@@ -185,6 +195,37 @@ test("access failures require independent checks a minute apart for the same log
   uncertain.setTime(120_000);
   assert.equal((await uncertain.run()).switched, false);
   assert.ok(!uncertain.calls.includes("check_codex_processes:"));
+});
+
+test("an intervening ordered card read clears the same revision's recoverable grace", async () => {
+  const failed = usage(null, null, { error: "API error: 401 Unauthorized" });
+  for (const intervening of [
+    usage(0),
+    usage(null, null, { error: "Refresh outcome is uncertain. Switcher paused retries for this saved login" }),
+    usage(0, 0, { credential_revision: "newly-observed-revision" }),
+  ]) {
+    const f = fixture({ quotas: { source: failed }, running: true });
+    assert.equal((await f.run()).switched, false);
+    f.setTime(30_000);
+    await f.readCard("source", intervening);
+    f.setTime(61_000);
+    assert.equal((await f.run()).switched, false);
+    assert.ok(!f.calls.includes("check_codex_processes:"));
+    f.setTime(121_000);
+    assert.equal((await f.run()).switched, true);
+  }
+});
+
+test("a recovered source during final preflight invalidates the confirmed grace", async () => {
+  const f = fixture({
+    quotas: { source: usage(null, null, { error: "API error: 401 Unauthorized" }) },
+    running: true,
+    beforePreflight: async () => { await f.readCard("source", usage(0)); },
+  });
+  assert.equal((await f.run()).switched, false);
+  f.setTime(61_000);
+  await assert.rejects(f.run(), /no longer confirmed/i);
+  assert.deepEqual(f.switched, []);
 });
 
 test("generic usage and storage errors leave the active account alone", async () => {
@@ -538,6 +579,7 @@ test("the shared usage reader rejects stale card/probe completions and enable ep
   const reader = createAccountUsageReader({
     context: () => ({ pool: enabledPool, mounted }),
     resolveAccount: id => id === item.id ? currentItem : other,
+    removalVersion: () => 0,
     started: () => {},
     published: (account, result) => { cards.set(account.id, result); },
     discarded: (account, _current, clear) => { if (clear) cards.delete(account.id); },
@@ -578,4 +620,54 @@ test("the shared usage reader rejects stale card/probe completions and enable ep
   assert.equal(await beforeDispose, null);
   assert.equal(cards.get(item.id), healthy);
   assert.equal(oldPool.get(item.id)?.status, "terminal");
+});
+
+test("a confirmed deletion drops a deferred usage read while hydration can publish", async () => {
+  const deleted = account("removed");
+  const hydrated = account("hydrating");
+  const nativeOnly = account("native-only");
+  const published: string[] = [];
+  const pool: AutoSwitchPool = new Map();
+  const catalogue = createAccountCatalogue();
+  catalogue.replace([deleted]);
+  const reader = createAccountUsageReader({
+    context: () => ({ pool, mounted: true }),
+    resolveAccount: catalogue.current,
+    removalVersion: catalogue.removalVersion,
+    started: () => {},
+    published: entry => published.push(entry.id),
+    discarded: () => {},
+    fromError: () => usage(null, null, { error: "offline" }),
+  });
+  let finish!: () => void;
+  const actual = reader(deleted, async <T>() => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" }) as T;
+  }, () => false, true);
+  catalogue.replace([]);
+  finish();
+  assert.equal(await actual, null);
+  assert.equal(pool.has(deleted.id), false);
+  assert.deepEqual(published, []);
+
+  const immediate = async <T>() => usage(0) as T;
+  assert.equal(await reader(deleted, immediate, () => false, true), null);
+  assert.ok(await reader(hydrated, immediate, () => false, false));
+  assert.ok(await reader(nativeOnly, immediate, () => false, true));
+  assert.deepEqual(published, [hydrated.id, nativeOnly.id]);
+});
+
+test("late account metadata cannot change a card for a renewed login", async () => {
+  const requested = { ...account("metadata"), plan_type: "team", subscription_expires_at: "old-expiry" };
+  const latest = { ...requested, credential_revision: "renewed", plan_type: "plus", subscription_expires_at: "new-expiry" };
+  let complete!: (metadata: AccountInfo) => void;
+  const response = new Promise<AccountInfo>(resolve => { complete = resolve; });
+  let visible = requested;
+  const apply = response.then(metadata => { visible = applyAccountMetadata(visible, requested, metadata); });
+  visible = latest;
+  complete({ ...requested, plan_type: "pro", subscription_expires_at: "stale-expiry" });
+  await apply;
+  assert.deepEqual(visible, latest);
+  assert.equal(applyAccountMetadata(visible, latest, { ...latest, plan_type: "pro" }).plan_type, "pro");
+  assert.equal(applyAccountMetadata(visible, latest, requested), visible);
 });

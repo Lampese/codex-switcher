@@ -35,9 +35,16 @@ type ExcludedAccount = {
 };
 
 export type AutoSwitchPool = Map<string, ExcludedAccount>;
-export type SourceObservation = { revision: string; firstAt: number };
+type SourceObservation = {
+  accountId: string;
+  credentialRevision: AccountInfo["credential_revision"];
+  liveRevision: string;
+  firstAt: number;
+};
+export type AuthFailureObservation = { current: SourceObservation | null };
 export type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
-export type ReadUsage = (account: AccountInfo, invoke: Invoke, cancelled: () => boolean, probe: boolean) => Promise<UsageInfo | null>;
+type UsageReading = { usage: UsageInfo; current: () => boolean };
+export type ReadUsage = (account: AccountInfo, invoke: Invoke, cancelled: () => boolean, probe: boolean) => Promise<UsageReading | null>;
 export type SwitchOutcome = { status: "committed" } | { status: "rejected" | "pending"; message: string };
 export type AutomaticSwitchSource = { account: AccountInfo; live_revision: string; terminal_auth_failure: boolean };
 export type AutoSwitchResult = { message: string; switched: boolean };
@@ -61,10 +68,10 @@ interface AutoSwitchDependencies {
     selection: AutoSwitchSelection,
     reopen: boolean,
     reason: SwitchReason,
-    validate: () => Promise<void>,
+    validate: () => Promise<void | (() => void)>,
   ) => Promise<AutoSwitchResult>;
   pool: AutoSwitchPool;
-  observation: { current: SourceObservation | null };
+  observation: AuthFailureObservation;
   readUsage: ReadUsage;
   now?: () => number;
   allowQuotaSwitch?: boolean;
@@ -114,9 +121,57 @@ export function observeAccountUsage(
   });
 }
 
+export function createAccountCatalogue() {
+  let accounts = new Map<string, AccountInfo>();
+  const removals = new Map<string, number>();
+  const remove = (id: string) => {
+    accounts.delete(id);
+    removals.set(id, (removals.get(id) ?? 0) + 1);
+  };
+  return {
+    current: (id: string) => accounts.get(id),
+    removalVersion: (id: string) => removals.get(id) ?? 0,
+    remove,
+    replace: (list: AccountInfo[]) => {
+      const next = new Map(list.map(account => [account.id, account]));
+      const removed: string[] = [];
+      for (const id of accounts.keys()) {
+        if (!next.has(id)) {
+          remove(id);
+          removed.push(id);
+        }
+      }
+      accounts = next;
+      return removed;
+    },
+  };
+}
+
+export function applyAccountMetadata<T extends AccountInfo>(account: T, requested: AccountInfo, metadata: AccountInfo): T {
+  return account.id === requested.id && metadata.id === requested.id
+    && account.credential_revision === requested.credential_revision
+    && metadata.credential_revision === requested.credential_revision
+    ? { ...account, plan_type: metadata.plan_type, subscription_expires_at: metadata.subscription_expires_at }
+    : account;
+}
+
+function resetOnSourceRecovery(
+  observation: AuthFailureObservation | undefined,
+  account: AccountInfo,
+  usage: UsageInfo,
+) {
+  const known = observation?.current;
+  if (observation && known?.accountId === account.id
+    && (known.credentialRevision !== (usage.credential_revision ?? account.credential_revision)
+      || accountUsageStatus(usage) !== "recoverable")) {
+    observation.current = null;
+  }
+}
+
 interface UsageReaderOptions {
-  context: () => { pool?: AutoSwitchPool; mounted: boolean };
+  context: () => { pool?: AutoSwitchPool; mounted: boolean; observation?: AuthFailureObservation };
   resolveAccount: (id: string) => AccountInfo | undefined;
+  removalVersion: (id: string) => number;
   fromError: (account: AccountInfo, error: unknown) => UsageInfo;
   started: (account: AccountInfo, current: () => boolean) => void;
   published: (account: AccountInfo, usage: UsageInfo, current: () => boolean) => void;
@@ -126,16 +181,19 @@ interface UsageReaderOptions {
 
 /** All usage reads for a card share this ordering, including automatic probes. */
 export function createAccountUsageReader({
-  context, resolveAccount, fromError, started, published, discarded,
+  context, resolveAccount, removalVersion, fromError, started, published, discarded,
   now = () => performance.now(),
 }: UsageReaderOptions): ReadUsage {
   let next = 0;
   const latest = new Map<string, number>();
   return async (account, invoke, cancelled, probe) => {
+    const version = removalVersion(account.id);
+    if (version && !resolveAccount(account.id)) return null;
     const request = ++next;
     latest.set(account.id, request);
-    const pool = context().pool;
-    const isLatest = () => latest.get(account.id) === request && context().mounted;
+    const { pool, observation } = context();
+    const isLatest = () => latest.get(account.id) === request && context().mounted
+      && removalVersion(account.id) === version;
     const canPublish = () => isLatest() && !cancelled() && context().pool === pool;
     if (!probe) started(account, canPublish);
     let usage: UsageInfo;
@@ -148,19 +206,28 @@ export function createAccountUsageReader({
       if (isLatest()) discarded(account, isLatest, false);
       return null;
     }
+    const displayed = resolveAccount(account.id);
+    if (displayed && displayed.credential_revision !== account.credential_revision && !probe) return null;
+    resetOnSourceRecovery(observation, account, usage);
     if (usage.credential_revision && usage.credential_revision !== account.credential_revision) {
       discarded(account, canPublish, true);
       return null;
     }
-    const displayed = resolveAccount(account.id);
+    const reading = { usage, current: () => {
+      const latestAccount = resolveAccount(account.id);
+      return canPublish() && (
+        latestAccount?.credential_revision === displayed?.credential_revision
+        || latestAccount?.credential_revision === account.credential_revision
+      );
+    } };
     if (displayed && displayed.credential_revision !== account.credential_revision) {
       // A fresh native snapshot may be ahead of the auth-file watcher. It can be
       // checked for an automatic switch, but cannot update the previous card.
-      return probe ? usage : null;
+      return reading;
     }
     if (pool) observeAccountUsage(pool, account, usage, now(), probe);
     published(account, usage, canPublish);
-    return usage;
+    return reading;
   };
 }
 
@@ -193,21 +260,28 @@ export async function checkQuotaAutoSwitch({
   if (cancelled()) return cancelledResult();
   const chatgpt = source?.account.auth_mode !== "api_key" ? source : null;
   const sourceUsage = chatgpt ? await readUsage(chatgpt.account, invoke, cancelled, true) : null;
-  const sourceStatus = chatgpt?.terminal_auth_failure ? "terminal" : accountUsageStatus(sourceUsage);
   if (cancelled()) return cancelledResult();
+  const sourceStatus = chatgpt?.terminal_auth_failure ? "terminal"
+    : accountUsageStatus(sourceUsage?.current() ? sourceUsage.usage : null);
 
-  let confirmedRecoverable = false;
+  let confirmedRecoverable: SourceObservation | null = null;
   if (chatgpt && sourceStatus === "recoverable") {
     const current = observation.current;
-    if (current?.revision === chatgpt.live_revision) {
-      confirmedRecoverable = now() - current.firstAt >= AUTH_FAILURE_GRACE_MS;
+    if (current?.liveRevision === chatgpt.live_revision
+      && current.credentialRevision === chatgpt.account.credential_revision) {
+      if (now() - current.firstAt >= AUTH_FAILURE_GRACE_MS) confirmedRecoverable = current;
     } else {
-      observation.current = { revision: chatgpt.live_revision, firstAt: now() };
+      observation.current = {
+        accountId: chatgpt.account.id,
+        credentialRevision: chatgpt.account.credential_revision,
+        liveRevision: chatgpt.live_revision,
+        firstAt: now(),
+      };
     }
   } else {
     observation.current = null;
   }
-  const authFailed = sourceStatus === "terminal" || confirmedRecoverable;
+  const authFailed = sourceStatus === "terminal" || confirmedRecoverable !== null;
   const shouldSwitch = !!chatgpt && (authFailed || (sourceStatus === "exhausted" && allowQuotaSwitch));
   const hasDueProbe = [...pool].some(([id, record]) =>
     id !== source?.account.id && record.retryAt <= now()
@@ -248,22 +322,30 @@ export async function checkQuotaAutoSwitch({
   for (const target of eligible) {
     if (cancelled()) return cancelledResult();
     if (!target.credential_revision) continue;
-    const status = accountUsageStatus(await readUsage(target, invoke, cancelled, true));
+    const reading = await readUsage(target, invoke, cancelled, true);
     if (cancelled()) return cancelledResult();
-    if (status !== "available") continue;
+    if (!reading?.current() || accountUsageStatus(reading.usage) !== "available") continue;
     const selection: AutoSwitchSelection = {
       accountId: target.id,
       expectedActiveId: chatgpt.account.id,
       expectedSourceRevision: chatgpt.live_revision,
       expectedTargetRevision: target.credential_revision,
     };
+    const requireConfirmedGrace = () => {
+      if (confirmedRecoverable && observation.current !== confirmedRecoverable) {
+        throw new Error("The active sign-in failure is no longer confirmed");
+      }
+    };
     const validateSource = async (isCancelled: () => boolean) => {
+      requireConfirmedGrace();
       const current = await readSource();
       if (!sameSource(current, chatgpt)) throw new Error("The active login changed");
-      const recheck = current.terminal_auth_failure ? "terminal"
-        : accountUsageStatus(await readUsage(current.account, invoke, isCancelled, false));
+      const usage = current.terminal_auth_failure ? null : await readUsage(current.account, invoke, isCancelled, false);
       if (isCancelled()) throw new Error("Auto-switch was cancelled");
       if (!sameSource(await readSource(), chatgpt)) throw new Error("The active login changed");
+      const recheck = current.terminal_auth_failure ? "terminal"
+        : accountUsageStatus(usage?.current() ? usage.usage : null);
+      requireConfirmedGrace();
       if (authFailed ? recheck !== "terminal" && !(confirmedRecoverable && recheck === "recoverable") : recheck !== "exhausted") {
         observation.current = null;
         throw new Error(authFailed ? "The active sign-in failure could not be confirmed" : "The active account's quota changed");
@@ -293,10 +375,21 @@ export async function checkQuotaAutoSwitch({
       // Check target usage first so source health and the native generations
       // are the last checks before the disruptive operation.
       const targetUsage = await readUsage(target, invoke, stopped, false);
-      if (accountUsageStatus(targetUsage) !== "available") throw new Error("The target account no longer has confirmed capacity");
+      const requireTarget = () => {
+        if (!targetUsage?.current() || accountUsageStatus(targetUsage.usage) !== "available") {
+          throw new Error("The target account no longer has confirmed capacity");
+        }
+      };
+      requireTarget();
       await validateSource(stopped);
       await invoke("preflight_auto_switch", selection);
-      if (stopped()) throw new Error("Auto-switch was cancelled");
+      const requireCurrent = () => {
+        if (stopped()) throw new Error("Auto-switch was cancelled");
+        requireConfirmedGrace();
+        requireTarget();
+      };
+      requireCurrent();
+      return requireCurrent;
     };
     const outcome = await switchAccount(target, selection, reopen, authFailed ? "auth" : "quota", validate);
     if (outcome.switched) observation.current = null;
@@ -311,7 +404,7 @@ export async function runAutomaticDesktopSwitch(options: {
   forceClose: boolean;
   autoResumeSessions: boolean;
   isAutoSwitchEnabled: () => boolean;
-  validate: () => Promise<void>;
+  validate: () => Promise<void | (() => void)>;
   invoke: Invoke;
   closeProcesses: (
     reopenDesktop: boolean,
@@ -345,8 +438,9 @@ export async function runAutomaticDesktopSwitch(options: {
       count = await invoke<number>("prepare_codex_session_recovery");
     }
     requireEnabled();
-    await validate();
+    const beforeClose = await validate();
     requireEnabled();
+    beforeClose?.();
     const closed = await closeProcesses(true, forceClose, true);
     token = closed?.reopenToken ?? null;
     if (!closed?.processInfo?.can_switch || closed.processInfo.blocked_reason) {
@@ -358,8 +452,9 @@ export async function runAutomaticDesktopSwitch(options: {
       return { switched: false, message };
     }
 
-    await validate();
+    const beforeSwitch = await validate();
     requireEnabled();
+    beforeSwitch?.();
     activation = "pending";
     const outcome = await switchAccount();
     activation = outcome.status;

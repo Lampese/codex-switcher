@@ -8,17 +8,23 @@ import type {
 } from "../types";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
 import {
-  automaticUsageAccounts, createAccountUsageReader,
-  type AutoSwitchPool, type ReadUsage,
+  applyAccountMetadata, automaticUsageAccounts, createAccountCatalogue, createAccountUsageReader,
+  type AuthFailureObservation, type AutoSwitchPool, type ReadUsage,
 } from "../lib/quotaAutoSwitch";
 
-export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
+export function useAccounts(
+  automaticUsagePool?: AutoSwitchPool,
+  authFailureObservation?: AuthFailureObservation,
+) {
   const [accounts, setAccounts] = useState<AccountWithUsage[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const accountsRef = useRef<AccountWithUsage[]>([]);
   const automaticUsagePoolRef = useRef(automaticUsagePool);
   automaticUsagePoolRef.current = automaticUsagePool;
+  const authFailureObservationRef = useRef(authFailureObservation);
+  authFailureObservationRef.current = automaticUsagePool ? authFailureObservation : undefined;
+  const [catalogue] = useState(createAccountCatalogue);
   const metadataRefreshInFlightRef = useRef(new Set<string>());
   const usageReader = useRef<ReadUsage | null>(null);
   const accountsLoadSequence = useRef(0);
@@ -85,7 +91,13 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
       setError(null);
       const accountList = await invokeBackend<AccountInfo[]>("list_accounts");
       if (sequence !== accountsLoadSequence.current || !mounted.current) return [];
-      
+      for (const removed of catalogue.replace(accountList)) automaticUsagePoolRef.current?.delete(removed);
+      const authFailure = authFailureObservationRef.current;
+      const source = authFailure?.current;
+      if (authFailure && source && catalogue.current(source.accountId)?.credential_revision !== source.credentialRevision) {
+        authFailure.current = null;
+      }
+
       if (preserveUsage) {
         // Preserve existing usage data when just updating account info
         setAccounts((prev) => {
@@ -111,51 +123,45 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
     } finally {
       if (sequence === accountsLoadSequence.current && mounted.current) setLoading(false);
     }
-  }, []);
+  }, [catalogue]);
 
   const refreshMetadata = useCallback(
     async (
       accountList?: AccountInfo[] | AccountWithUsage[]
     ) => {
       const list = accountList ?? accountsRef.current;
+      const metadataKey = (account: AccountInfo) => JSON.stringify([account.id, account.credential_revision]);
       const dueAccounts = list.filter(
-        (account) => !metadataRefreshInFlightRef.current.has(account.id)
+        account => !metadataRefreshInFlightRef.current.has(metadataKey(account))
       );
 
       // Mark attempts before starting requests so overlapping refresh cycles
       // cannot issue duplicate metadata calls for the same account.
       dueAccounts.forEach((account) => {
-        metadataRefreshInFlightRef.current.add(account.id);
+        metadataRefreshInFlightRef.current.add(metadataKey(account));
       });
 
       await runWithConcurrency(
         dueAccounts,
         async (account) => {
           try {
+            const removed = catalogue.removalVersion(account.id);
             const metadata = await invokeBackend<AccountInfo>("refresh_account_metadata", {
               accountId: account.id,
             });
-            setAccounts((prev) =>
-              prev.map((item) =>
-                item.id === account.id
-                  ? {
-                      ...item,
-                      plan_type: metadata.plan_type,
-                      subscription_expires_at: metadata.subscription_expires_at,
-                    }
-                  : item
-              )
-            );
+            if (!mounted.current || removed !== catalogue.removalVersion(account.id)) return;
+            setAccounts(prev => removed === catalogue.removalVersion(account.id)
+              ? prev.map(item => applyAccountMetadata(item, account, metadata)) : prev);
           } catch (err) {
             console.warn("Failed to refresh account metadata:", err);
           } finally {
-            metadataRefreshInFlightRef.current.delete(account.id);
+            metadataRefreshInFlightRef.current.delete(metadataKey(account));
           }
         },
         maxConcurrentUsageRequests
       );
     },
-    [maxConcurrentUsageRequests, runWithConcurrency]
+    [catalogue, maxConcurrentUsageRequests, runWithConcurrency]
   );
 
   if (!usageReader.current) {
@@ -169,8 +175,12 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
           ? { ...item, ...changes } : item));
     };
     usageReader.current = createAccountUsageReader({
-      context: () => ({ pool: automaticUsagePoolRef.current, mounted: mounted.current }),
-      resolveAccount: id => accountsRef.current.find(account => account.id === id),
+      context: () => ({
+        pool: automaticUsagePoolRef.current, observation: authFailureObservationRef.current,
+        mounted: mounted.current,
+      }),
+      resolveAccount: catalogue.current,
+      removalVersion: catalogue.removalVersion,
       fromError: (account, error) => buildUsageError(
         account.id, error instanceof Error ? error.message : String(error), account.plan_type,
       ),
@@ -204,10 +214,10 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
     const account = accountsRef.current.find(item => item.id === accountId);
     if (!account) throw new Error("Account no longer exists");
     const metadataPromise = options?.refreshMetadata ? refreshMetadata([account]) : Promise.resolve();
-    const usage = await pollUsage(account, invokeBackend, () => false, false);
+    const reading = await pollUsage(account, invokeBackend, () => false, false);
     await metadataPromise;
-    if (!usage) throw new Error("A newer usage check replaced this result");
-    return usage;
+    if (!reading?.current()) throw new Error("A newer usage check replaced this result");
+    return reading.usage;
   }, [pollUsage, refreshMetadata]);
 
   const warmupAccount = useCallback(async (accountId: string, passive = false) => {
@@ -240,6 +250,10 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
     async (accountId: string) => {
       try {
         await invokeBackend("delete_account", { accountId });
+        catalogue.remove(accountId);
+        automaticUsagePoolRef.current?.delete(accountId);
+        const authFailure = authFailureObservationRef.current;
+        if (authFailure?.current?.accountId === accountId) authFailure.current = null;
         // Account activation can change while deletion is in flight. Re-read
         // backend metadata without discarding the latest cached usage.
         await loadAccounts(true);
@@ -247,7 +261,7 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
         throw err;
       }
     },
-    [loadAccounts]
+    [catalogue, loadAccounts]
   );
 
   const renameAccount = useCallback(
