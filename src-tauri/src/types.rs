@@ -323,7 +323,6 @@ pub enum AuthData {
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatGptIdTokenClaims {
-    pub subject: Option<String>,
     pub email: Option<String>,
     pub user_id: Option<String>,
     pub subject: Option<String>,
@@ -339,7 +338,6 @@ pub fn parse_chatgpt_id_token_claims(id_token: &str) -> ChatGptIdTokenClaims {
     let auth_claims = json.get("https://api.openai.com/auth");
 
     ChatGptIdTokenClaims {
-        subject: json.get("sub").and_then(|v| v.as_str()).map(String::from),
         email: json.get("email").and_then(|v| v.as_str()).map(String::from),
         user_id: auth_claims
             .and_then(|auth| auth.get("chatgpt_user_id"))

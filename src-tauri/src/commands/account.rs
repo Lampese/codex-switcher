@@ -6,7 +6,7 @@ use crate::auth::{
     check_refresh_attempt, check_slim_refresh_token_available,
     create_chatgpt_account_from_refresh_token, ensure_auth_consumers_stopped,
     finish_pending_auth_write, get_active_account, get_codex_auth_file, import_from_auth_json,
-    import_from_auth_json_contents, live_auth_generation, live_auth_matches_account, live_auth_owner, load_accounts,
+    import_from_auth_json_contents, live_auth_generation, live_auth_owner, load_accounts,
     lock_account_store, lock_codex_auth, read_auth_file, read_current_auth,
     reconcile_saved_account, reconcile_saved_account_for_switch, refresh_fingerprint,
     refresh_switch_target, remove_account, save_accounts, stage_auth_write, validate_saved_auth,
@@ -104,14 +104,14 @@ pub async fn get_active_account_info() -> Result<Option<AccountInfo>, String> {
 /// switching must not act on a saved account that is not the live login.
 #[tauri::command]
 pub async fn get_live_active_account_info() -> Result<Option<AccountInfo>, String> {
-    let live = read_current_auth().map_err(|e| e.to_string())?;
-    let active = get_active_account().map_err(|e| e.to_string())?;
-    match (active, live) {
-        (Some(active), Some(live)) if live_auth_matches_account(&active, &live) => {
-            Ok(Some(AccountInfo::from_stored(&active, Some(&active.id))))
-        }
-        _ => Ok(None),
+    let store = load_accounts().map_err(|e| e.to_string())?;
+    if store.pending_auth_write.is_some() {
+        return Ok(None);
     }
+    let active = active_account_for_store(&store).map_err(|e| e.to_string())?;
+    Ok(active
+        .filter(|account| store.active_account_id.as_deref() == Some(account.id.as_str()))
+        .map(|account| AccountInfo::from_stored(&account, Some(&account.id))))
 }
 
 /// Add an account from an auth.json file
@@ -206,14 +206,13 @@ async fn switch_saved_account(
     check_file_auth_storage(&path)?;
     let live = read_auth_file(&path)?;
     if let Some(source_id) = expected_active_id {
-        let source = store
-            .accounts
-            .iter()
-            .find(|account| account.id == source_id);
+        let owner = live
+            .as_ref()
+            .map(|auth| live_auth_owner(store, auth))
+            .transpose()?
+            .flatten();
         anyhow::ensure!(
-            source
-                .zip(live.as_ref())
-                .is_some_and(|(source, live)| live_auth_matches_account(source, live)),
+            owner.is_some_and(|source| source.id == source_id),
             "Codex is signed in to a different account; automatic switch cancelled"
         );
         ensure_auth_consumers_stopped()?;
@@ -857,12 +856,9 @@ pub async fn set_masked_account_ids(ids: Vec<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod active_account_repair_tests {
-    use super::{
-        get_live_active_account_info, live_auth_matches_account, switch_account_by_id,
-        switch_account_if_current,
-    };
-    use crate::auth::AUTH_OPERATION_LOCK;
+    use super::{get_live_active_account_info, switch_account_by_id, switch_account_if_current};
     use crate::auth::{get_codex_auth_file, load_accounts, read_current_auth, save_accounts};
+    use crate::auth::{live_auth_matches_account, AUTH_OPERATION_LOCK};
     use crate::types::{AccountsStore, AuthData, StoredAccount};
 
     #[tokio::test(flavor = "current_thread")]
@@ -1054,6 +1050,38 @@ mod active_account_repair_tests {
             .await
             .unwrap();
         assert_eq!(load_accounts().unwrap().active_account_id, Some(target.id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn automatic_switch_leaves_a_pending_manual_change_alone() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let source = StoredAccount::new_api_key("Source".into(), "sk-source".into());
+        let target = StoredAccount::new_api_key("Target".into(), "sk-target".into());
+        let mut store = AccountsStore {
+            active_account_id: Some(source.id.clone()),
+            accounts: vec![source.clone(), target.clone()],
+            ..Default::default()
+        };
+        crate::auth::switch_to_account(&source).unwrap();
+        let path = get_codex_auth_file().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let generation =
+            crate::auth::live_auth_generation(read_current_auth().unwrap().as_ref()).unwrap();
+        crate::auth::stage_auth_write(&mut store, &target.id, &path, generation, true).unwrap();
+        assert!(get_live_active_account_info().await.unwrap().is_none());
+        assert!(switch_account_if_current(target.id.clone(), source.id)
+            .await
+            .unwrap_err()
+            .contains("pending"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            load_accounts()
+                .unwrap()
+                .pending_auth_write
+                .unwrap()
+                .account_id,
+            target.id
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

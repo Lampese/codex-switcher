@@ -103,7 +103,7 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
 
     #[cfg(target_os = "macos")]
     {
-        let names = super::read_unix_process_names();
+        let names = super::read_unix_process_names().map_err(|e| e.to_string())?;
         for &pid in pids {
             let output = super::Command::new("ps")
                 .args(["-p", &pid.to_string(), "-o", "command="])

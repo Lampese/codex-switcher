@@ -236,7 +236,7 @@ async fn relogin_rejects_wrong_workspace_missing_account_and_cancelled_result() 
     // Cancellation must remain reachable after complete_login takes the receiver,
     // including when the OAuth result is waiting for another auth operation.
     relogin_result(&old, account("renew"));
-    let guard = AUTH_OPERATION_LOCK.lock().await;
+    let guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
     let completion = complete_login();
     tokio::pin!(completion);
     tokio::select! {

@@ -6,8 +6,9 @@ use tokio::sync::oneshot;
 
 use crate::auth::oauth_server::{start_oauth_login, wait_for_oauth_login, OAuthLoginResult};
 use crate::auth::{
-    add_account, load_accounts, read_current_auth, save_accounts, switch_to_account,
-    lock_account_store,
+    add_account, finish_pending_auth_write, get_codex_auth_file, live_auth_generation,
+    live_auth_owner, load_accounts, lock_account_store, read_current_auth, save_accounts,
+    stage_auth_write,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AuthData, AuthDotJson, OAuthLoginInfo,
@@ -40,9 +41,10 @@ pub async fn start_login(
         if !matches!(account.auth_data, AuthData::ChatGPT { .. }) {
             return Err("Only ChatGPT accounts support re-login".into());
         }
-        if store.active_account_id.as_ref() == Some(id) {
+        let live = read_current_auth().map_err(|e| e.to_string())?;
+        if relogin_is_active(&store, id, live.as_ref())? {
             ensure_active_relogin_safe()?;
-            ensure_live_auth_is_not_another_login(account)?;
+            ensure_live_auth_is_not_another_login(account, live.as_ref())?;
         }
     }
 
@@ -69,13 +71,14 @@ fn ensure_active_relogin_safe() -> Result<(), String> {
 
 /// Codex may be signed in to an account Switcher does not know about. Renewing
 /// the active account rewrites auth.json, so never replace such a login.
-fn ensure_live_auth_is_not_another_login(account: &StoredAccount) -> Result<(), String> {
-    let live = read_current_auth()
-        .map_err(|e| format!("Could not read Codex auth; saved account was not changed: {e}"))?;
+fn ensure_live_auth_is_not_another_login(
+    account: &StoredAccount,
+    live: Option<&AuthDotJson>,
+) -> Result<(), String> {
     match live {
         Some(live)
-            if !crate::auth::live_auth_matches_account(account, &live)
-                || has_different_subject(account, &live) => Err(
+            if !crate::auth::live_auth_matches_account(account, live)
+                || has_different_subject(account, live) => Err(
             "Codex is signed in to a different account. Switch to another account in Switcher first, then re-login to this one."
                 .into(),
         ),
@@ -134,6 +137,23 @@ fn validate_relogin_identity(old: &StoredAccount, new: &StoredAccount) -> Result
     Ok(())
 }
 
+fn relogin_is_active(
+    store: &crate::types::AccountsStore,
+    id: &str,
+    live: Option<&AuthDotJson>,
+) -> Result<bool, String> {
+    let selected = store.active_account_id.as_deref() == Some(id);
+    let owner = live
+        .map(|auth| live_auth_owner(store, auth))
+        .transpose()
+        .map_err(|_| "Codex is signed in to a different account or the login is ambiguous")?
+        .flatten();
+    if selected && owner.is_some_and(|a| a.id != id) {
+        return Err("Codex is signed in to a different account".into());
+    }
+    Ok(selected || owner.is_some_and(|a| a.id == id))
+}
+
 fn save_relogin(id: &str, new: StoredAccount) -> Result<StoredAccount, String> {
     save_relogin_with_check(id, new, ensure_active_relogin_safe)
 }
@@ -144,7 +164,12 @@ fn save_relogin_with_check(
     check_active: impl FnOnce() -> Result<(), String>,
 ) -> Result<StoredAccount, String> {
     let mut store = load_accounts().map_err(|e| e.to_string())?;
-    let active = store.active_account_id.as_deref() == Some(id);
+    if store.pending_auth_write.is_some() {
+        return Err("Finish the pending account change before re-logging in".into());
+    }
+    let live = read_current_auth()
+        .map_err(|e| format!("Could not read Codex auth; saved account was not changed: {e}"))?;
+    let active = relogin_is_active(&store, id, live.as_ref())?;
     let account = store
         .accounts
         .iter_mut()
@@ -153,27 +178,24 @@ fn save_relogin_with_check(
     validate_relogin_identity(account, &new)?;
     if active {
         check_active()?;
-        ensure_live_auth_is_not_another_login(account)?;
+        ensure_live_auth_is_not_another_login(account, live.as_ref())?;
     }
+    account.codex_login = new.codex_login;
+    account.codex_auth_mode = new.codex_auth_mode;
+    account.auth_last_refresh = new.auth_last_refresh;
     account.auth_data = new.auth_data;
     account.email = new.email;
     account.plan_type = new.plan_type;
     account.subscription_expires_at = new.subscription_expires_at;
     let updated = account.clone();
     if active {
-        // Live auth is the source of truth during reconciliation. Write it first
-        // so an I/O failure cannot later replace renewed tokens with stale ones.
-        switch_to_account(&updated).map_err(|e| {
-            format!("Could not update Codex auth; saved account was not changed: {e}")
-        })?;
+        let path = get_codex_auth_file().map_err(|e| e.to_string())?;
+        let generation = live_auth_generation(live.as_ref()).map_err(|e| e.to_string())?;
+        stage_auth_write(&mut store, id, &path, generation, true).map_err(|e| e.to_string())?;
+        finish_pending_auth_write(&mut store).map_err(|e| format!("{e:#}"))?;
+    } else {
+        save_accounts(&store).map_err(|e| e.to_string())?;
     }
-    save_accounts(&store).map_err(|e| {
-        if active {
-            format!("Codex login renewed, but saving the account failed: {e}. Refresh usage to sync it again.")
-        } else {
-            e.to_string()
-        }
-    })?;
     Ok(updated)
 }
 
@@ -202,6 +224,9 @@ pub(crate) async fn complete_login_queued(
     let result = async {
         let account = wait_for_oauth_login(rx).await.map_err(|e| e.to_string())?;
         let _queued = queue.lock().await;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("OAuth login cancelled".into());
+        }
         let _auth_guard = lock_account_store().await.map_err(|e| e.to_string())?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("OAuth login cancelled".into());
