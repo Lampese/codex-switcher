@@ -10,6 +10,8 @@ pub mod usage;
 pub mod window;
 #[cfg(any(windows, test))]
 mod windows_cli;
+#[cfg(windows)]
+mod windows_native;
 
 pub use account::*;
 pub use account_stats::*;

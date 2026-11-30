@@ -88,7 +88,7 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
                 let target = if path.to_ascii_lowercase().contains("\\windowsapps\\") {
                     // Packaged apps require their exact registered identity, not
                     // whichever Codex happens to be first in the Start menu.
-                    windows_app_id(&path).map(DesktopTarget::WindowsAppId)
+                    windows_app_id(process.process_id, &path).map(DesktopTarget::WindowsAppId)
                 } else {
                     let executable = std::path::Path::new(&path);
                     let has_desktop_resources = executable.parent().is_some_and(|parent| {
@@ -170,7 +170,14 @@ fn windows_desktop_executable(process: &super::WindowsCodexProcess) -> Option<St
 }
 
 #[cfg(windows)]
-fn windows_app_id(executable: &str) -> Option<String> {
+fn windows_app_id(process_id: u32, executable: &str) -> Option<String> {
+    super::super::windows_native::process_app_user_model_id(process_id, executable)
+        .filter(|id| valid_windows_app_id(id))
+        .or_else(|| windows_app_id_with_powershell(executable))
+}
+
+#[cfg(windows)]
+fn windows_app_id_with_powershell(executable: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     // Resolve the manifest application whose executable matches this process.
     // Passing the path via the environment avoids interpreting it as PowerShell.
@@ -316,14 +323,24 @@ fn launch_desktop(target: &DesktopTarget) -> bool {
         }
         #[cfg(windows)]
         DesktopTarget::WindowsAppId(id) => {
+            use super::super::windows_native::{shell_open, ShellOpen};
             use std::os::windows::process::CommandExt;
-            valid_windows_app_id(id) && super::command_succeeds(
-                super::Command::new("powershell.exe")
-                    .creation_flags(super::CREATE_NO_WINDOW)
-                    .args(["-NoProfile", "-NonInteractive", "-Command",
-                        "$ErrorActionPreference = 'Stop'; Start-Process ('shell:AppsFolder\\' + $env:CODEX_SWITCHER_REOPEN_APP_ID)"])
-                    .env("CODEX_SWITCHER_REOPEN_APP_ID", id),
-            )
+            if !valid_windows_app_id(id) {
+                return false;
+            }
+            match shell_open(&format!("shell:AppsFolder\\{id}")) {
+                ShellOpen::Opened => true,
+                // A late activation may still open Codex, so never start a second
+                // one; the wait for the desktop process decides the outcome.
+                ShellOpen::TimedOut => true,
+                ShellOpen::Failed => super::command_succeeds(
+                    super::Command::new("powershell.exe")
+                        .creation_flags(super::CREATE_NO_WINDOW)
+                        .args(["-NoProfile", "-NonInteractive", "-Command",
+                            "$ErrorActionPreference = 'Stop'; Start-Process ('shell:AppsFolder\\' + $env:CODEX_SWITCHER_REOPEN_APP_ID)"])
+                        .env("CODEX_SWITCHER_REOPEN_APP_ID", id),
+                ),
+            }
         }
         #[allow(unreachable_patterns)]
         _ => false,

@@ -667,9 +667,39 @@ fn select_windows_ide_codex_helper_pids(processes: &[WindowsCodexProcess]) -> Ve
 
 #[cfg(windows)]
 fn read_windows_codex_processes() -> anyhow::Result<Vec<WindowsCodexProcess>> {
+    match read_windows_codex_processes_native() {
+        Some(processes) => Ok(processes),
+        None => read_windows_codex_processes_with_powershell(),
+    }
+}
+
+// The badge polls this every few seconds, so avoid starting hidden PowerShell for it.
+// `None` (an unreadable process or an incomplete walk) leaves the decision to WMI,
+// so the native query never returns a partial list.
+#[cfg(windows)]
+fn read_windows_codex_processes_native() -> Option<Vec<WindowsCodexProcess>> {
+    let processes = super::windows_native::processes_named(&["Codex.exe", "ChatGPT.exe"]).ok()?;
+    Some(
+        processes
+            .into_iter()
+            .map(|process| WindowsCodexProcess {
+                name: process.name,
+                process_id: process.process_id,
+                parent_process_id: process.parent_process_id,
+                command_line: process.command_line,
+                executable_path: process.executable_path,
+                main_window_title: process.main_window_title,
+            })
+            .collect(),
+    )
+}
+
+// Fallback for read_windows_codex_processes_native.
+#[cfg(windows)]
+fn read_windows_codex_processes_with_powershell() -> anyhow::Result<Vec<WindowsCodexProcess>> {
     // tasklist counts every Electron helper (`--type=gpu-process`, crashpad, renderer, etc.),
-    // which inflates the badge and incorrectly blocks switching. Use PowerShell so we can inspect
-    // the command line and only count live top-level app instances.
+    // which inflates the badge and incorrectly blocks switching. Both queries read the command
+    // line so only live top-level app instances are counted.
     const POWERSHELL_SCRIPT: &str = r#"
 $windowTitles = @{}
 Get-Process -Name Codex,ChatGPT -ErrorAction SilentlyContinue | ForEach-Object {
@@ -1562,4 +1592,63 @@ fn is_windows_codex_shortcut_name(file_name: &str) -> bool {
         || shortcut_name.starts_with("codex ")
         || shortcut_name.contains("openai codex")
         || (shortcut_name.contains("openai") && shortcut_name.contains("codex"))
+}
+
+#[cfg(all(test, windows))]
+mod native_parity_tests {
+    use super::{
+        classify_windows_codex_processes, read_windows_codex_processes_native,
+        read_windows_codex_processes_with_powershell, select_windows_ide_codex_helper_pids,
+        WindowsCodexProcess,
+    };
+
+    fn fields(
+        processes: &[WindowsCodexProcess],
+    ) -> Vec<(u32, u32, String, String, String, String)> {
+        let mut fields: Vec<_> = processes
+            .iter()
+            .map(|process| {
+                (
+                    process.process_id,
+                    process.parent_process_id,
+                    process.name.to_ascii_lowercase(),
+                    process.command_line.clone(),
+                    process.executable_path.to_ascii_lowercase(),
+                    process.main_window_title.clone(),
+                )
+            })
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    // Run with the Codex desktop app open and idle:
+    // cargo test native_process_query_matches_powershell -- --ignored
+    #[test]
+    #[ignore = "reads the live process list; run manually on Windows"]
+    fn native_process_query_matches_powershell() {
+        // Helpers and window titles can change between the two queries, so retry
+        // a few times before calling a difference real.
+        let mut last = None;
+        for _ in 0..3 {
+            let native = read_windows_codex_processes_native().expect("native query fell back");
+            let powershell = read_windows_codex_processes_with_powershell().unwrap();
+            let same = fields(&native) == fields(&powershell)
+                && classify_windows_codex_processes(&native)
+                    == classify_windows_codex_processes(&powershell)
+                && select_windows_ide_codex_helper_pids(&native)
+                    == select_windows_ide_codex_helper_pids(&powershell);
+            if same {
+                let (active, _) = classify_windows_codex_processes(&native);
+                assert!(
+                    !active.is_empty(),
+                    "no active Codex window found; open the Codex desktop app first"
+                );
+                return;
+            }
+            last = Some((fields(&native), fields(&powershell)));
+        }
+        let (native, powershell) = last.unwrap();
+        assert_eq!(native, powershell, "native and PowerShell queries differ");
+    }
 }
