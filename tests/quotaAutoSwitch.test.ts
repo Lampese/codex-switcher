@@ -3,6 +3,9 @@ import test from "node:test";
 import {
   automaticUsageAccounts,
   checkQuotaAutoSwitch,
+  createAccountUsageReader,
+  type SourceObservation,
+  type SwitchOutcome,
   observeAccountUsage,
   type AutoSwitchPool,
   quotaState,
@@ -12,7 +15,11 @@ import {
 import type { RecoveryProgress, RecoveryState } from "../src/lib/sessionRecovery.ts";
 import type { AccountInfo, CodexProcessInfo, UsageInfo } from "../src/types/index.ts";
 
-const account = (id: string, api = false) => ({ id, auth_mode: api ? "api_key" : "chat_g_p_t" } as AccountInfo);
+const account = (id: string, api = false) => ({
+  id, auth_mode: api ? "api_key" : "chat_g_p_t",
+  credential_revision: api ? null : `revision-${id}`,
+  last_used_at: null,
+} as AccountInfo);
 const usage = (primary: number | null, secondary: number | null = 0, extra = {}) => ({
   primary_used_percent: primary, secondary_used_percent: secondary, error: null, ...extra,
 } as UsageInfo);
@@ -28,7 +35,7 @@ function fixture(options: {
   quotas?: Record<string, UsageInfo>;
   sourceUsage?: (index: number) => UsageInfo;
   usageErrors?: Record<string, string | Error>;
-  activeId?: string;
+  activeId?: string | null;
   candidateLastUsedAt?: string;
   allowQuotaSwitch?: boolean;
   running?: boolean;
@@ -37,6 +44,8 @@ function fixture(options: {
   activeCount?: number;
   unsupported?: boolean;
   changed?: boolean;
+  generationChanged?: boolean;
+  processBlocker?: string;
   reset?: boolean;
   cancel?: boolean;
   cancelDuringUsage?: string;
@@ -49,11 +58,18 @@ function fixture(options: {
   let now = 0;
   let cancelled = false;
   const pool: AutoSwitchPool = new Map();
+  const observation: { current: SourceObservation | null } = { current: null };
   const invoke = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
     calls.push(`${command}:${args?.accountId ?? ""}`);
     let value: unknown;
-    const activeId = options.activeId ?? "source";
-    if (command === "get_active_account_info") value = account(options.changed && activeReads++ > 0 ? "other" : activeId);
+    const activeId = options.activeId === undefined ? "source" : options.activeId;
+    if (command === "get_auto_switch_source") {
+      const read = activeReads++;
+      const id = options.changed && read > 0 ? "other" : activeId;
+      value = id && { account: account(id, id === "api"), terminal_auth_failure: false,
+        live_revision: options.generationChanged && read > 0 ? "different-live" : `live-${id}`,
+      };
+    }
     else if (command === "list_accounts") {
       value = [account("before"), account("source"), account("api", true), account("bad"), {
         ...account("next"),
@@ -69,35 +85,49 @@ function fixture(options: {
         (id === activeId ? usage(options.reset && sourceReads++ > 0 ? 0 : 100) : usage(0));
     } else if (command === "check_codex_processes") {
       const count = options.processCount ?? (options.running ? 1 : 0);
-      value = { count, can_switch: count === 0 };
+      value = { count, can_switch: count === 0 && !options.processBlocker, blocked_reason: options.processBlocker ?? null };
     } else if (command === "get_codex_reopen_info") {
       value = {
         supported: !options.unsupported,
         desktop_count: options.desktopCount ?? (options.unsupported ? 0 : 1),
-        ...(options.activeCount !== undefined ? { active_count: options.activeCount } : {}),
+        active_count: options.activeCount ?? options.processCount ?? (options.running ? 1 : 0),
       };
+    } else if (command === "preflight_auto_switch") {
+      assert.equal(typeof args?.expectedSourceRevision, "string");
+      assert.equal(typeof args?.expectedTargetRevision, "string");
     } else throw new Error(command);
     return value as T;
   };
   const run = () => checkQuotaAutoSwitch({
     invoke,
-    pool,
+    pool, observation,
+    active: () => !options.cancel && !cancelled,
+    readUsage: async (item, read, stopped, probe) => {
+      let observed: UsageInfo;
+      try { observed = await read<UsageInfo>("get_usage", { accountId: item.id }); }
+      catch (error) { observed = usage(null, null, { error: error instanceof Error ? error.message : String(error) }); }
+      if (stopped()) return null;
+      observeAccountUsage(pool, item, observed, now, probe);
+      return observed;
+    },
     now: () => now,
     allowQuotaSwitch: options.allowQuotaSwitch,
     cancelled: () => !!options.cancel || cancelled,
-    switchAccount: async (target, source, reopen) => {
+    switchAccount: async (target, selection, reopen, _reason, validate) => {
+      await validate();
       if (options.fail) throw new Error("Close failed");
-      switched.push(`${source}->${target.id}:${reopen}`);
+      switched.push(`${selection.expectedActiveId}->${target.id}:${reopen}`);
+      return { switched: true, message: "Switched" };
     },
   });
-  return { run, calls, switched, setTime: (time: number) => { now = time; } };
+  return { run, calls, switched, pool, setTime: (time: number) => { now = time; } };
 }
 
 test("checks fresh quota, skips API keys and failed requests, selects next saved account", async () => {
   const f = fixture({ running: true });
   assert.equal((await f.run()).switched, true);
   assert.deepEqual(f.switched, ["source->next:true"]);
-  assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
+  assert.equal(f.calls.filter(c => c === "get_usage:source").length, 3);
   assert.ok(!f.calls.includes("get_usage:api"));
 });
 
@@ -105,7 +135,7 @@ test("a revoked active login switches immediately to the next eligible account",
   const f = fixture({ quotas: { source: usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" }) } });
   assert.equal((await f.run()).switched, true);
   assert.deepEqual(f.switched, ["source->next:false"]);
-  assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
+  assert.equal(f.calls.filter(c => c === "get_usage:source").length, 3);
 });
 
 test("terminal Tauri string and Error rejections bypass the quota cooldown", async () => {
@@ -120,26 +150,41 @@ test("terminal Tauri string and Error rejections bypass the quota cooldown", asy
   assert.equal(exhausted.calls.includes("list_accounts:"), false);
 });
 
-test("temporary credential errors are checked again before closing Codex", async () => {
+test("access failures require independent checks a minute apart for the same login", async () => {
   for (const error of [
     "API error: 401 Unauthorized",
     "Access token expired. Select this account or renew its Codex sign-in before polling again",
-    "Refresh outcome is uncertain. Switcher paused retries for this saved login",
   ]) {
     const f = fixture({ quotas: { source: usage(null, null, { error }) }, running: true });
+    assert.equal((await f.run()).switched, false);
+    assert.equal((await f.run()).switched, false);
+    f.setTime(59_999);
+    assert.equal((await f.run()).switched, false);
+    assert.ok(!f.calls.includes("check_codex_processes:"));
+    f.setTime(60_000);
     assert.equal((await f.run()).switched, true);
-    assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
     assert.deepEqual(f.switched, ["source->next:true"]);
   }
 
   for (const recovered of [usage(0), usage(null, null, { error: "API error: 503 Service Unavailable" })]) {
     const f = fixture({
-      sourceUsage: index => index === 0 ? usage(null, null, { error: "API error: 401 Unauthorized" }) : recovered,
+      sourceUsage: index => index < 2 ? usage(null, null, { error: "API error: 401 Unauthorized" }) : recovered,
       running: true,
     });
     assert.equal((await f.run()).switched, false);
+    f.setTime(60_000);
+    assert.equal((await f.run()).switched, false);
     assert.equal(f.calls.includes("check_codex_processes:"), false);
   }
+
+  const uncertain = fixture({
+    quotas: { source: usage(null, null, { error: "Refresh outcome is uncertain. Switcher paused retries for this saved login" }) },
+    running: true,
+  });
+  assert.equal((await uncertain.run()).switched, false);
+  uncertain.setTime(120_000);
+  assert.equal((await uncertain.run()).switched, false);
+  assert.ok(!uncertain.calls.includes("check_codex_processes:"));
 });
 
 test("generic usage and storage errors leave the active account alone", async () => {
@@ -168,23 +213,28 @@ test("temporary failures back off, are probed on schedule, and recover without s
     },
   };
   const f = fixture(options);
+  assert.equal((await f.run()).switched, false);
+  f.setTime(60_000);
   assert.equal((await f.run()).switched, true);
   options.activeId = "next";
   f.calls.length = 0;
 
-  f.setTime(60_000);
+  f.setTime(120_000);
   assert.equal((await f.run()).switched, false);
   assert.equal(f.calls.includes("get_usage:source"), false);
-  f.setTime(120_000);
+  f.setTime(180_000);
+  assert.equal((await f.run()).switched, false);
+  assert.ok(f.calls.includes("get_usage:bad"));
+  f.setTime(300_000);
   assert.equal((await f.run()).switched, false);
   assert.equal(f.calls.filter(c => c === "get_usage:source").length, 1);
 
   f.calls.length = 0;
   options.quotas.source = usage(0);
-  f.setTime(300_000);
+  f.setTime(720_000);
   assert.equal((await f.run()).switched, false);
   assert.equal(f.calls.includes("get_usage:source"), false);
-  f.setTime(360_000);
+  f.setTime(780_000);
   assert.equal((await f.run()).switched, false);
   assert.equal(f.calls.filter(c => c === "get_usage:source").length, 1);
   assert.deepEqual(f.switched, ["source->next:false"]);
@@ -227,7 +277,7 @@ test("automatic account-card polling leaves excluded accounts to recovery probes
   assert.deepEqual(automaticUsageAccounts(accounts), accounts);
 
   observeAccountUsage(pool, transient, unavailable, 60_000);
-  assert.deepEqual(pool.get(transient.id), { status: "retry", delay: 120_000, retryAt: 120_000 });
+  assert.equal(pool.get(transient.id)?.retryAt, 120_000);
   observeAccountUsage(pool, transient, usage(0), 120_000);
   assert.deepEqual(automaticUsageAccounts(accounts, pool), [active, transient, unclassified]);
 
@@ -236,7 +286,7 @@ test("automatic account-card polling leaves excluded accounts to recovery probes
   assert.deepEqual(automaticUsageAccounts([{ ...revoked, is_active: true }], pool), [{ ...revoked, is_active: true }]);
 });
 
-test("terminal candidates are not probed on a timer and can return after manual selection", async () => {
+test("terminal candidates are excluded until a new login revision or a bounded passive probe", async () => {
   const options = {
     quotas: {
       next: usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" }),
@@ -249,7 +299,7 @@ test("terminal candidates are not probed on a timer and can return after manual 
   assert.equal(f.calls.includes("get_usage:next"), true);
 
   f.calls.length = 0;
-  f.setTime(600_000);
+  f.setTime(599_999);
   assert.equal((await f.run()).switched, false);
   assert.equal(f.calls.includes("get_usage:next"), false);
 
@@ -260,7 +310,7 @@ test("terminal candidates are not probed on a timer and can return after manual 
 });
 
 test("auth failover stops if the source changes or the check is cancelled", async () => {
-  for (const options of [{ changed: true }, { cancel: true }, { cancelDuringUsage: "next" }]) {
+  for (const options of [{ changed: true }, { generationChanged: true }, { cancel: true }, { cancelDuringUsage: "next" }]) {
     const f = fixture({
       ...options,
       usageErrors: { source: "Token refresh failed: refresh_token_invalidated" },
@@ -302,6 +352,10 @@ test("mixed desktop and terminal CLI sessions pause automatic switching", async 
     assert.deepEqual(f.switched, []);
   }
 
+  const independent = fixture({ running: true, processBlocker: "Close the independent IDE app-server" });
+  assert.equal((await independent.run()).message, "Close the independent IDE app-server");
+  assert.ok(!independent.calls.includes("get_codex_reopen_info:"));
+
   const allDesktops = fixture({ running: true, processCount: 2, desktopCount: 2, activeCount: 2 });
   assert.equal((await allDesktops.run()).switched, true);
   assert.deepEqual(allDesktops.switched, ["source->next:true"]);
@@ -313,23 +367,23 @@ test("switch failures propagate to pause automatic retries rather than report su
   assert.deepEqual(f.switched, []);
 });
 
-test("automatic desktop switch preserves conversation recovery when enabled and cancels on close rejection", async () => {
+function desktopFixture() {
   const events: string[] = [];
   const states: RecoveryState[] = [];
-  await runAutomaticDesktopSwitch({
-    accountId: "next",
-    sourceId: "source",
+  const idle = { count: 0, background_count: 0, can_switch: true, blocked_reason: null, pids: [] } as CodexProcessInfo;
+  const options: Parameters<typeof runAutomaticDesktopSwitch>[0] = {
     forceClose: false,
     autoResumeSessions: true,
     isAutoSwitchEnabled: () => true,
-    invoke: async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+    validate: async () => { events.push("validate"); },
+    invoke: async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
       events.push(command);
-      if (command === "get_active_account_info") return account("source") as T;
       if (command === "prepare_codex_session_recovery") return 2 as T;
       if (command === "reopen_closed_codex_desktop") {
         assert.equal(args?.token, "reopen-1");
         return undefined as T;
       }
+      if (command === "cancel_codex_session_recovery") return undefined as T;
       if (command === "resume_codex_session_recovery") {
         const send = args?.onProgress as (progress: RecoveryProgress) => void;
         send({ completed: 1, total: 2, current_session_id: "s1" });
@@ -339,60 +393,189 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
     },
     closeProcesses: async (reopen, force, requireAllDesktops) => {
       events.push(`close:${reopen}:${force}:${requireAllDesktops}`);
-      return { processInfo: { count: 0, background_count: 0, can_switch: true, pids: [] } as CodexProcessInfo, reopenToken: "reopen-1" };
+      return { processInfo: idle, reopenToken: "reopen-1" };
     },
-    switchAccount: async (targetId, expectedSourceId) => {
-      events.push(`switch:${expectedSourceId}->${targetId}`);
+    switchAccount: async () => {
+      events.push("switch");
+      return { status: "committed" };
     },
-    onRecoveryStateChange: (state) => { states.push(state); },
+    onRecoveryStateChange: state => states.push(state),
     showToast: () => {},
-    formatError: String,
-    createProgressChannel: async (onMessage) => onMessage,
-  });
-  assert.deepEqual(events, [
-    "get_active_account_info",
-    "prepare_codex_session_recovery",
-    "close:true:false:true",
-    "get_active_account_info",
-    "switch:source->next",
-    "reopen_closed_codex_desktop",
-    "resume_codex_session_recovery",
+    formatError: error => error instanceof Error ? error.message : String(error),
+    createProgressChannel: async onMessage => onMessage,
+  };
+  return { options, events, states, run: () => runAutomaticDesktopSwitch(options) };
+}
+
+test("automatic desktop switch preserves recovery after a committed switch", async () => {
+  const f = desktopFixture();
+  assert.equal((await f.run()).switched, true);
+  assert.deepEqual(f.events, [
+    "prepare_codex_session_recovery", "validate", "close:true:false:true", "validate",
+    "switch", "reopen_closed_codex_desktop", "resume_codex_session_recovery",
   ]);
-  assert.deepEqual(states, [
+  assert.deepEqual(f.states, [
     { status: "running", progress: { completed: 0, total: 2, current_session_id: null } },
     { status: "running", progress: { completed: 1, total: 2, current_session_id: "s1" } },
     { status: "complete", report: { resumed: ["s1", "s2"], skipped: [], failed: [], timed_out: false } },
   ]);
+});
 
-  const rejectedEvents: string[] = [];
-  await assert.rejects(
-    runAutomaticDesktopSwitch({
-      accountId: "next",
-      sourceId: "source",
-      forceClose: false,
-      autoResumeSessions: true,
-      isAutoSwitchEnabled: () => true,
-      invoke: async <T>(command: string): Promise<T> => {
-        rejectedEvents.push(command);
-        if (command === "get_active_account_info") return account("source") as T;
-        if (command === "prepare_codex_session_recovery") return 1 as T;
-        if (command === "cancel_codex_session_recovery") return undefined as T;
-        throw new Error(command);
-      },
-      closeProcesses: async (_reopen, _force, requireAllDesktops) => {
-        assert.equal(requireAllDesktops, true);
-        throw new Error("Running Codex processes include sessions that cannot be reopened automatically");
-      },
-      switchAccount: async () => { rejectedEvents.push("switch"); },
-      onRecoveryStateChange: () => { rejectedEvents.push("state"); },
-      showToast: () => {},
-      formatError: String,
-    }),
-    /cannot be reopened automatically/,
-  );
-  assert.deepEqual(rejectedEvents, [
-    "get_active_account_info",
-    "prepare_codex_session_recovery",
-    "cancel_codex_session_recovery",
-  ]);
+test("disabling or changing the source while recovery prepares never closes Codex", async () => {
+  for (const disable of [true, false]) {
+    const f = desktopFixture();
+    let enabled = true;
+    let sameSource = true;
+    f.options.isAutoSwitchEnabled = () => enabled;
+    const prepare = f.options.invoke;
+    f.options.invoke = async <T,>(command: string, args?: Record<string, unknown>) => {
+      const value = await prepare<T>(command, args);
+      if (command === "prepare_codex_session_recovery") {
+        if (disable) enabled = false;
+        else sameSource = false;
+      }
+      return value;
+    };
+    f.options.validate = async () => {
+      if (!sameSource) throw new Error("The active login changed");
+    };
+    assert.equal((await f.run()).switched, false);
+    assert.deepEqual(f.events, ["prepare_codex_session_recovery", "cancel_codex_session_recovery"]);
+  }
+});
+
+test("close rejection cancels recovery without reporting a completed switch", async () => {
+  const f = desktopFixture();
+  f.options.closeProcesses = async (_reopen, _force, requireAllDesktops) => {
+    assert.equal(requireAllDesktops, true);
+    throw new Error("Running Codex processes cannot be reopened automatically");
+  };
+  assert.match((await f.run()).message, /cannot be reopened automatically/);
+  assert.deepEqual(f.events, ["prepare_codex_session_recovery", "validate", "cancel_codex_session_recovery"]);
+});
+
+test("after closing, opt-out, changed source, and definite write rejection reopen exactly once", async () => {
+  for (const reason of ["disable", "changed", "rejected"]) {
+    const f = desktopFixture();
+    let closed = false;
+    const close = f.options.closeProcesses;
+    f.options.closeProcesses = async (...args) => {
+      const result = await close(...args);
+      closed = true;
+      return result;
+    };
+    f.options.isAutoSwitchEnabled = () => !(reason === "disable" && closed);
+    f.options.validate = async () => {
+      if (closed && reason === "changed") throw new Error("The active login changed");
+    };
+    f.options.switchAccount = async () => {
+      f.events.push("switch");
+      return { status: "rejected", message: "The target changed" };
+    };
+    const result = await f.run();
+    assert.equal(result.switched, false);
+    assert.match(result.message, /Codex reopened/);
+    assert.equal(f.events.filter(event => event === "switch").length, reason === "rejected" ? 1 : 0);
+    assert.equal(f.events.filter(event => event === "reopen_closed_codex_desktop").length, 1);
+    assert.equal(f.events.at(-1), "cancel_codex_session_recovery");
+  }
+});
+
+test("write uncertainty cancels conversation recovery and leaves reopening to the user", async () => {
+  for (const errorResponse of [true, false]) {
+    const f = desktopFixture();
+    f.options.switchAccount = async (): Promise<SwitchOutcome> => {
+      if (errorResponse) throw new Error("IPC reply lost");
+      return { status: "pending", message: "A credential write is pending" };
+    };
+    const result = await f.run();
+    assert.equal(result.switched, false);
+    assert.match(result.message, /could not be confirmed/);
+    assert.ok(!f.events.includes("reopen_closed_codex_desktop"));
+    assert.equal(f.events.at(-1), "cancel_codex_session_recovery");
+  }
+});
+
+test("failed reopen after a committed write remains a successful account change", async () => {
+  const f = desktopFixture();
+  const invoke = f.options.invoke;
+  f.options.invoke = async <T,>(command: string, args?: Record<string, unknown>) => {
+    if (command === "reopen_closed_codex_desktop") {
+      f.events.push(command);
+      throw new Error("Desktop launch failed");
+    }
+    return invoke<T>(command, args);
+  };
+  const result = await f.run();
+  assert.equal(result.switched, true);
+  assert.match(result.message, /Account switched/);
+  assert.equal(f.events.filter(event => event === "reopen_closed_codex_desktop").length, 1);
+  assert.equal(f.events.at(-1), "cancel_codex_session_recovery");
+});
+
+test("a passive retry can restore a card even with an API key or no active account", async () => {
+  for (const activeId of ["api", null]) {
+    const f = fixture({ activeId });
+    const read = f.run;
+    // First establish an inactive exclusion using a regular card result.
+    f.pool.set("next", { status: "terminal", revision: "revision-next", lastUsedAt: null, delay: 600_000, retryAt: 600_000 });
+    f.setTime(600_000);
+    assert.equal((await read()).switched, false);
+    assert.ok(f.calls.includes("get_usage:next"));
+    assert.equal(f.pool.has("next"), false);
+  }
+});
+
+test("the shared usage reader rejects stale card/probe completions and enable epochs", async () => {
+  let finishCard!: () => void;
+  const oldPool: AutoSwitchPool = new Map();
+  const cards = new Map<string, UsageInfo>();
+  const item = account("older");
+  const other = account("independent");
+  let enabledPool = oldPool;
+  let currentItem = item;
+  let mounted = true;
+  const reader = createAccountUsageReader({
+    context: () => ({ pool: enabledPool, mounted }),
+    resolveAccount: id => id === item.id ? currentItem : other,
+    started: () => {},
+    published: (account, result) => { cards.set(account.id, result); },
+    discarded: (account, _current, clear) => { if (clear) cards.delete(account.id); },
+    fromError: () => usage(null, null, {error: "unavailable"}),
+    now: () => 0,
+  });
+  const read = (account: AccountInfo, result: UsageInfo, gate = Promise.resolve(), probe = false) =>
+    reader(account, async <T>() => { await gate; return result as T; }, () => false, probe);
+  const stale = read(item, usage(0), new Promise(resolve => { finishCard = resolve; }));
+  await read(other, usage(10));
+  const terminal = usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" });
+  await read(item, terminal, Promise.resolve(), true);
+  finishCard();
+  assert.equal(await stale, null);
+  assert.equal(cards.get(item.id), terminal);
+  assert.equal(cards.get(other.id)?.primary_used_percent, 10);
+  assert.equal(oldPool.get(item.id)?.status, "terminal");
+
+  const beforeToggle = read(item, terminal, new Promise(resolve => { finishCard = resolve; }));
+  enabledPool = new Map();
+  finishCard();
+  assert.equal(await beforeToggle, null);
+  assert.equal(enabledPool.size, 0);
+  await read(item, usage(0));
+  assert.equal(cards.get(item.id)?.error, null);
+
+  const beforeReauth = read(item, terminal, new Promise(resolve => { finishCard = resolve; }));
+  currentItem = { ...item, credential_revision: "renewed" };
+  finishCard();
+  assert.equal(await beforeReauth, null);
+  const healthy = usage(2, 0, { credential_revision: "renewed" });
+  await read(currentItem, healthy, Promise.resolve(), true);
+  assert.equal(cards.get(item.id), healthy);
+
+  const beforeDispose = read(currentItem, terminal, new Promise(resolve => { finishCard = resolve; }));
+  mounted = false;
+  finishCard();
+  assert.equal(await beforeDispose, null);
+  assert.equal(cards.get(item.id), healthy);
+  assert.equal(oldPool.get(item.id)?.status, "terminal");
 });

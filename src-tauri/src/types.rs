@@ -454,6 +454,7 @@ pub struct AccountInfo {
     pub subscription_expires_at: Option<DateTime<Utc>>,
     pub auth_mode: AuthMode,
     pub is_active: bool,
+    pub credential_revision: Option<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -470,6 +471,7 @@ impl AccountInfo {
             subscription_expires_at: None,
             auth_mode: account.auth_mode,
             is_active: active_id == Some(&account.id),
+            credential_revision: crate::auth::account_credential_revision(account),
             created_at: account.created_at,
             last_used_at: account.last_used_at,
         }
@@ -481,6 +483,8 @@ impl AccountInfo {
 pub struct UsageInfo {
     /// Account ID
     pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_revision: Option<String>,
     /// Plan type
     pub plan_type: Option<String>,
     /// Primary rate limit window usage (percentage 0-100)
@@ -509,6 +513,7 @@ impl UsageInfo {
     pub fn error(account_id: String, error: String) -> Self {
         Self {
             account_id,
+            credential_revision: None,
             plan_type: None,
             primary_used_percent: None,
             primary_window_minutes: None,

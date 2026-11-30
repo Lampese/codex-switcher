@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
-import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AutoSwitchPool } from "./lib/quotaAutoSwitch";
+import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AutoSwitchPool, type SwitchOutcome } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
@@ -10,7 +10,7 @@ import { finishForceClose, type DesktopReopenPreference } from "./lib/desktopReo
 import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
-import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
+import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -186,7 +186,7 @@ function matchesAccountSearch(
 
 function App() {
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
-  const autoSwitchPool = useRef<AutoSwitchPool>(new Map()).current;
+  const autoSwitchPool = useMemo<AutoSwitchPool>(() => new Map(), [autoSwitchEnabled]);
   const {
     accounts,
     loading,
@@ -194,6 +194,7 @@ function App() {
     loadAccounts,
     refreshUsage,
     refreshSingleUsage,
+    pollUsage,
     warmupAccount,
     warmupAllAccounts,
     switchAccount,
@@ -906,27 +907,31 @@ function App() {
 
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
-    accounts,
     pool: autoSwitchPool,
+    isEnabled: () => autoSwitchEnabledRef.current,
+    readUsage: pollUsage,
     blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
-    switchAccount: async (target, sourceId, reopen) => {
+    switchAccount: async (target, selection, reopen, _reason, validate) => {
+      const activate = async () => {
+        setSwitchingId(target.id);
+        const outcome = await invokeBackend<SwitchOutcome>("switch_account_if_current", selection);
+        if (outcome.status === "committed") void loadAccounts(true);
+        return outcome;
+      };
       if (reopen) {
         if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
         forceCloseInFlightRef.current = true;
         setIsCompletingForceClose(true);
         try {
-          await runAutomaticDesktopSwitch({
-            accountId: target.id,
-            sourceId,
+          return await runAutomaticDesktopSwitch({
             forceClose: codexClose.preference === "force",
             autoResumeSessions,
             isAutoSwitchEnabled: () => autoSwitchEnabledRef.current,
+            validate,
             invoke: invokeBackend,
-            closeProcesses: closeCodexProcesses,
-            switchAccount: async (accountId, expectedActiveId) => {
-              setSwitchingId(accountId);
-              await switchAccount(accountId, expectedActiveId);
-            },
+            closeProcesses: (reopen, force, requireAllDesktops) =>
+              closeCodexProcesses(reopen, force, requireAllDesktops, selection),
+            switchAccount: activate,
             onRecoveryStateChange: setRecoveryState,
             showToast: showWarmupToast,
             formatError: formatWarmupError,
@@ -937,14 +942,16 @@ function App() {
           forceCloseInFlightRef.current = false;
           void checkProcesses();
         }
-      } else {
-        setSwitchingId(target.id);
-        try {
-          const current = await invokeBackend<AccountInfo | null>("get_active_account_info");
-          if (current?.id !== sourceId) throw new Error("The active account changed before switching");
-          if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
-          await switchAccount(target.id, sourceId);
-        } finally { setSwitchingId(null); }
+      }
+      try {
+        await validate();
+        if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
+        const outcome = await activate();
+        return outcome.status === "committed"
+          ? { switched: true, message: "Account switched automatically." }
+          : { switched: false, message: outcome.message };
+      } finally {
+        setSwitchingId(null);
       }
     },
   });

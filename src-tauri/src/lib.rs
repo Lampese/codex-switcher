@@ -75,6 +75,8 @@ pub fn run() {
             add_account_from_file,
             switch_account,
             commands::switch_account_if_current,
+            commands::get_auto_switch_source,
+            commands::preflight_auto_switch,
             delete_account,
             rename_account,
             export_accounts_slim_text,

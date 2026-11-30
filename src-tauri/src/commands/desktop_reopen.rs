@@ -296,7 +296,7 @@ pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
         let expected = targets.clone();
         for target in &targets {
             if !launch_desktop(target) {
-                return Err("Could not launch Codex desktop. The account change was not undone. Open Codex manually.".into());
+                return Err("Could not launch Codex desktop. Open Codex manually.".into());
             }
         }
         let confirmed = wait_for_desktops(
@@ -308,7 +308,7 @@ pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
             },
         );
         if !confirmed {
-            return Err("Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".into());
+            return Err("Codex desktop did not appear within 20 seconds. Check the app or open it manually.".into());
         }
         Ok(())
     })

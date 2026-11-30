@@ -1,9 +1,9 @@
 //! Account management Tauri commands
 
 use crate::auth::{
-    access_has_expired, account_refresh_fingerprint, account_represents_live,
-    active_account_for_store, add_account, check_file_auth_storage, check_live_auth_replaceable,
-    check_refresh_attempt, check_slim_refresh_token_available,
+    access_has_expired, account_credential_revision, account_refresh_fingerprint,
+    account_represents_live, active_account_for_store, add_account, check_file_auth_storage,
+    check_live_auth_replaceable, check_refresh_attempt, check_slim_refresh_token_available,
     create_chatgpt_account_from_refresh_token, ensure_auth_consumers_stopped,
     finish_pending_auth_write, get_active_account, get_codex_auth_file, import_from_auth_json,
     import_from_auth_json_contents, live_auth_generation, live_auth_owner, load_accounts,
@@ -141,53 +141,249 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
     switch_account_by_id(&account_id).await
 }
 
-#[tauri::command]
-pub async fn switch_account_if_current(
-    account_id: String,
-    expected_active_id: String,
-) -> Result<(), String> {
-    let _guard = lock_account_store().await.map_err(|e| e.to_string())?;
-    let mut store = load_accounts().map_err(|e| e.to_string())?;
-    switch_passive(&mut store, &account_id, &expected_active_id).map_err(|e| format!("{e:#}"))
+#[derive(serde::Serialize)]
+pub struct AutomaticSwitchSource {
+    account: AccountInfo,
+    live_revision: String,
+    terminal_auth_failure: bool,
 }
 
-fn switch_passive(
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AutomaticSwitchOutcome {
+    Committed,
+    Rejected { message: String },
+    Pending { message: String },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomaticSwitchSelection {
+    account_id: String,
+    expected_active_id: String,
+    expected_source_revision: String,
+    expected_target_revision: String,
+}
+
+pub(super) fn check_automatic_switch_before_close(
+    selection: &AutomaticSwitchSelection,
+) -> Result<(), String> {
+    let mut store = load_accounts().map_err(|error| error.to_string())?;
+    validate_automatic_switch(
+        &mut store,
+        &selection.account_id,
+        &selection.expected_active_id,
+        &selection.expected_source_revision,
+        &selection.expected_target_revision,
+        false,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:#}"))
+}
+
+struct AutomaticSwitchPlan {
+    path: std::path::PathBuf,
+    previous_generation: String,
+}
+
+fn automatic_source(
+    store: &AccountsStore,
+    path: &std::path::Path,
+    live: &crate::types::AuthDotJson,
+) -> anyhow::Result<Option<AutomaticSwitchSource>> {
+    use crate::types::RefreshAttempt;
+    let Some(owner) = live_auth_owner(store, live)? else {
+        return Ok(None);
+    };
+    let failure = live.tokens.as_ref().and_then(|tokens| {
+        store
+            .refresh_attempts
+            .get(&refresh_fingerprint(&tokens.refresh_token))
+    });
+    let terminal_auth_failure =
+        failure.is_some_and(|failure| *failure != RefreshAttempt::Uncertain);
+    let current = if terminal_auth_failure {
+        // A known blocked live grant can trigger failover. It must not appear
+        // healthy in ordinary active-account projection or be used for usage.
+        owner.clone()
+    } else {
+        crate::auth::resolve_saved_account(store, &owner.id, Some(live))?
+    };
+    let generation = live_auth_generation(Some(live))?.context("Missing live generation")?;
+    let live_revision =
+        crate::auth::credential_revision(&serde_json::to_vec(&(path, &owner.id, generation))?);
+    Ok(Some(AutomaticSwitchSource {
+        account: AccountInfo::from_stored(&current, Some(&owner.id)),
+        live_revision,
+        terminal_auth_failure,
+    }))
+}
+
+#[tauri::command]
+pub async fn get_auto_switch_source() -> Result<Option<AutomaticSwitchSource>, String> {
+    fn source() -> anyhow::Result<Option<AutomaticSwitchSource>> {
+        let store = load_accounts()?;
+        anyhow::ensure!(
+            store.pending_auth_write.is_none(),
+            "A Codex credential update is pending. Finish it manually before automatic switching"
+        );
+        let path = get_codex_auth_file()?;
+        check_file_auth_storage(&path)?;
+        let Some(live) = read_auth_file(&path)? else {
+            return Ok(None);
+        };
+        automatic_source(&store, &path, &live)
+    }
+    source().map_err(|error| format!("{error:#}"))
+}
+
+fn validate_automatic_switch(
     store: &mut AccountsStore,
     account_id: &str,
     expected_active_id: &str,
-) -> anyhow::Result<()> {
+    expected_source_revision: &str,
+    expected_target_revision: &str,
+    preserve_source: bool,
+) -> anyhow::Result<AutomaticSwitchPlan> {
     anyhow::ensure!(
         store.pending_auth_write.is_none(),
-        "A Codex account change is pending. Select that account manually to finish it"
+        "A Codex credential update is pending. Finish it manually before automatic switching"
     );
     let path = get_codex_auth_file()?;
     check_file_auth_storage(&path)?;
     let live =
         read_auth_file(&path)?.context("The active account changed; automatic switch cancelled")?;
-    let source = live_auth_owner(store, &live)?
+    let source = automatic_source(store, &path, &live)?
         .context("The active account changed; automatic switch cancelled")?;
     anyhow::ensure!(
-        source.id == expected_active_id && source.id != account_id,
+        source.account.id == expected_active_id
+            && source.account.id != account_id
+            && source.live_revision == expected_source_revision
+            && source.account.auth_mode == crate::types::AuthMode::ChatGPT,
         "The active account changed; automatic switch cancelled"
     );
-    reconcile_saved_account_for_switch(store, expected_active_id, Some(&live))?;
     let target = crate::auth::resolve_saved_account(store, account_id, Some(&live))?;
     validate_saved_auth(&target)?;
     check_refresh_attempt(store, &target)?;
     anyhow::ensure!(
-        matches!(target.auth_data, AuthData::ChatGPT { .. }) && !access_has_expired(&target),
-        "The target account requires manual sign-in before switching"
+        matches!(target.auth_data, AuthData::ChatGPT { .. })
+            && !access_has_expired(&target)
+            && account_credential_revision(&target).as_deref() == Some(expected_target_revision),
+        "The target login changed or needs manual sign-in"
     );
     check_live_auth_replaceable(&path, Some(&live))?;
-    ensure_auth_consumers_stopped()?;
-    stage_auth_write(
-        store,
-        account_id,
-        &path,
-        live_auth_generation(Some(&live))?,
+    if preserve_source && !source.terminal_auth_failure {
+        reconcile_saved_account(store, expected_active_id, Some(&live))?;
+    }
+    let previous_generation =
+        live_auth_generation(Some(&live))?.context("Missing live generation")?;
+    Ok(AutomaticSwitchPlan {
+        path,
+        previous_generation,
+    })
+}
+
+#[tauri::command]
+pub async fn preflight_auto_switch(
+    account_id: String,
+    expected_active_id: String,
+    expected_source_revision: String,
+    expected_target_revision: String,
+) -> Result<(), String> {
+    let _guard = lock_account_store().await.map_err(|e| e.to_string())?;
+    let mut store = load_accounts().map_err(|e| e.to_string())?;
+    validate_automatic_switch(
+        &mut store,
+        &account_id,
+        &expected_active_id,
+        &expected_source_revision,
+        &expected_target_revision,
+        false,
+    )
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn switch_account_if_current(
+    account_id: String,
+    expected_active_id: String,
+    expected_source_revision: String,
+    expected_target_revision: String,
+) -> AutomaticSwitchOutcome {
+    let rejected = |error: anyhow::Error| AutomaticSwitchOutcome::Rejected {
+        message: format!("{error:#}"),
+    };
+    let _guard = match lock_account_store().await {
+        Ok(guard) => guard,
+        Err(error) => return rejected(error),
+    };
+    let mut store = match load_accounts() {
+        Ok(store) => store,
+        Err(error) => return rejected(error),
+    };
+    if store.pending_auth_write.is_some() {
+        return AutomaticSwitchOutcome::Pending {
+            message:
+                "A Codex credential update is pending. Finish it manually before reopening Codex"
+                    .into(),
+        };
+    }
+    let result = validate_automatic_switch(
+        &mut store,
+        &account_id,
+        &expected_active_id,
+        &expected_source_revision,
+        &expected_target_revision,
         true,
-    )?;
-    finish_pending_auth_write(store)
+    )
+    .and_then(|plan| {
+        ensure_auth_consumers_stopped()?;
+        Ok(plan)
+    });
+    let plan = match result {
+        Ok(plan) => plan,
+        Err(error) => return rejected(error),
+    };
+    if let Err(error) = stage_auth_write(
+        &mut store,
+        &account_id,
+        &plan.path,
+        Some(plan.previous_generation),
+        true,
+    )
+    .and_then(|()| finish_pending_auth_write(&mut store))
+    {
+        // A failure reported after atomic replacement can leave a committed
+        // file on disk. Check both the journal and the actual target before
+        // calling the outcome definitive.
+        if let (Ok(saved), Ok(live)) = (load_accounts(), read_auth_file(&plan.path)) {
+            if saved.pending_auth_write.is_none() {
+                let target = saved
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == account_id);
+                let installed = target
+                    .zip(live.as_ref())
+                    .map(|(target, live)| account_represents_live(target, live))
+                    .transpose();
+                if matches!(installed, Ok(None | Some(false))) {
+                    return rejected(error);
+                }
+                if matches!(installed, Ok(Some(true)))
+                    && saved.active_account_id.as_deref() == Some(&account_id)
+                {
+                    return AutomaticSwitchOutcome::Committed;
+                }
+            }
+        }
+        return AutomaticSwitchOutcome::Pending {
+            message:
+                "Could not confirm the credential update. Finish it manually before reopening Codex"
+                    .into(),
+        };
+    }
+    AutomaticSwitchOutcome::Committed
 }
 
 pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
@@ -1018,8 +1214,12 @@ mod active_account_repair_tests {
         };
         save_accounts(&store).unwrap();
         let guard = AUTH_OPERATION_LOCK.lock().await;
-        let mut pending =
-            std::pin::pin!(switch_account_if_current("target".into(), "source".into()));
+        let mut pending = std::pin::pin!(switch_account_if_current(
+            "target".into(),
+            "source".into(),
+            "revision".into(),
+            "target-revision".into()
+        ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
                 .await
@@ -1028,15 +1228,142 @@ mod active_account_repair_tests {
         store.active_account_id = Some("manual-choice".into());
         save_accounts(&store).unwrap();
         drop(guard);
-        assert!(pending
-            .await
-            .unwrap_err()
-            .contains("active account changed"));
+        assert!(
+            matches!(pending.await, super::AutomaticSwitchOutcome::Rejected { message }
+            if message.contains("active account changed"))
+        );
         assert_eq!(
             load_accounts().unwrap().active_account_id.as_deref(),
             Some("manual-choice")
         );
         assert!(read_current_auth().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn automatic_switch_refuses_logout_and_changed_revisions() {
+        for change in ["logout", "source", "target", "expired target"] {
+            let _home = crate::auth::test_support::TestHome::new();
+            let now = chrono::Utc::now().timestamp();
+            let mut source = saved_chatgpt_generation("automatic-source", now - 600, now + 3600);
+            source.codex_login.login_owner_id = Some("source-owner".into());
+            let mut target = saved_chatgpt_generation(
+                "automatic-target",
+                now - 600,
+                if change == "expired target" {
+                    now - 60
+                } else {
+                    now + 3600
+                },
+            );
+            target.codex_login.login_owner_id = Some("target-owner".into());
+            let mut store = AccountsStore {
+                active_account_id: Some(target.id.clone()),
+                accounts: vec![source.clone(), target.clone()],
+                ..Default::default()
+            };
+            save_accounts(&store).unwrap();
+            crate::auth::switch_to_account(&source).unwrap();
+            let before = super::get_auto_switch_source().await.unwrap().unwrap();
+            assert_eq!(before.account.id, source.id);
+            let revision = crate::auth::account_credential_revision(&target).unwrap();
+            match change {
+                "logout" => std::fs::remove_file(get_codex_auth_file().unwrap()).unwrap(),
+                "source" => {
+                    let next = saved_chatgpt_generation("new-source-access", now - 300, now + 3600);
+                    let (
+                        AuthData::ChatGPT {
+                            access_token: old, ..
+                        },
+                        AuthData::ChatGPT {
+                            access_token: access,
+                            ..
+                        },
+                    ) = (&mut source.auth_data, next.auth_data)
+                    else {
+                        panic!("expected ChatGPT credentials")
+                    };
+                    *old = access;
+                    crate::auth::switch_to_account(&source).unwrap();
+                    let after = super::get_auto_switch_source().await.unwrap().unwrap();
+                    assert_eq!(after.account.id, before.account.id);
+                    assert_ne!(after.live_revision, before.live_revision);
+                }
+                "target" => {
+                    let AuthData::ChatGPT { access_token, .. } = &mut store.accounts[1].auth_data
+                    else {
+                        panic!("expected ChatGPT credentials");
+                    };
+                    *access_token = "synthetic-new-target".into();
+                    save_accounts(&store).unwrap();
+                }
+                _ => {}
+            }
+            let live =
+                crate::auth::live_auth_generation(read_current_auth().unwrap().as_ref()).unwrap();
+            let outcome = super::switch_account_if_current(
+                target.id,
+                source.id,
+                before.live_revision,
+                revision,
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                super::AutomaticSwitchOutcome::Rejected { .. }
+            ));
+            let after =
+                crate::auth::live_auth_generation(read_current_auth().unwrap().as_ref()).unwrap();
+            assert_eq!(after, live);
+            assert!(load_accounts().unwrap().pending_auth_write.is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn automatic_switch_can_leave_a_verified_blocked_live_grant_passively() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let now = chrono::Utc::now().timestamp();
+        let mut retired = saved_chatgpt_generation("retired-live", now - 1200, now + 1800);
+        retired.codex_login.login_owner_id = Some("fixture-owner".into());
+        let mut source = saved_chatgpt_generation("current-saved", now - 600, now + 3600);
+        source.codex_login.login_owner_id = retired.codex_login.login_owner_id.clone();
+        let mut target = saved_chatgpt_generation("working-target", now - 600, now + 3600);
+        target.codex_login.login_owner_id = Some("separate-owner".into());
+        let mut store = AccountsStore {
+            active_account_id: Some(target.id.clone()),
+            accounts: vec![source.clone(), target.clone()],
+            ..Default::default()
+        };
+        store.refresh_attempts.insert(
+            crate::auth::account_refresh_fingerprint(&retired).unwrap(),
+            crate::types::RefreshAttempt::Superseded,
+        );
+        save_accounts(&store).unwrap();
+        crate::auth::switch_to_account(&retired).unwrap();
+        let before = super::get_auto_switch_source().await.unwrap().unwrap();
+        assert_eq!(before.account.id, source.id);
+        assert!(before.terminal_auth_failure);
+        assert!(super::list_accounts()
+            .await
+            .unwrap()
+            .iter()
+            .all(|account| !account.is_active));
+        let revision = crate::auth::account_credential_revision(&target).unwrap();
+        assert!(matches!(
+            super::switch_account_if_current(
+                target.id.clone(),
+                source.id,
+                before.live_revision,
+                revision
+            )
+            .await,
+            super::AutomaticSwitchOutcome::Committed
+        ));
+        let live = read_current_auth().unwrap().unwrap();
+        assert!(crate::auth::account_represents_live(&target, &live).unwrap());
+        assert_eq!(
+            load_accounts().unwrap().active_account_id.as_deref(),
+            Some(target.id.as_str())
+        );
     }
 
     fn saved_chatgpt(generation: &str, expiry: i64) -> StoredAccount {

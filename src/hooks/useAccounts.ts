@@ -7,7 +7,10 @@ import type {
   ImportAccountsSummary,
 } from "../types";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
-import { automaticUsageAccounts, type AutoSwitchPool } from "../lib/quotaAutoSwitch";
+import {
+  automaticUsageAccounts, createAccountUsageReader,
+  type AutoSwitchPool, type ReadUsage,
+} from "../lib/quotaAutoSwitch";
 
 export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
   const [accounts, setAccounts] = useState<AccountWithUsage[]>([]);
@@ -17,6 +20,13 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
   const automaticUsagePoolRef = useRef(automaticUsagePool);
   automaticUsagePoolRef.current = automaticUsagePool;
   const metadataRefreshInFlightRef = useRef(new Set<string>());
+  const usageReader = useRef<ReadUsage | null>(null);
+  const accountsLoadSequence = useRef(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const maxConcurrentUsageRequests = 10;
 
   useEffect(() => {
@@ -69,32 +79,37 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
   );
 
   const loadAccounts = useCallback(async (preserveUsage = false) => {
+    const sequence = ++accountsLoadSequence.current;
     try {
       setLoading(true);
       setError(null);
       const accountList = await invokeBackend<AccountInfo[]>("list_accounts");
+      if (sequence !== accountsLoadSequence.current || !mounted.current) return [];
       
       if (preserveUsage) {
         // Preserve existing usage data when just updating account info
         setAccounts((prev) => {
           const usageMap = new Map(
-            prev.map((a) => [a.id, { usage: a.usage, usageLoading: a.usageLoading }])
+            prev.map((a) => [a.id, a])
           );
-          return accountList.map((a) => ({
-            ...a,
-            usage: usageMap.get(a.id)?.usage,
-            usageLoading: usageMap.get(a.id)?.usageLoading,
-          }));
+          return accountList.map((account) => {
+            const previous = usageMap.get(account.id);
+            const sameLogin = previous?.credential_revision === account.credential_revision;
+            return { ...account, usage: sameLogin ? previous?.usage : undefined,
+              usageLoading: sameLogin && previous?.usageLoading };
+          });
         });
       } else {
         setAccounts(accountList.map((a) => ({ ...a, usageLoading: false })));
       }
       return accountList;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (sequence === accountsLoadSequence.current && mounted.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
       return [];
     } finally {
-      setLoading(false);
+      if (sequence === accountsLoadSequence.current && mounted.current) setLoading(false);
     }
   }, []);
 
@@ -143,124 +158,57 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
     [maxConcurrentUsageRequests, runWithConcurrency]
   );
 
-  const refreshUsage = useCallback(
-    async (
-      accountList?: AccountInfo[] | AccountWithUsage[],
-      options?: { refreshMetadata?: boolean }
+  if (!usageReader.current) {
+    const updateUsage = (
+      account: AccountInfo,
+      current: () => boolean,
+      changes: Pick<AccountWithUsage, "usage" | "usageLoading">,
     ) => {
-      try {
-        const list = accountList ?? accountsRef.current;
-        if (list.length === 0) {
-          return;
-        }
+      setAccounts(prev => prev.map(item => current()
+        && item.id === account.id && item.credential_revision === account.credential_revision
+          ? { ...item, ...changes } : item));
+    };
+    usageReader.current = createAccountUsageReader({
+      context: () => ({ pool: automaticUsagePoolRef.current, mounted: mounted.current }),
+      resolveAccount: id => accountsRef.current.find(account => account.id === id),
+      fromError: (account, error) => buildUsageError(
+        account.id, error instanceof Error ? error.message : String(error), account.plan_type,
+      ),
+      started: (account, current) => updateUsage(account, current, { usageLoading: true }),
+      published: (account, usage, current) => {
+        updateUsage(account, current, { usage, usageLoading: false });
+        reportUsageToTray([usage]);
+      },
+      discarded: (account, current, clearUsage) => updateUsage(account, current,
+        clearUsage ? { usage: undefined, usageLoading: false } : { usageLoading: false }),
+    });
+  }
+  const pollUsage = usageReader.current;
 
-        // Explicit refreshes include metadata, but run it beside usage so a
-        // slow accounts endpoint never delays healthy rate-limit updates.
-        const metadataPromise = options?.refreshMetadata
-          ? refreshMetadata(list)
-          : Promise.resolve();
-
-        const accountIds = list.map((account) => account.id);
-        const accountIdSet = new Set(accountIds);
-        const usageResults = new Map<string, UsageInfo>();
-
-        setAccounts((prev) =>
-          prev.map((account) =>
-            accountIdSet.has(account.id)
-              ? { ...account, usageLoading: true }
-              : account
-          )
-        );
-
-        await runWithConcurrency(
-          list,
-          async (account) => {
-            try {
-              const usage = await invokeBackend<UsageInfo>("get_usage", {
-                accountId: account.id,
-              });
-              usageResults.set(account.id, usage);
-            } catch (err) {
-              console.error("Failed to refresh usage:", err);
-              const message = err instanceof Error ? err.message : String(err);
-              usageResults.set(
-                account.id,
-                buildUsageError(account.id, message, account.plan_type ?? null)
-              );
-            }
-          },
-          maxConcurrentUsageRequests
-        );
-
-        setAccounts((prev) =>
-          prev.map((account) => {
-            const usage = usageResults.get(account.id);
-            if (!usage) return account;
-            return {
-              ...account,
-              usage,
-              usageLoading: false,
-            };
-          })
-        );
-
-        reportUsageToTray(Array.from(usageResults.values()));
-        await metadataPromise;
-      } catch (err) {
-        console.error("Failed to refresh usage:", err);
-        throw err;
-      }
-    },
-    [
-      buildUsageError,
-      maxConcurrentUsageRequests,
-      refreshMetadata,
-      reportUsageToTray,
-      runWithConcurrency,
-    ]
-  );
+  const refreshUsage = useCallback(async (
+    accountList?: AccountInfo[],
+    options?: { refreshMetadata?: boolean },
+  ) => {
+    const list = accountList ?? accountsRef.current;
+    const metadataPromise = options?.refreshMetadata ? refreshMetadata(list) : Promise.resolve();
+    await runWithConcurrency(list, async account => {
+      await pollUsage(account, invokeBackend, () => false, false);
+    }, maxConcurrentUsageRequests);
+    await metadataPromise;
+  }, [maxConcurrentUsageRequests, pollUsage, refreshMetadata, runWithConcurrency]);
 
   const refreshSingleUsage = useCallback(async (
     accountId: string,
-    options?: { refreshMetadata?: boolean }
+    options?: { refreshMetadata?: boolean },
   ) => {
-    try {
-      const account = accountsRef.current.find((item) => item.id === accountId);
-      const metadataPromise = options?.refreshMetadata && account
-        ? refreshMetadata([account])
-        : Promise.resolve();
-
-      setAccounts((prev) =>
-        prev.map((a) =>
-          a.id === accountId ? { ...a, usageLoading: true } : a
-        )
-      );
-      const usage = await invokeBackend<UsageInfo>("get_usage", { accountId });
-      setAccounts((prev) =>
-        prev.map((a) =>
-          a.id === accountId ? { ...a, usage, usageLoading: false } : a
-        )
-      );
-      reportUsageToTray([usage]);
-      await metadataPromise;
-      return usage;
-    } catch (err) {
-      console.error("Failed to refresh single usage:", err);
-      const message = err instanceof Error ? err.message : String(err);
-      setAccounts((prev) =>
-        prev.map((a) =>
-          a.id === accountId
-            ? {
-                ...a,
-                usage: buildUsageError(accountId, message, a.plan_type ?? null),
-                usageLoading: false,
-              }
-            : a
-        )
-      );
-      throw err;
-    }
-  }, [buildUsageError, refreshMetadata, reportUsageToTray]);
+    const account = accountsRef.current.find(item => item.id === accountId);
+    if (!account) throw new Error("Account no longer exists");
+    const metadataPromise = options?.refreshMetadata ? refreshMetadata([account]) : Promise.resolve();
+    const usage = await pollUsage(account, invokeBackend, () => false, false);
+    await metadataPromise;
+    if (!usage) throw new Error("A newer usage check replaced this result");
+    return usage;
+  }, [pollUsage, refreshMetadata]);
 
   const warmupAccount = useCallback(async (accountId: string, passive = false) => {
     try {
@@ -281,13 +229,9 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
   }, []);
 
   const switchAccount = useCallback(
-    async (accountId: string, expectedActiveId?: string) => {
-      try {
-        await invokeBackend(expectedActiveId ? "switch_account_if_current" : "switch_account", { accountId, ...(expectedActiveId ? { expectedActiveId } : {}) });
-        await loadAccounts(true); // Preserve usage data
-      } catch (err) {
-        throw err;
-      }
+    async (accountId: string) => {
+      await invokeBackend("switch_account", { accountId });
+      await loadAccounts(true);
     },
     [loadAccounts]
   );
@@ -486,6 +430,7 @@ export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
     loadAccounts,
     refreshUsage,
     refreshSingleUsage,
+    pollUsage,
     warmupAccount,
     warmupAllAccounts,
     switchAccount,

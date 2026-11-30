@@ -58,13 +58,15 @@ test("unknown refresh outcome pauses retries without claiming revocation", () =>
 });
 
 test("auto-switch distinguishes recoverable access failures and confirmed terminal credentials", () => {
-  for (const error of ["API error: 401 Unauthorized", "HTTP status 401", "Access token expired.", "Refresh outcome is uncertain."]) {
+  for (const error of ["API error: 401 Unauthorized", "Access token expired. Select this account or renew its Codex sign-in before polling again"]) {
     assert.equal(usageAuthFailure(error), "recoverable");
   }
   for (const error of ["Token refresh failed: refresh_token_invalidated", "Token refresh failed: invalid_grant"]) {
     assert.equal(usageAuthFailure(error), "terminal");
   }
-  for (const error of ["server at port 401 did not respond", "API error: 429 Too Many Requests", "API error: 403 Forbidden", null]) {
+  assert.equal(usageAuthFailure("Refresh outcome is uncertain. Switcher paused retries for this saved login"), "uncertain");
+  for (const error of ["Cannot open C:/fixtures/refresh_token_reused.json", "upstream text includes invalid_grant",
+    "HTTP status 401", "Access token expired.", "Refresh outcome is uncertain.", "server at port 401 did not respond", "API error: 429 Too Many Requests", "API error: 403 Forbidden", null]) {
     assert.equal(usageAuthFailure(error), null);
   }
 });

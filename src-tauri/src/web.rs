@@ -220,6 +220,7 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
                     args.reopen_desktop,
                     args.force_close,
                     args.require_all_desktops,
+                    None,
                 )
                 .await?,
             )

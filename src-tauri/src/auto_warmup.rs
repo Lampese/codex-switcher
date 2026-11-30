@@ -555,6 +555,7 @@ mod tests {
     fn usage(primary_resets_in_minutes: Option<i64>, weekly_used: f64) -> UsageInfo {
         UsageInfo {
             account_id: "a".into(),
+            credential_revision: None,
             plan_type: Some("plus".into()),
             primary_used_percent: primary_resets_in_minutes.map(|_| 0.0),
             primary_window_minutes: primary_resets_in_minutes.map(|_| 300),

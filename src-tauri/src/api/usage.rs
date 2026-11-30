@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use crate::auth::{
-    account_for_passive_access, ensure_chatgpt_tokens_fresh, refresh_chatgpt_tokens,
+    account_credential_revision, account_for_passive_access, ensure_chatgpt_tokens_fresh,
+    refresh_chatgpt_tokens,
 };
 use crate::types::{
     AuthData, CreditStatusDetails, RateLimitDetails, RateLimitStatusPayload, RateLimitWindow,
@@ -71,6 +72,7 @@ pub async fn get_account_usage(account: &StoredAccount) -> Result<UsageInfo> {
     match &account.auth_data {
         AuthData::ApiKey { .. } => Ok(UsageInfo {
             account_id: account.id.clone(),
+            credential_revision: None,
             plan_type: Some("api_key".to_string()),
             primary_used_percent: None,
             primary_window_minutes: None,
@@ -142,7 +144,9 @@ async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInf
     let current = account_for_passive_access(account)?;
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&current)?;
     let response = send_chatgpt_usage_request(access_token, chatgpt_account_id).await?;
-    parse_usage_response(&current.id, &current.name, response).await
+    let mut usage = parse_usage_response(&current.id, &current.name, response).await?;
+    usage.credential_revision = account_credential_revision(&current);
+    Ok(usage)
 }
 
 async fn parse_usage_response(
@@ -465,6 +469,7 @@ fn convert_payload_to_usage_info(account_id: &str, payload: RateLimitStatusPaylo
 
     UsageInfo {
         account_id: account_id.to_string(),
+        credential_revision: None,
         plan_type: Some(payload.plan_type),
         primary_used_percent: primary.as_ref().map(|w| w.used_percent),
         primary_window_minutes: primary

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -217,6 +218,25 @@ pub(crate) fn live_auth_generation(auth: Option<&AuthDotJson>) -> Result<Option<
         Ok(format!("{:x}", Sha256::digest(document)))
     })
     .transpose()
+}
+
+// Frontends compare these revisions for change detection. The process-local
+// salt keeps the identifier distinct from persistent credential fingerprints.
+pub(crate) fn credential_revision(input: &[u8]) -> String {
+    static SALT: LazyLock<[u8; 32]> = LazyLock::new(rand::random::<[u8; 32]>);
+    let mut digest = Sha256::new();
+    digest.update(*SALT);
+    digest.update(input);
+    format!("{:x}", digest.finalize())
+}
+
+pub(crate) fn account_credential_revision(account: &StoredAccount) -> Option<String> {
+    if !matches!(account.auth_data, AuthData::ChatGPT { .. }) {
+        return None;
+    }
+    account_auth_generation(account)
+        .ok()
+        .map(|generation| credential_revision(generation.as_bytes()))
 }
 
 pub(crate) fn account_auth_generation(account: &StoredAccount) -> Result<String> {
