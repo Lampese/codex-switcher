@@ -22,6 +22,7 @@ export interface RecoveryReport {
   resumed: string[];
   skipped: string[];
   failed: { session_id: string; reason: string }[];
+  unconfirmed?: { session_id: string; reason: string }[];
   timed_out: boolean;
 }
 
