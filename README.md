@@ -153,11 +153,12 @@ the last 24 hours, excludes internal subagent sessions, and queues `Continue the
 conversations whose latest failure has the `usage_limit_exceeded` error code
 or a message beginning with “You've hit your usage limit.” It skips conversations
 already continued, completed, or cancelled, and ignores error text quoted in
-chat messages or tool output. On macOS, it also captures unfinished chats whose logs
+chat messages or tool output. On macOS and Windows, it also captures unfinished chats whose logs
 are open in the Codex process tree before closing. Chats waiting for input or approval
 are excluded, and log changes are rechecked before delivery. Explicit aborts are
-never resumed, even if emitted during shutdown. Other platforms retain quota-error
-recovery. It is off by default and requires a Codex CLI
+never resumed, even if emitted during shutdown. If Windows file ownership cannot
+be verified, Switcher reports the error before closing Codex. Platforms without
+file ownership detection retain quota-error recovery. It is off by default and requires a Codex CLI
 supporting `codex queue` and a desktop app registered for `codex://` links.
 Enable desktop reopening as well. After a successful reopen, Switcher opens each
 queued conversation and waits up to 60 seconds for its recovery message in a new turn;
