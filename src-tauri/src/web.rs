@@ -28,6 +28,14 @@ struct AccountIdArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct WarmupAccountArgs {
+    #[serde(alias = "account_id")]
+    account_id: String,
+    passive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RenameAccountArgs {
     #[serde(alias = "account_id")]
     account_id: String,
@@ -159,8 +167,8 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
         }
         "refresh_all_accounts_usage" => to_json(refresh_all_accounts_usage().await?),
         "warmup_account" => {
-            let args: AccountIdArgs = parse_args(payload)?;
-            to_json(warmup_account(args.account_id).await?)
+            let args: WarmupAccountArgs = parse_args(payload)?;
+            to_json(warmup_account(args.account_id, args.passive).await?)
         }
         "warmup_all_accounts" => to_json(warmup_all_accounts().await?),
         "switch_account" => {

@@ -1037,7 +1037,7 @@ function App() {
         const window = getDueAutoWarmupForAccount(accountId, freshUsage);
         if (!window) return;
 
-        await warmupAccount(accountId);
+        await warmupAccount(accountId, true);
         markSuccessfulWarmup(accountId, Date.now(), window);
         const modeLabel = window.kind === "session" ? "5h" : "weekly";
         showWarmupToast(`Auto ${modeLabel} warm-up sent for ${accountName}`);
@@ -1168,7 +1168,7 @@ function App() {
       let failed = 0;
       for (const account of targets) {
         try {
-          await warmupAccount(account.id);
+          await warmupAccount(account.id, true);
           markSuccessfulWarmup(account.id, warmedAt);
           warmed += 1;
         } catch (err) {

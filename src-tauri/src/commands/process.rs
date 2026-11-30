@@ -86,7 +86,28 @@ pub async fn check_codex_processes() -> Result<CodexProcessInfo, String> {
 
 pub(crate) fn ensure_codex_not_running() -> Result<(), String> {
     let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
+    ensure_no_codex_roots(&pids)
+}
 
+#[cfg(not(test))]
+pub(crate) fn ensure_codex_auth_idle() -> Result<(), String> {
+    #[cfg(windows)]
+    let (pids, _) = {
+        let processes = read_windows_codex_processes().map_err(|e| e.to_string())?;
+        let desktop = classify_windows_codex_processes(&processes);
+        if desktop.0.is_empty() && windows_auth_process_running(&processes) {
+            return Err("Close the running Codex terminal or IDE app-server before changing Codex credentials".into());
+        }
+        desktop
+    };
+    #[cfg(windows)]
+    return ensure_no_codex_roots(&pids);
+
+    #[cfg(not(windows))]
+    ensure_codex_not_running()
+}
+
+fn ensure_no_codex_roots(pids: &[u32]) -> Result<(), String> {
     if pids.is_empty() {
         return Ok(());
     }
@@ -638,31 +659,18 @@ fn find_windows_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
     ))
 }
 
-// The post-switch cleanup must never touch regular Codex CLI or desktop app PIDs.
-#[cfg(windows)]
-pub(super) fn find_windows_ide_codex_helper_pids() -> anyhow::Result<Vec<u32>> {
-    Ok(select_windows_ide_codex_helper_pids(
-        &read_windows_codex_processes()?,
-    ))
-}
-
+// A terminal, IDE helper or orphaned Desktop app-server may retain auth
+// even when process discovery for closing the Desktop finds no active root.
 #[cfg(any(windows, test))]
-fn select_windows_ide_codex_helper_pids(processes: &[WindowsCodexProcess]) -> Vec<u32> {
-    let mut pids: Vec<u32> = processes
-        .iter()
-        .filter(|process| process.name.eq_ignore_ascii_case("codex.exe"))
-        .filter(|process| {
-            let command = normalize_windows_path(&process.command_line);
-            is_ide_plugin_process(&command)
-                && command
-                    .split_whitespace()
-                    .any(|arg| arg.trim_matches('"').eq_ignore_ascii_case("app-server"))
-        })
-        .map(|process| process.process_id)
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+fn windows_auth_process_running(processes: &[WindowsCodexProcess]) -> bool {
+    processes.iter().any(|process| {
+        process.name.eq_ignore_ascii_case("codex.exe")
+            && !process.command_line.split_whitespace().any(|arg| {
+                arg.trim_start_matches('"')
+                    .to_ascii_lowercase()
+                    .starts_with("--type=")
+            })
+    })
 }
 
 #[cfg(windows)]
@@ -707,7 +715,7 @@ Get-Process -Name Codex,ChatGPT -ErrorAction SilentlyContinue | ForEach-Object {
 }
 
 # Restrict WMI query on the server instead of enumerating all processes.
-Get-CimInstance -ClassName Win32_Process -Filter "Name='Codex.exe' OR Name='ChatGPT.exe'" |
+Get-CimInstance -ErrorAction Stop -ClassName Win32_Process -Filter "Name='Codex.exe' OR Name='ChatGPT.exe'" |
   ForEach-Object {
     [PSCustomObject]@{
       Name = $_.Name
@@ -1162,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn post_switch_only_restarts_identified_windows_ide_app_servers() {
+    fn terminal_and_app_servers_block_credential_writes() {
         let processes = vec![
             windows_process(
                 "Codex.exe",
@@ -1197,10 +1205,19 @@ mod tests {
                 "",
             ),
         ];
-        assert_eq!(
-            super::select_windows_ide_codex_helper_pids(&processes),
-            vec![11, 12]
-        );
+        for process in &processes {
+            assert!(super::windows_auth_process_running(std::slice::from_ref(
+                process
+            )));
+        }
+        assert!(!super::windows_auth_process_running(&[windows_process(
+            "Codex.exe",
+            14,
+            1,
+            "C:/Users/test/Codex.exe",
+            "Codex.exe --type=renderer",
+            "",
+        )]));
     }
 
     #[test]
@@ -1598,7 +1615,7 @@ fn is_windows_codex_shortcut_name(file_name: &str) -> bool {
 mod native_parity_tests {
     use super::{
         classify_windows_codex_processes, read_windows_codex_processes_native,
-        read_windows_codex_processes_with_powershell, select_windows_ide_codex_helper_pids,
+        read_windows_codex_processes_with_powershell, windows_auth_process_running,
         WindowsCodexProcess,
     };
 
@@ -1636,8 +1653,8 @@ mod native_parity_tests {
             let same = fields(&native) == fields(&powershell)
                 && classify_windows_codex_processes(&native)
                     == classify_windows_codex_processes(&powershell)
-                && select_windows_ide_codex_helper_pids(&native)
-                    == select_windows_ide_codex_helper_pids(&powershell);
+                && windows_auth_process_running(&native)
+                    == windows_auth_process_running(&powershell);
             if same {
                 let (active, _) = classify_windows_codex_processes(&native);
                 assert!(

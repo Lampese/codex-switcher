@@ -5,7 +5,8 @@ use crate::api::usage::{
     warmup_account as send_warmup, ChatGptAccountMetadata,
 };
 use crate::auth::{
-    ensure_chatgpt_tokens_fresh, get_account, load_accounts, update_account_metadata,
+    account_for_passive_access, get_account, load_accounts, lock_account_store,
+    update_account_metadata,
 };
 use crate::types::{AccountInfo, AuthData, UsageInfo, WarmupSummary};
 use futures::{stream, StreamExt};
@@ -55,7 +56,7 @@ pub async fn get_usage(app: tauri::AppHandle, account_id: String) -> Result<Usag
 }
 
 /// Refresh account metadata for a specific account.
-/// For ChatGPT accounts this ensures OAuth tokens are valid and pulls live subscription metadata.
+/// Uses existing access credentials to read live ChatGPT subscription metadata.
 /// For API key accounts this is a no-op.
 #[tauri::command]
 pub async fn refresh_account_metadata(account_id: String) -> Result<AccountInfo, String> {
@@ -66,13 +67,12 @@ pub async fn refresh_account_metadata(account_id: String) -> Result<AccountInfo,
     let (updated, live_metadata) = match &account.auth_data {
         AuthData::ApiKey { .. } => (account, None),
         AuthData::ChatGPT { .. } => {
-            let refreshed = ensure_chatgpt_tokens_fresh(&account)
-                .await
-                .map_err(|e| e.to_string())?;
+            let refreshed = account_for_passive_access(&account).map_err(|e| e.to_string())?;
             let live_metadata = fetch_chatgpt_account_metadata(&refreshed)
                 .await
                 .map_err(|e| e.to_string())?;
 
+            let _guard = lock_account_store().await.map_err(|e| e.to_string())?;
             update_account_metadata(
                 &account_id,
                 None,
@@ -112,12 +112,14 @@ pub async fn refresh_all_accounts_usage() -> Result<Vec<UsageInfo>, String> {
 
 /// Send a minimal warm-up request for one account
 #[tauri::command]
-pub async fn warmup_account(account_id: String) -> Result<(), String> {
+pub async fn warmup_account(account_id: String, passive: Option<bool>) -> Result<(), String> {
     let account = get_account(&account_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Account not found: {account_id}"))?;
 
-    send_warmup(&account).await.map_err(|e| e.to_string())?;
+    send_warmup(&account, !passive.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_string())?;
     record_manual_warmup(&account_id);
     Ok(())
 }
@@ -151,7 +153,7 @@ pub async fn warmup_all_accounts() -> Result<WarmupSummary, String> {
     let results: Vec<(String, bool)> = stream::iter(store.accounts.into_iter())
         .map(|account| async move {
             let account_id = account.id.clone();
-            let failed = send_warmup(&account).await.is_err();
+            let failed = send_warmup(&account, true).await.is_err();
             if !failed {
                 record_manual_warmup(&account_id);
             }

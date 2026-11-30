@@ -1,67 +1,271 @@
 //! Account storage module - manages reading and writing accounts.json
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 
 use crate::types::{
-    parse_chatgpt_id_token_claims, AccountsStore, AppSettings, AuthData, AuthDotJson, StoredAccount,
+    jwt_timestamp, parse_chatgpt_id_token_claims, AccountsStore, AppSettings, AuthData,
+    AuthDotJson, RefreshAttempt, StoredAccount,
 };
 
-pub fn sync_active_account_tokens(store: &mut AccountsStore, auth: &AuthDotJson) -> bool {
-    let Some(active_id) = store.active_account_id.as_deref() else {
-        return false;
-    };
-    let Some(tokens) = auth.tokens.as_ref() else {
-        return false;
-    };
-    let Some(account) = store
-        .accounts
-        .iter_mut()
-        .find(|account| account.id == active_id)
-    else {
-        return false;
-    };
-    let AuthData::ChatGPT {
-        id_token,
-        access_token,
-        refresh_token,
-        account_id,
-    } = &mut account.auth_data
-    else {
-        return false;
-    };
+/// Workspace membership alone does not identify the signed-in ChatGPT user.
+pub(crate) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
+    match &account.auth_data {
+        AuthData::ApiKey { key } => {
+            live.tokens.is_none() && live.openai_api_key.as_deref() == Some(key.as_str())
+        }
+        AuthData::ChatGPT {
+            id_token,
+            account_id,
+            ..
+        } => {
+            let Some(tokens) = live
+                .tokens
+                .as_ref()
+                .filter(|_| live.openai_api_key.is_none())
+            else {
+                return false;
+            };
+            let stored = parse_chatgpt_id_token_claims(id_token);
+            let current = parse_chatgpt_id_token_claims(&tokens.id_token);
+            let stored_workspace = stored.account_id.as_ref().or(account_id.as_ref());
+            let current_workspace = current.account_id.as_ref().or(tokens.account_id.as_ref());
+            if stored_workspace != current_workspace {
+                return false;
+            }
+            if stored_workspace.is_none() {
+                return id_token == &tokens.id_token;
+            }
+            // Compare stable user claims when both credentials have them.
+            if let Some((a, b)) = stored.user_id.as_ref().zip(current.user_id.as_ref()) {
+                return a == b;
+            }
+            if let Some((a, b)) = stored.subject.as_ref().zip(current.subject.as_ref()) {
+                return a == b;
+            }
+            if let Some((a, b)) = stored.email.as_ref().zip(current.email.as_ref()) {
+                return !a.is_empty() && a.eq_ignore_ascii_case(b);
+            }
+            id_token == &tokens.id_token
+        }
+    }
+}
 
-    let stored_account_id = parse_chatgpt_id_token_claims(id_token)
-        .account_id
-        .or_else(|| account_id.clone());
-    let current_account_id = parse_chatgpt_id_token_claims(&tokens.id_token)
+pub(crate) fn refresh_fingerprint(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+pub(crate) fn account_refresh_fingerprint(account: &StoredAccount) -> Option<String> {
+    match &account.auth_data {
+        AuthData::ApiKey { .. } => None,
+        AuthData::ChatGPT { refresh_token, .. } => Some(refresh_fingerprint(refresh_token)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sync_active_account_tokens(store: &mut AccountsStore, auth: &AuthDotJson) -> bool {
+    store
+        .active_account_id
+        .clone()
+        .is_some_and(|id| sync_saved_account_tokens(store, &id, auth))
+}
+
+/// The caller holds the Switcher store lock. Match the login itself because
+/// imports and deletions can leave the active pointer empty or out of date.
+pub(crate) fn reconcile_saved_account(
+    store: &mut AccountsStore,
+    account_id: &str,
+    live: Option<&AuthDotJson>,
+) -> Result<StoredAccount> {
+    if let Some(auth) = live {
+        if sync_saved_account_tokens(store, account_id, auth) {
+            save_accounts(store)?;
+        }
+    }
+    let account = store
+        .accounts
+        .iter()
+        .find(|account| account.id == account_id)
+        .context("Account not found")?;
+    if let Some(auth) = live {
+        anyhow::ensure!(!live_generation_unresolved(store, account, auth)?,
+            "Switcher could not determine which Codex credentials are current. Sign in again before continuing");
+    }
+    Ok(account.clone())
+}
+
+fn sync_saved_account_tokens(
+    store: &mut AccountsStore,
+    account_id: &str,
+    auth: &AuthDotJson,
+) -> bool {
+    if store.pending_auth_write.is_some() {
+        return false;
+    }
+    let Some(index) = store
+        .accounts
+        .iter()
+        .position(|account| account.id == account_id)
+    else {
+        return false;
+    };
+    let others_hold_live_token = auth.tokens.as_ref().is_some_and(|tokens| {
+        store.accounts.iter().any(|other| {
+            other.id != account_id
+                && matches!(&other.auth_data, AuthData::ChatGPT { refresh_token, .. }
+                if *refresh_token == tokens.refresh_token)
+        })
+    });
+    let account = &mut store.accounts[index];
+    let previous = account_refresh_fingerprint(account);
+    let blocked =
+        |candidate: &str| others_hold_live_token || store.refresh_attempts.contains_key(candidate);
+    if !adopt_live_tokens(account, auth, blocked) {
+        return false;
+    }
+    if let Some(previous) =
+        previous.filter(|before| Some(before) != account_refresh_fingerprint(account).as_ref())
+    {
+        store
+            .refresh_attempts
+            .entry(previous)
+            .or_insert(RefreshAttempt::Superseded);
+    }
+    true
+}
+
+pub(crate) fn adopt_live_tokens(
+    account: &mut StoredAccount,
+    auth: &AuthDotJson,
+    blocked: impl FnOnce(&str) -> bool,
+) -> bool {
+    if !live_auth_matches_account(account, auth) {
+        return false;
+    }
+    let (
+        Some(tokens),
+        AuthData::ChatGPT {
+            id_token,
+            access_token,
+            refresh_token,
+            account_id,
+        },
+    ) = (auth.tokens.as_ref(), &mut account.auth_data)
+    else {
+        return false;
+    };
+    let next_account_id = parse_chatgpt_id_token_claims(&tokens.id_token)
         .account_id
         .or_else(|| tokens.account_id.clone());
-    let (Some(stored_account_id), Some(current_account_id)) =
-        (stored_account_id, current_account_id)
-    else {
-        return false;
-    };
-    if stored_account_id != current_account_id {
+    let same_tokens = *id_token == tokens.id_token
+        && *access_token == tokens.access_token
+        && *refresh_token == tokens.refresh_token;
+    if same_tokens {
+        let changed = *account_id != next_account_id;
+        *account_id = next_account_id;
+        return changed;
+    }
+    if blocked(&refresh_fingerprint(&tokens.refresh_token)) {
         return false;
     }
 
-    let changed = *id_token != tokens.id_token
-        || *access_token != tokens.access_token
-        || *refresh_token != tokens.refresh_token
-        || account_id.as_ref() != Some(&current_account_id);
-    if !changed {
+    let newer = [
+        (
+            jwt_timestamp(access_token, "iat"),
+            jwt_timestamp(&tokens.access_token, "iat"),
+        ),
+        (
+            jwt_timestamp(access_token, "exp"),
+            jwt_timestamp(&tokens.access_token, "exp"),
+        ),
+        (
+            jwt_timestamp(id_token, "iat"),
+            jwt_timestamp(&tokens.id_token, "iat"),
+        ),
+        (
+            account
+                .auth_last_refresh
+                .map(|time| time.timestamp_millis()),
+            auth.last_refresh.map(|time| time.timestamp_millis()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(saved, live)| saved.zip(live));
+    let mut newer_found = false;
+    for (saved, live) in newer {
+        if live < saved {
+            return false;
+        }
+        newer_found |= live > saved;
+    }
+    if !newer_found {
         return false;
     }
 
     id_token.clone_from(&tokens.id_token);
     access_token.clone_from(&tokens.access_token);
     refresh_token.clone_from(&tokens.refresh_token);
-    *account_id = Some(current_account_id);
+    *account_id = next_account_id;
+    account.auth_last_refresh = auth.last_refresh;
     true
+}
+
+/// If Codex and Switcher still show different credentials for the same
+/// identity after reconciliation, Switcher must establish which is current
+/// before refreshing or discarding either copy.
+pub(crate) fn live_generation_unresolved(
+    store: &AccountsStore,
+    account: &StoredAccount,
+    live: &AuthDotJson,
+) -> Result<bool> {
+    let Some(tokens) = live.tokens.as_ref() else {
+        return Ok(false);
+    };
+    if !live_auth_matches_account(account, live)
+        || super::account_auth_generation(account)? == super::auth_generation(live)?
+    {
+        return Ok(false);
+    }
+    // Switcher already knows this exact live credential was superseded.
+    Ok(store
+        .refresh_attempts
+        .get(&refresh_fingerprint(&tokens.refresh_token))
+        != Some(&RefreshAttempt::Superseded))
+}
+
+pub(crate) fn write_credential_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Credential file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".credentials-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(&temporary)?;
+    let result = (|| -> std::io::Result<()> {
+        let written = file.write_all(contents).and_then(|()| file.sync_all());
+        drop(file);
+        written?;
+        fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.with_context(|| format!("Failed to atomically replace {}", path.display()))
 }
 
 /// Get the path to the codex-switcher config directory
@@ -146,27 +350,8 @@ pub fn save_app_settings(settings: &AppSettings) -> Result<()> {
 pub fn save_accounts(store: &AccountsStore) -> Result<()> {
     let path = get_accounts_file()?;
 
-    // Ensure the config directory exists
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
-    }
-
-    let content =
-        serde_json::to_string_pretty(store).context("Failed to serialize accounts store")?;
-
-    fs::write(&path, content)
-        .with_context(|| format!("Failed to write accounts file: {}", path.display()))?;
-
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&path, perms)?;
-    }
-
-    Ok(())
+    let content = serde_json::to_vec_pretty(store).context("Failed to serialize accounts store")?;
+    write_credential_file(&path, &content).context("Failed to write accounts file")
 }
 
 /// Add a new account to the store
@@ -187,6 +372,12 @@ fn add_account_to_store(
         anyhow::bail!("An account with name '{}' already exists", account.name);
     }
 
+    if let Some(fingerprint) = account_refresh_fingerprint(&account) {
+        anyhow::ensure!(!store.refresh_attempts.contains_key(&fingerprint)
+            && !store.accounts.iter().any(|existing| {
+                account_refresh_fingerprint(existing).as_ref() == Some(&fingerprint)
+            }), "This refresh credential was already used or is already saved. Sign in again to add a new login");
+    }
     let account_clone = account.clone();
     store.accounts.push(account);
     Ok(account_clone)
@@ -203,25 +394,20 @@ pub fn remove_account(account_id: &str) -> Result<()> {
         anyhow::bail!("Account not found: {account_id}");
     }
 
+    if store
+        .pending_auth_write
+        .as_ref()
+        .is_some_and(|pending| pending.account_id == account_id)
+    {
+        // The user explicitly removed the intended target of an incomplete switch.
+        store.pending_auth_write = None;
+    }
+
     // If we removed the active account, clear it or set to first available
     if store.active_account_id.as_deref() == Some(account_id) {
         store.active_account_id = store.accounts.first().map(|a| a.id.clone());
     }
 
-    save_accounts(&store)?;
-    Ok(())
-}
-
-/// Update the active account ID
-pub fn set_active_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
-
-    // Verify the account exists
-    if !store.accounts.iter().any(|a| a.id == account_id) {
-        anyhow::bail!("Account not found: {account_id}");
-    }
-
-    store.active_account_id = Some(account_id.to_string());
     save_accounts(&store)?;
     Ok(())
 }
@@ -240,18 +426,6 @@ pub fn get_active_account() -> Result<Option<StoredAccount>> {
         None => return Ok(None),
     };
     Ok(store.accounts.into_iter().find(|a| a.id == *active_id))
-}
-
-/// Update an account's last_used_at timestamp
-pub fn touch_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
-
-    if let Some(account) = store.accounts.iter_mut().find(|a| a.id == account_id) {
-        account.last_used_at = Some(chrono::Utc::now());
-        save_accounts(&store)?;
-    }
-
-    Ok(())
 }
 
 /// Update an account's metadata (name, email, plan_type, subscription expiry)
@@ -320,61 +494,6 @@ pub fn update_account_metadata(
     Ok(updated)
 }
 
-/// Update ChatGPT OAuth tokens for an account and return the updated account.
-pub fn update_account_chatgpt_tokens(
-    account_id: &str,
-    id_token: String,
-    access_token: String,
-    refresh_token: String,
-    chatgpt_account_id: Option<String>,
-    email: Option<String>,
-    plan_type: Option<String>,
-    subscription_expires_at: Option<DateTime<Utc>>,
-) -> Result<StoredAccount> {
-    let mut store = load_accounts()?;
-
-    let account = store
-        .accounts
-        .iter_mut()
-        .find(|a| a.id == account_id)
-        .context("Account not found")?;
-
-    match &mut account.auth_data {
-        AuthData::ChatGPT {
-            id_token: stored_id_token,
-            access_token: stored_access_token,
-            refresh_token: stored_refresh_token,
-            account_id: stored_account_id,
-        } => {
-            *stored_id_token = id_token;
-            *stored_access_token = access_token;
-            *stored_refresh_token = refresh_token;
-            if let Some(new_account_id) = chatgpt_account_id {
-                *stored_account_id = Some(new_account_id);
-            }
-        }
-        AuthData::ApiKey { .. } => {
-            anyhow::bail!("Cannot update OAuth tokens for an API key account");
-        }
-    }
-
-    if let Some(new_email) = email {
-        account.email = Some(new_email);
-    }
-
-    if let Some(new_plan_type) = plan_type {
-        account.plan_type = Some(new_plan_type);
-    }
-
-    if let Some(subscription_expires_at) = subscription_expires_at {
-        account.subscription_expires_at = Some(subscription_expires_at);
-    }
-
-    let updated = account.clone();
-    save_accounts(&store)?;
-    Ok(updated)
-}
-
 /// Get the list of masked account IDs
 pub fn get_masked_account_ids() -> Result<Vec<String>> {
     let store = load_accounts()?;
@@ -401,7 +520,7 @@ mod tests {
             None,
             None,
             None,
-            format!("id-{suffix}"),
+            id_token_with_account_id(account_id, suffix),
             format!("access-{suffix}"),
             format!("refresh-{suffix}"),
             Some(account_id.into()),
@@ -412,7 +531,7 @@ mod tests {
         AuthDotJson {
             openai_api_key: None,
             tokens: Some(TokenData {
-                id_token: format!("id-{suffix}"),
+                id_token: id_token_with_account_id(account_id, suffix),
                 access_token: format!("access-{suffix}"),
                 refresh_token: format!("refresh-{suffix}"),
                 account_id: Some(account_id.into()),
@@ -429,8 +548,13 @@ mod tests {
     }
 
     fn id_token_with_account_id(account_id: &str, suffix: &str) -> String {
-        let payload =
-            format!(r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#);
+        let issued_at = if suffix == "a2" { 20 } else { 10 };
+        let payload = serde_json::json!({
+            "sub": "synthetic-user",
+            "iat": issued_at,
+            "https://api.openai.com/auth": {"chatgpt_account_id": account_id}
+        })
+        .to_string();
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
         format!("header.{encoded}.{suffix}")
     }
@@ -490,7 +614,9 @@ mod tests {
         assert_eq!(refresh_token(&store.accounts[0]), "refresh-a1");
 
         let mut auth_without_identity = auth("workspace-a", "unknown");
-        auth_without_identity.tokens.as_mut().unwrap().account_id = None;
+        let tokens = auth_without_identity.tokens.as_mut().unwrap();
+        tokens.account_id = None;
+        tokens.id_token = "opaque-id-token".into();
         assert!(!sync_active_account_tokens(
             &mut store,
             &auth_without_identity
@@ -572,5 +698,56 @@ mod tests {
         };
         assert_eq!(account_id.as_deref(), Some("workspace-a"));
         assert_eq!(refresh_token(&store.accounts[0]), "refresh-a2");
+    }
+    #[test]
+    fn workspace_id_cannot_override_a_different_user() {
+        let mut saved = account("A", "shared-workspace", "a1");
+        let AuthData::ChatGPT { id_token, .. } = &mut saved.auth_data else {
+            panic!("expected ChatGPT credentials");
+        };
+        *id_token = test_id_token("alice@example.com", 10);
+        let mut store = AccountsStore {
+            active_account_id: Some(saved.id.clone()),
+            accounts: vec![saved],
+            ..AccountsStore::default()
+        };
+        let mut live = auth("shared-workspace", "b1");
+        live.tokens.as_mut().unwrap().id_token = test_id_token("bob@example.com", 20);
+
+        assert!(!sync_active_account_tokens(&mut store, &live));
+        assert_eq!(refresh_token(&store.accounts[0]), "refresh-a1");
+    }
+
+    #[test]
+    fn older_live_access_cannot_replace_saved_rotation() {
+        let mut saved = account("A", "shared-workspace", "a2");
+        let AuthData::ChatGPT {
+            id_token,
+            access_token,
+            ..
+        } = &mut saved.auth_data
+        else {
+            panic!("expected ChatGPT credentials");
+        };
+        *id_token = test_id_token("alice@example.com", 20);
+        access_token.clone_from(id_token);
+        let mut store = AccountsStore {
+            active_account_id: Some(saved.id.clone()),
+            accounts: vec![saved],
+            ..AccountsStore::default()
+        };
+        let mut live = auth("shared-workspace", "a1");
+        let tokens = live.tokens.as_mut().unwrap();
+        tokens.id_token = test_id_token("alice@example.com", 10);
+        tokens.access_token.clone_from(&tokens.id_token);
+
+        assert!(!sync_active_account_tokens(&mut store, &live));
+        assert_eq!(refresh_token(&store.accounts[0]), "refresh-a2");
+    }
+
+    fn test_id_token(email: &str, issued_at: i64) -> String {
+        let claims = serde_json::json!({"email": email, "iat": issued_at});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("header.{encoded}.signature")
     }
 }

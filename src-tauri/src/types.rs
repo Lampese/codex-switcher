@@ -3,6 +3,8 @@
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use uuid::Uuid;
 
 /// The main storage structure for all accounts
@@ -17,6 +19,30 @@ pub struct AccountsStore {
     /// Set of account IDs that are masked (hidden)
     #[serde(default)]
     pub masked_account_ids: Vec<String>,
+    /// Local record of refresh credentials that must not be submitted again.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) refresh_attempts: HashMap<String, RefreshAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_auth_write: Option<PendingAuthWrite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RefreshAttempt {
+    Uncertain,
+    Superseded,
+    Expired,
+    Reused,
+    Invalidated,
+    InvalidGrant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingAuthWrite {
+    pub account_id: String,
+    pub path: PathBuf,
+    pub previous_generation: Option<String>,
+    pub activate: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +92,8 @@ impl Default for AccountsStore {
             accounts: Vec::new(),
             active_account_id: None,
             masked_account_ids: Vec::new(),
+            refresh_attempts: HashMap::new(),
+            pending_auth_write: None,
         }
     }
 }
@@ -88,6 +116,9 @@ pub struct StoredAccount {
     pub auth_mode: AuthMode,
     /// Authentication credentials
     pub auth_data: AuthData,
+    /// Time credentials were issued or refreshed, if known. Switching does not advance it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_last_refresh: Option<DateTime<Utc>>,
     /// When the account was added
     pub created_at: DateTime<Utc>,
     /// Last time this account was used
@@ -131,6 +162,7 @@ impl StoredAccount {
             subscription_expires_at: None,
             auth_mode: AuthMode::ApiKey,
             auth_data: AuthData::ApiKey { key: api_key },
+            auth_last_refresh: None,
             created_at: Utc::now(),
             last_used_at: None,
         }
@@ -161,6 +193,7 @@ impl StoredAccount {
                 refresh_token,
                 account_id,
             },
+            auth_last_refresh: None,
             created_at: Utc::now(),
             last_used_at: None,
         }
@@ -269,31 +302,26 @@ pub enum AuthData {
 #[derive(Debug, Clone, Default)]
 pub struct ChatGptIdTokenClaims {
     pub email: Option<String>,
+    pub user_id: Option<String>,
+    pub subject: Option<String>,
     pub plan_type: Option<String>,
     pub account_id: Option<String>,
     pub subscription_expires_at: Option<DateTime<Utc>>,
 }
 
 pub fn parse_chatgpt_id_token_claims(id_token: &str) -> ChatGptIdTokenClaims {
-    let parts: Vec<&str> = id_token.split('.').collect();
-    if parts.len() != 3 {
+    let Some(json) = jwt_payload(id_token) else {
         return ChatGptIdTokenClaims::default();
-    }
-
-    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1]) {
-        Ok(bytes) => bytes,
-        Err(_) => return ChatGptIdTokenClaims::default(),
     };
-
-    let json: serde_json::Value = match serde_json::from_slice(&payload) {
-        Ok(value) => value,
-        Err(_) => return ChatGptIdTokenClaims::default(),
-    };
-
     let auth_claims = json.get("https://api.openai.com/auth");
 
     ChatGptIdTokenClaims {
         email: json.get("email").and_then(|v| v.as_str()).map(String::from),
+        user_id: auth_claims
+            .and_then(|auth| auth.get("chatgpt_user_id"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        subject: json.get("sub").and_then(|v| v.as_str()).map(String::from),
         plan_type: auth_claims
             .and_then(|auth| auth.get("chatgpt_plan_type"))
             .and_then(|v| v.as_str())
@@ -308,6 +336,24 @@ pub fn parse_chatgpt_id_token_claims(id_token: &str) -> ChatGptIdTokenClaims {
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .map(|value| value.with_timezone(&Utc)),
     }
+}
+
+pub(crate) fn jwt_payload(token: &str) -> Option<serde_json::Value> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let encoded = parts.next()?;
+    let _signature = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()?;
+    serde_json::from_slice(&payload).ok()
+}
+
+pub(crate) fn jwt_timestamp(token: &str, claim: &str) -> Option<i64> {
+    jwt_payload(token)?.get(claim)?.as_i64()
 }
 
 // ============================================================================
