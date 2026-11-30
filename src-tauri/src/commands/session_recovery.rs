@@ -55,12 +55,24 @@ pub struct RecoveryProgress {
 
 #[tauri::command]
 pub async fn prepare_codex_session_recovery() -> Result<usize, String> {
-    let open = super::running_recovery::open_rollouts().await?;
-    prepare_sessions(&open)
+    #[cfg(not(windows))]
+    let sessions = {
+        let open = super::running_recovery::open_rollouts().await?;
+        find_recoverable_sessions(&open)
+    };
+    #[cfg(windows)]
+    let sessions = tokio::task::spawn_blocking(find_windows_recoverable_sessions)
+        .await
+        .map_err(|error| error.to_string())??;
+    store_pending_sessions(sessions)
 }
 
+#[cfg(test)]
 fn prepare_sessions(open: &std::collections::HashSet<PathBuf>) -> Result<usize, String> {
-    let sessions = find_recoverable_sessions(&open);
+    store_pending_sessions(find_recoverable_sessions(open))
+}
+
+fn store_pending_sessions(sessions: Vec<StoppedSession>) -> Result<usize, String> {
     let count = sessions.len();
     *PENDING_SESSIONS.lock().map_err(|error| error.to_string())? = sessions;
     Ok(count)
@@ -434,63 +446,118 @@ fn find_quota_stopped_sessions() -> Vec<StoppedSession> {
     find_recoverable_sessions(&std::collections::HashSet::new())
 }
 
+#[cfg(any(not(windows), test))]
 fn find_recoverable_sessions(open: &std::collections::HashSet<PathBuf>) -> Vec<StoppedSession> {
+    scan_recoverable_sessions(|path| {
+        open.contains(path)
+            .then(|| super::running_recovery::capture(path))
+            .flatten()
+    })
+}
+
+#[cfg(windows)]
+fn find_windows_recoverable_sessions() -> Result<Vec<StoppedSession>, String> {
+    let owners = super::process::recovery_process_targets()?;
+    find_windows_recoverable_sessions_for(&owners)
+}
+
+#[cfg(windows)]
+fn find_windows_recoverable_sessions_for(
+    owners: &std::collections::HashSet<u32>,
+) -> Result<Vec<StoppedSession>, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut inventory_error = None;
+    let sessions = scan_recoverable_sessions(|path| {
+        if owners.is_empty() {
+            return None;
+        }
+        if std::time::Instant::now() >= deadline {
+            inventory_error
+                .get_or_insert_with(|| "Inspecting running Windows Codex chats timed out".into());
+            return None;
+        }
+        // Check the log first so idle conversations do not require a Win32 query.
+        let running = super::running_recovery::capture(path)?;
+        match super::running_recovery::windows_rollout_owners(path) {
+            Ok(pids) => pids
+                .iter()
+                .any(|pid| owners.contains(pid))
+                .then_some(running),
+            Err(error) => {
+                inventory_error.get_or_insert_with(|| {
+                    format!("Could not verify which Codex process owns a running chat: {error}")
+                });
+                None
+            }
+        }
+    });
+    match inventory_error {
+        Some(error) => Err(error),
+        None => Ok(sessions),
+    }
+}
+
+fn scan_recoverable_sessions(
+    capture_running: impl FnMut(&Path) -> Option<super::running_recovery::RunningTurn>,
+) -> Vec<StoppedSession> {
     let Ok(home) = crate::auth::get_codex_home() else {
         return Vec::new();
     };
-    let root = home.join("sessions");
+    scan_session_dir(&home.join("sessions"), capture_running)
+}
+
+fn scan_session_dir(
+    root: &Path,
+    mut capture_running: impl FnMut(&Path) -> Option<super::running_recovery::RunningTurn>,
+) -> Vec<StoppedSession> {
     let now = SystemTime::now();
-    let mut sessions = Vec::new();
-    collect_jsonl(&root, &now, &mut sessions, open);
-    sessions.sort_by(|(left, _), (right, _)| right.cmp(left));
-    sessions
+    let mut rollouts = Vec::new();
+    collect_recent_rollouts(root, &now, &mut rollouts);
+    rollouts.sort_by(|(left, _), (right, _)| right.cmp(left));
+    rollouts
         .into_iter()
+        .filter_map(|(_, path)| {
+            let id = session_id(&path)?;
+            let running = capture_running(&path);
+            if running.is_none() && !has_usage_limit_failure(&path) {
+                return None;
+            }
+            Some(StoppedSession { id, path, running })
+        })
         .take(MAX_SESSIONS)
-        .map(|(_, id)| id)
         .collect()
 }
 
-fn collect_jsonl(
+fn collect_recent_rollouts(
     root: &Path,
     now: &SystemTime,
-    sessions: &mut Vec<(SystemTime, StoppedSession)>,
-    open: &std::collections::HashSet<PathBuf>,
+    rollouts: &mut Vec<(SystemTime, PathBuf)>,
 ) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            collect_jsonl(&path, now, sessions, open);
-        } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
-            && is_recent(&path, now)
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_recent_rollouts(&path, now, rollouts);
+        } else if kind.is_file()
+            && path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         {
-            let running = open
-                .contains(&path)
-                .then(|| super::running_recovery::capture(&path))
-                .flatten();
-            if running.is_none() && !has_usage_limit_failure(&path) {
-                continue;
-            }
-            if let (Some(modified), Some(id)) = (
-                fs::metadata(&path)
-                    .ok()
-                    .and_then(|metadata| metadata.modified().ok()),
-                session_id(&path),
-            ) {
-                sessions.push((modified, StoppedSession { id, path, running }));
+            if let Some(modified) = recent_modified(&path, now) {
+                rollouts.push((modified, path));
             }
         }
     }
 }
 
-fn is_recent(path: &Path, now: &SystemTime) -> bool {
-    fs::metadata(path)
+fn recent_modified(path: &Path, now: &SystemTime) -> Option<SystemTime> {
+    let modified = fs::metadata(path)
         .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age.as_secs() <= ACTIVE_WINDOW_SECS)
+        .ok()?;
+    (now.duration_since(modified).ok()?.as_secs() <= ACTIVE_WINDOW_SECS).then_some(modified)
 }
 
 fn session_id(path: &Path) -> Option<String> {
@@ -586,6 +653,83 @@ fn is_usage_limit_error(error: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checks_recent_rollouts_newest_first_before_selecting_candidates() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let root = crate::auth::get_codex_home().unwrap().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, minutes_ago) in [("newest", 1), ("older", 3), ("middle", 2)] {
+            let path = root.join(format!("{name}.jsonl"));
+            let metadata = json!({"type":"session_meta", "payload":{"id":uuid::Uuid::new_v4()}});
+            std::fs::write(&path, format!("{metadata}\n")).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(60 * minutes_ago))
+                .unwrap();
+        }
+        let mut checked = Vec::new();
+        let candidates = super::scan_session_dir(&root, |path| {
+            checked.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+            None
+        });
+        assert!(candidates.is_empty());
+        assert_eq!(checked, ["newest", "middle", "older"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_recovers_owned_running_chats_and_quota_failures() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let root = crate::auth::get_codex_home().unwrap().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut held_files = Vec::new();
+        let mut expected = Vec::new();
+        for (name, keep_open, payload) in [
+            (
+                "goal",
+                true,
+                event(json!({"type":"task_started", "turn_attribution":{"turn_trigger":"goal"}})),
+            ),
+            ("chat", true, event(json!({"type":"task_started"}))),
+            ("unowned", false, event(json!({"type":"task_started"}))),
+            ("completed", true, event(json!({"type":"task_complete"}))),
+            ("quota", false, quota_failure()),
+        ] {
+            let path = root.join(format!("{name}.jsonl"));
+            let id = uuid::Uuid::new_v4().to_string();
+            let metadata = json!({"type":"session_meta", "payload":{"id":id}});
+            std::fs::write(&path, format!("{metadata}\n{payload}\n")).unwrap();
+            if keep_open {
+                held_files.push(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap(),
+                );
+            }
+            if matches!(name, "goal" | "chat" | "quota") {
+                expected.push((id, keep_open));
+            }
+        }
+        let sessions =
+            super::find_windows_recoverable_sessions_for(&std::collections::HashSet::from([
+                std::process::id(),
+            ]))
+            .unwrap();
+        let mut found: Vec<_> = sessions
+            .into_iter()
+            .map(|session| (session.id, session.running.is_some()))
+            .collect();
+        found.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+        drop(held_files);
+    }
+
+
     use super::has_usage_limit_failure_lines;
     use serde_json::{json, Value};
 
@@ -1188,11 +1332,14 @@ mod tests {
             .await
             .unwrap();
         let root = dirs::home_dir().unwrap().join(".codex/sessions");
-        let mut sessions = Vec::new();
-        super::collect_jsonl(&root, &std::time::SystemTime::now(), &mut sessions, &open);
+        let sessions = super::scan_session_dir(&root, |path| {
+            open.contains(path)
+                .then(|| super::super::running_recovery::capture(path))
+                .flatten()
+        });
         let running = sessions
             .iter()
-            .filter(|(_, session)| session.running.is_some())
+            .filter(|session| session.running.is_some())
             .count();
         println!(
             "Open rollout files: {}; recoverable running chats: {running}",
