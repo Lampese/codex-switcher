@@ -250,7 +250,7 @@ fn close_codex_processes_blocking(
     })
 }
 
-#[cfg(any(unix, test))]
+#[cfg(target_os = "macos")]
 fn expand_process_targets(root_pids: &[u32], snapshot: Option<&UnixProcessSnapshot>) -> Vec<u32> {
     let mut targets = Vec::new();
     let mut visited = HashSet::new();
@@ -290,28 +290,100 @@ fn desktop_close_targets(root_pids: &[u32], snapshot: Option<&UnixProcessSnapsho
         return root_pids.to_vec();
     };
     let mut targets = Vec::new();
-    for root in root_pids {
-        let bundle = snapshot.commands.get(root).and_then(|command| {
-            command
-                .split_once(".app/Contents/")
-                .map(|(bundle, _)| bundle)
-        });
-        targets.extend(
-            expand_process_targets(&[*root], Some(snapshot))
-                .into_iter()
-                .filter(|pid| {
-                    *pid == *root
-                        || bundle.is_some_and(|bundle| {
-                            snapshot.commands.get(pid).is_some_and(|command| {
-                                command
-                                    .strip_prefix(bundle)
-                                    .is_some_and(|rest| rest.starts_with(".app/Contents/"))
-                            })
-                        })
-                }),
-        );
+    let mut visited = HashSet::new();
+    for &root in root_pids {
+        let bundle = snapshot
+            .commands
+            .get(&root)
+            .and_then(|command| desktop_bundle_path(command));
+        let start = targets.len();
+        let mut pending = vec![root];
+        while let Some(pid) = pending.pop() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            targets.push(pid);
+            if let (Some(bundle), Some(children)) = (bundle, snapshot.children_by_parent.get(&pid))
+            {
+                // Follow only Desktop-owned branches. A shell started in the
+                // built-in terminal can launch the same binary as the app.
+                pending.extend(children.iter().copied().filter(|child| {
+                    snapshot
+                        .commands
+                        .get(child)
+                        .is_some_and(|command| desktop_child_role(bundle, command))
+                }));
+            }
+        }
+        targets[start..].reverse();
     }
     targets
+}
+
+#[cfg(any(unix, test))]
+fn desktop_bundle_path(command: &str) -> Option<&str> {
+    command
+        .trim_start()
+        .trim_start_matches('"')
+        .rsplit_once(".app/Contents/MacOS/")
+        .map(|(bundle, _)| bundle)
+}
+
+#[cfg(any(unix, test))]
+fn desktop_child_arguments(rest: &str, quoted: bool) -> Option<&str> {
+    let rest = if quoted {
+        rest.strip_prefix('"')?
+    } else {
+        rest
+    };
+    if rest.starts_with(char::is_whitespace) {
+        rest.split_whitespace().next()
+    } else {
+        None
+    }
+}
+
+#[cfg(any(unix, test))]
+fn desktop_child_role(bundle: &str, command: &str) -> bool {
+    let command = command.trim_start();
+    let quoted = command.starts_with('"');
+    let Some(path_and_arguments) = command
+        .trim_start_matches('"')
+        .strip_prefix(bundle)
+        .and_then(|rest| rest.strip_prefix(".app/Contents/"))
+    else {
+        return false;
+    };
+    if let Some(rest) = path_and_arguments.strip_prefix("Resources/codex") {
+        return matches!(
+            desktop_child_arguments(rest, quoted),
+            Some("app-server" | "exec-server")
+        );
+    }
+    let Some((helper_bundle, executable)) = path_and_arguments
+        .strip_prefix("Frameworks/")
+        .and_then(|rest| rest.split_once(".app/Contents/MacOS/"))
+    else {
+        return false;
+    };
+    let name = helper_bundle.rsplit('/').next().unwrap_or_default();
+    let known_name = ["Codex Helper", "Codex (", "ChatGPT Helper", "ChatGPT ("]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+    known_name
+        && executable
+            .strip_prefix(name)
+            .and_then(|rest| desktop_child_arguments(rest, quoted))
+            .is_some_and(|arg| {
+                matches!(
+                    arg,
+                    "--type=renderer"
+                        | "--type=utility"
+                        | "--type=gpu-process"
+                        | "--type=zygote"
+                        | "--type=crashpad-handler"
+                )
+            })
 }
 
 #[cfg(target_os = "macos")]
@@ -548,7 +620,25 @@ fn classify_unix_codex_processes(
                 .rsplit('/')
                 .next()
                 .is_some_and(|exe| exe.eq_ignore_ascii_case("codex"));
-        is_codex && !managed.contains(pid)
+        let bundled_cli = processes.desktop_pids.iter().any(|root| {
+            let bundle = snapshot
+                .commands
+                .get(root)
+                .and_then(|command| desktop_bundle_path(command));
+            bundle.is_some_and(|bundle| {
+                command
+                    .trim_start()
+                    .trim_start_matches('"')
+                    .strip_prefix(bundle)
+                    .and_then(|rest| rest.strip_prefix(".app/Contents/Resources/codex"))
+                    .is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest.starts_with('"')
+                            || rest.starts_with(char::is_whitespace)
+                    })
+            })
+        });
+        (is_codex || bundled_cli) && !managed.contains(pid)
     });
     processes
 }
@@ -1320,6 +1410,34 @@ mod tests {
         assert!(classify(&[backend]).0.independent_auth);
         assert!(super::parse_unix_process_snapshot("", 100).is_err());
         assert!(super::parse_unix_process_snapshot("10 1 ? /usr/local/bin/codex", 100).is_err());
+    }
+
+    #[test]
+    fn unix_bundled_cli_from_the_desktop_terminal_is_independent() {
+        let desktop = "10 1 100 /Applications/Work Tools/Codex.app/Contents/MacOS/Codex";
+        let backend =
+            "11 10 100 /Applications/Work Tools/Codex.app/Contents/Resources/codex app-server";
+        let renderer = "12 10 100 /Applications/Work Tools/Codex.app/Contents/Frameworks/Codex Helper (Renderer).app/Contents/MacOS/Codex Helper (Renderer) --type=renderer";
+        let shell = "13 10 100 /bin/zsh";
+        let unrelated =
+            "19 10 100 /Applications/Work Tools/Codex.app/Contents/Resources/diagnostics";
+        let foreign = "20 10 200 /Applications/Work Tools/Codex.app/Contents/Resources/codex exec";
+        let names = [(10, "Codex".into()), (11, "codex".into())].into();
+        for (cli, blocked) in [
+            ("", false),
+            ("14 13 100 /Applications/Work Tools/Codex.app/Contents/Resources/codex exec", true),
+            ("14 13 100 /Applications/Work Tools/Codex.app/Contents/Resources/codex", true),
+            ("14 13 100 /Applications/Work Tools/Codex.app/Contents/Resources/codex app-server", true),
+            ("14 10 100 /Applications/Work Tools/Codex.app/Contents/Resources/codex exec \"app-server\"", true),
+        ] {
+            let list = [desktop, backend, renderer, shell, unrelated, foreign, cli].join("\n");
+            let snapshot = super::parse_unix_process_snapshot(&list, 100).unwrap();
+            let processes = super::classify_unix_codex_processes(&snapshot, &names);
+            assert_eq!(processes.independent_auth, blocked, "{cli}");
+            let mut targets = super::desktop_close_targets(&processes.desktop_pids, Some(&snapshot));
+            targets.sort_unstable();
+            assert_eq!(targets, [10, 11, 12]);
+        }
     }
 
     #[test]
