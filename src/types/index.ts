@@ -108,6 +108,7 @@ export interface CodexProcessInfo {
   count: number;
   background_count: number;
   can_switch: boolean;
+  blocked_reason: string | null;
   pids: number[];
 }
 

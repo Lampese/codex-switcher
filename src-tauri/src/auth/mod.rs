@@ -2,6 +2,8 @@
 
 pub mod oauth_server;
 pub mod storage;
+#[cfg(windows)]
+mod storage_windows;
 pub mod switcher;
 pub mod token_refresh;
 
