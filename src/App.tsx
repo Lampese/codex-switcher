@@ -1,4 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
+import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AuthFailureObservation, type AutoSwitchPool, type SwitchOutcome } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
@@ -43,7 +45,7 @@ import {
   type AutoWarmupWindowKind,
 } from "./lib/autoWarmupPolicy";
 import { getTauriWindow } from "./lib/tauriWindow";
-import { readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState, type RecoveryProgress, type RecoveryReport } from "./lib/sessionRecovery";
+import { finishSessionRecovery, readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState } from "./lib/sessionRecovery";
 import "./App.css";
 
 const AUTO_WARMUP_CHECK_INTERVAL_MS = 30 * 1000;
@@ -51,10 +53,12 @@ const AUTO_WARMUP_RETRY_BACKOFF_MS = 60 * 1000;
 const LIMIT_FULL_THRESHOLD = 99.5;
 const ACCOUNT_SEARCH_THRESHOLD = 8;
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
+const CODEX_DESKTOP_SWITCH_BLOCK = "Cannot switch accounts while ";
 const CLOSE_BEHAVIOR_REQUESTED_EVENT = "close-behavior-requested";
 interface SwitchAccountBlockedPayload {
   accountId?: string;
   error?: string;
+  canCloseDesktop?: boolean;
 }
 interface CloseBehaviorRequestedPayload {
   requestId?: number;
@@ -181,6 +185,11 @@ function matchesAccountSearch(
 }
 
 function App() {
+  const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
+  const { pool: autoSwitchPool, observation: authFailureObservation } = useMemo(
+    (): { pool: AutoSwitchPool; observation: AuthFailureObservation } => ({ pool: new Map(), observation: { current: null } }),
+    [autoSwitchEnabled],
+  );
   const {
     accounts,
     loading,
@@ -188,6 +197,7 @@ function App() {
     loadAccounts,
     refreshUsage,
     refreshSingleUsage,
+    pollUsage,
     warmupAccount,
     warmupAllAccounts,
     switchAccount,
@@ -201,7 +211,7 @@ function App() {
     cancelOAuthLogin,
     loadMaskedAccountIds,
     saveMaskedAccountIds,
-  } = useAccounts();
+  } = useAccounts(isTauriRuntime() && autoSwitchEnabled ? autoSwitchPool : undefined, authFailureObservation);
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
@@ -265,6 +275,8 @@ function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [autoResumeSessions, setAutoResumeSessions] = useState(() => readAutoResumeSessions());
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
+  const autoSwitchEnabledRef = useRef(autoSwitchEnabled);
+  autoSwitchEnabledRef.current = autoSwitchEnabled;
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const forceCloseInFlightRef = useRef(false);
@@ -461,6 +473,7 @@ function App() {
           prev &&
           prev.can_switch === info.can_switch &&
           prev.count === info.count &&
+          prev.blocked_reason === info.blocked_reason &&
           prev.background_count === info.background_count &&
           prev.pids.length === info.pids.length &&
           prev.pids.every((pid, index) => pid === info.pids[index])
@@ -584,29 +597,25 @@ function App() {
   }, []);
 
   const handleSwitch = async (accountId: string) => {
+    if (autoSwitcher.inFlight.current || forceCloseInFlightRef.current) return;
     try {
       setSwitchingId(accountId);
-      const latestProcessInfo = await checkProcesses();
-      if (!latestProcessInfo) {
-        showWarmupToast("Could not check running Codex processes. Try again.", true);
-        return;
-      }
-      if (!latestProcessInfo.can_switch) {
-        setPendingSwitchAccountId(accountId);
-        setForceCloseConfirmOpen(true);
-        return;
-      }
-
       await switchAccount(accountId);
     } catch (err) {
-      console.error("Failed to switch account:", err);
-      const latestProcessInfo = await checkProcesses();
-      if (latestProcessInfo && !latestProcessInfo.can_switch) {
-        setPendingSwitchAccountId(accountId);
-        setForceCloseConfirmOpen(true);
-      } else {
-        showWarmupToast(`Switch failed: ${formatWarmupError(err)}`, true);
+      const message = formatWarmupError(err);
+      if (message.startsWith(CODEX_DESKTOP_SWITCH_BLOCK)) {
+        const latestProcessInfo = await checkProcesses();
+        if (latestProcessInfo?.blocked_reason) {
+          showWarmupToast(latestProcessInfo.blocked_reason, true);
+          return;
+        }
+        if (latestProcessInfo && latestProcessInfo.count > 0) {
+          setPendingSwitchAccountId(accountId);
+          setForceCloseConfirmOpen(true);
+          return;
+        }
       }
+      showWarmupToast(`Switch failed: ${message}`, true);
     } finally {
       setSwitchingId(null);
     }
@@ -716,11 +725,19 @@ function App() {
       unlisten = await listen<SwitchAccountBlockedPayload>(
         SWITCH_ACCOUNT_BLOCKED_EVENT,
         async (event) => {
-          if (forceCloseInFlightRef.current) return;
+          if (forceCloseInFlightRef.current || autoSwitcher.inFlight.current) return;
+          if (!event.payload?.canCloseDesktop) {
+            showWarmupToast(event.payload?.error || "Account switch failed.", true);
+            return;
+          }
           const latestProcessInfo = await checkProcesses();
-          const accountId = event.payload?.accountId;
+          const accountId = event.payload.accountId;
+          if (latestProcessInfo?.blocked_reason) {
+            showWarmupToast(latestProcessInfo.blocked_reason, true);
+            return;
+          }
 
-          if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
+          if (accountId && latestProcessInfo && latestProcessInfo.count > 0) {
             setPendingSwitchAccountId(accountId);
             setForceCloseConfirmOpen(true);
             return;
@@ -812,6 +829,15 @@ function App() {
     let reopened = false;
     setIsCompletingForceClose(true);
     try {
+      const latestProcessInfo = await checkProcesses();
+      if (!latestProcessInfo || latestProcessInfo.blocked_reason) {
+        setForceCloseConfirmOpen(false);
+        showWarmupToast(
+          latestProcessInfo?.blocked_reason || "Could not check running Codex processes. Try again.",
+          true,
+        );
+        return;
+      }
       if (accountId && autoResumeSessions && shouldReopen) {
         preparedRecoveryCount = await invokeBackend<number>("prepare_codex_session_recovery");
       }
@@ -827,6 +853,9 @@ function App() {
       }
       const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
       if (!result?.processInfo?.can_switch) {
+        if (result?.processInfo?.blocked_reason) {
+          showWarmupToast(result.processInfo.blocked_reason, true);
+        }
         if (preparedRecoveryCount > 0) {
           await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
         }
@@ -850,26 +879,17 @@ function App() {
           }
         },
       );
-      if (preparedRecoveryCount > 0 && reopened) {
-        setRecoveryState({ status: "running", progress: { completed: 0, total: preparedRecoveryCount, current_session_id: null } });
-        let acceptingProgress = true;
-        try {
-          const { Channel } = await import("@tauri-apps/api/core");
-          const onProgress = new Channel<RecoveryProgress>((progress) => {
-            if (acceptingProgress) setRecoveryState({ status: "running", progress });
-          });
-          const report = await invokeBackend<RecoveryReport>("resume_codex_session_recovery", { onProgress });
-          acceptingProgress = false;
-          setRecoveryState({ status: "complete", report });
-        } catch (err) {
-          acceptingProgress = false;
-          setRecoveryState({ status: "error", message: `Account switched, but auto-resume failed: ${formatWarmupError(err)}` });
-        }
-      } else if (preparedRecoveryCount > 0) {
-        await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
-      } else if (accountId && autoResumeSessions && reopened) {
-        setRecoveryState({ status: "complete", report: { resumed: [], skipped: [], failed: [], timed_out: false } });
-      }
+      const recoveryCount = preparedRecoveryCount;
+      preparedRecoveryCount = 0;
+      await finishSessionRecovery({
+        preparedCount: recoveryCount,
+        reopened,
+        enabled: autoResumeSessions,
+        hasAccountSwitch: !!accountId,
+        invoke: invokeBackend,
+        onStateChange: setRecoveryState,
+        formatError: formatWarmupError,
+      });
       if (shouldReopen && !result.reopenToken) {
         showWarmupToast("No closed desktop app could be identified for reopening. Open Codex manually.", true);
       }
@@ -885,6 +905,69 @@ function App() {
       setIsCompletingForceClose(false);
       forceCloseInFlightRef.current = false;
       void checkProcesses();
+    }
+  };
+
+  const autoSwitcher = useQuotaAutoSwitch({
+    enabled: autoSwitchEnabled,
+    pool: autoSwitchPool,
+    observation: authFailureObservation,
+    isEnabled: () => autoSwitchEnabledRef.current,
+    readUsage: pollUsage,
+    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
+    switchAccount: async (target, selection, reopen, _reason, validate) => {
+      const activate = async () => {
+        setSwitchingId(target.id);
+        const outcome = await invokeBackend<SwitchOutcome>("switch_account_if_current", selection);
+        if (outcome.status === "committed") void loadAccounts(true);
+        return outcome;
+      };
+      if (reopen) {
+        if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
+        forceCloseInFlightRef.current = true;
+        setIsCompletingForceClose(true);
+        try {
+          return await runAutomaticDesktopSwitch({
+            forceClose: codexClose.preference === "force",
+            autoResumeSessions,
+            isAutoSwitchEnabled: () => autoSwitchEnabledRef.current,
+            validate,
+            invoke: invokeBackend,
+            closeProcesses: (reopen, force, requireAllDesktops) =>
+              closeCodexProcesses(reopen, force, requireAllDesktops, selection),
+            switchAccount: activate,
+            onRecoveryStateChange: setRecoveryState,
+            showToast: showWarmupToast,
+            formatError: formatWarmupError,
+          });
+        } finally {
+          setSwitchingId(null);
+          setIsCompletingForceClose(false);
+          forceCloseInFlightRef.current = false;
+          void checkProcesses();
+        }
+      }
+      try {
+        const beforeSwitch = await validate();
+        if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
+        beforeSwitch?.();
+        const outcome = await activate();
+        return outcome.status === "committed"
+          ? { switched: true, message: "Account switched automatically." }
+          : { switched: false, message: outcome.message };
+      } finally {
+        setSwitchingId(null);
+      }
+    },
+  });
+
+  const saveAutoSwitchEnabled = (enabled: boolean) => {
+    try {
+      window.localStorage.setItem(AUTO_SWITCH_STORAGE_KEY, String(enabled));
+      autoSwitchEnabledRef.current = enabled;
+      setAutoSwitchEnabled(enabled);
+    } catch (error) {
+      showWarmupToast(`Could not save auto-switch preference: ${formatWarmupError(error)}`, true);
     }
   };
 
@@ -1037,7 +1120,7 @@ function App() {
         const window = getDueAutoWarmupForAccount(accountId, freshUsage);
         if (!window) return;
 
-        await warmupAccount(accountId);
+        await warmupAccount(accountId, true);
         markSuccessfulWarmup(accountId, Date.now(), window);
         const modeLabel = window.kind === "session" ? "5h" : "weekly";
         showWarmupToast(`Auto ${modeLabel} warm-up sent for ${accountName}`);
@@ -1168,7 +1251,7 @@ function App() {
       let failed = 0;
       for (const account of targets) {
         try {
-          await warmupAccount(account.id);
+          await warmupAccount(account.id, true);
           markSuccessfulWarmup(account.id, warmedAt);
           warmed += 1;
         } catch (err) {
@@ -1567,7 +1650,7 @@ function App() {
                             setPendingSwitchAccountId(null);
                             setForceCloseConfirmOpen(true);
                           }}
-                          disabled={isForceClosingCodex}
+                          disabled={isForceClosingCodex || autoSwitcher.busy}
                           className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30"
                           title="Close running Codex processes"
                         >
@@ -1861,6 +1944,15 @@ function App() {
 
       {/* Main Content */}
       <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+        {autoSwitchEnabled && (
+          <section aria-label="Automatic account switching" className="mb-4 rounded-xl border border-gray-200 bg-white p-4 text-sm dark:border-gray-700 dark:bg-gray-900">
+            <div className="flex justify-between gap-4">
+              <h2 className="font-semibold">Automatic account switching</h2>
+              <button onClick={() => saveAutoSwitchEnabled(false)} className="underline">Turn off auto-switch</button>
+            </div>
+            <p role="status" className="mt-2 text-gray-600 dark:text-gray-300">{autoSwitcher.status}</p>
+          </section>
+        )}
         {recoveryState && (
           <SessionRecoveryPanel state={recoveryState} onDismiss={() => setRecoveryState(null)} />
         )}
@@ -1960,7 +2052,7 @@ function App() {
                   </h2>
                   <AccountCard
                     account={activeAccount}
-                    onSwitch={() => { }}
+                    onSwitch={() => handleSwitch(activeAccount.id)}
                     onWarmup={() =>
                       handleWarmupAccount(activeAccount.id, activeAccount.name)
                     }
@@ -1970,7 +2062,7 @@ function App() {
                     }
                     onRename={(newName) => renameAccount(activeAccount.id, newName)}
                     switching={switchingId === activeAccount.id}
-                    switchDisabled={switchingId !== null || isForceClosingCodex}
+                    switchDisabled={switchingId !== null || isForceClosingCodex || autoSwitcher.busy}
                     codexRunning={hasRunningProcesses ?? false}
                     warmingUp={
                       isWarmingAll ||
@@ -2067,7 +2159,7 @@ function App() {
                       }
                       onRename={(newName) => renameAccount(account.id, newName)}
                       switching={switchingId === account.id}
-                      switchDisabled={switchingId !== null || isForceClosingCodex}
+                      switchDisabled={switchingId !== null || isForceClosingCodex || autoSwitcher.busy}
                       codexRunning={hasRunningProcesses ?? false}
                       warmingUp={
                         isWarmingAll ||
@@ -2130,6 +2222,8 @@ function App() {
           onClosePreferenceChange={saveCodexClosePreference}
           autoResumeSessions={autoResumeSessions}
           onAutoResumeSessionsChange={saveAutoResumeSessions}
+          autoSwitchEnabled={autoSwitchEnabled}
+          onAutoSwitchEnabledChange={saveAutoSwitchEnabled}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
@@ -2156,11 +2250,11 @@ function App() {
                 ) : (
                   <>
                     <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
-                      <input type="checkbox" checked={codexClose.forceClose} onChange={(event) => codexClose.setForceClose(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-red-600" />
+                      <input type="checkbox" checked={codexClose.forceClose} onChange={(event) => codexClose.setForceClose(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-red-600" />
                       Force close Codex
                     </label>
                     <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
-                      <input type="checkbox" checked={codexClose.remember} onChange={(event) => codexClose.setRemember(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-orange-600" />
+                      <input type="checkbox" checked={codexClose.remember} onChange={(event) => codexClose.setRemember(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
                       Remember this selection
                     </label>
                     <p className="text-xs text-gray-500 dark:text-gray-400">
@@ -2193,11 +2287,11 @@ function App() {
                 ) : desktopReopen.available ? (
                   <>
                     <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
-                      <input type="checkbox" checked={desktopReopen.reopen} onChange={(event) => desktopReopen.setReopen(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-orange-600" />
+                      <input type="checkbox" checked={desktopReopen.reopen} onChange={(event) => desktopReopen.setReopen(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
                       Reopen Codex desktop after close
                     </label>
                     <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
-                      <input type="checkbox" checked={desktopReopen.remember} onChange={(event) => desktopReopen.setRemember(event.target.checked)} disabled={isForceClosingCodex} className="h-4 w-4 accent-orange-600" />
+                      <input type="checkbox" checked={desktopReopen.remember} onChange={(event) => desktopReopen.setRemember(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
                       Remember this selection
                     </label>
                     <p className="text-xs text-gray-500 dark:text-gray-400">You can change this later in Settings. Terminal and IDE sessions will not reopen.</p>
@@ -2239,7 +2333,7 @@ function App() {
                   setPendingSwitchAccountId(null);
                   setForceCloseConfirmOpen(false);
                 }}
-                disabled={isForceClosingCodex}
+                disabled={isForceClosingCodex || autoSwitcher.busy}
                 className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors disabled:opacity-50"
               >
                 Cancel

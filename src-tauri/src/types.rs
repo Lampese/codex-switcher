@@ -3,6 +3,8 @@
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 /// The main storage structure for all accounts
@@ -17,6 +19,42 @@ pub struct AccountsStore {
     /// Set of account IDs that are masked (hidden)
     #[serde(default)]
     pub masked_account_ids: Vec<String>,
+    /// Local record of refresh credentials that must not be submitted again.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) refresh_attempts: HashMap<String, RefreshAttempt>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) retired_refresh_owners: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) slim_import_recovery: HashMap<String, SlimImportRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_auth_write: Option<PendingAuthWrite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RefreshAttempt {
+    Uncertain,
+    Superseded,
+    Expired,
+    Reused,
+    Invalidated,
+    InvalidGrant,
+}
+
+/// An incomplete legacy slim import, retained only in the local credential store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SlimImportRecovery {
+    pub refresh_token: String,
+    pub access_token: String,
+    pub refreshed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingAuthWrite {
+    pub account_id: String,
+    pub path: PathBuf,
+    pub previous_generation: Option<String>,
+    pub activate: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +104,10 @@ impl Default for AccountsStore {
             accounts: Vec::new(),
             active_account_id: None,
             masked_account_ids: Vec::new(),
+            refresh_attempts: HashMap::new(),
+            retired_refresh_owners: HashMap::new(),
+            slim_import_recovery: HashMap::new(),
+            pending_auth_write: None,
         }
     }
 }
@@ -88,6 +130,13 @@ pub struct StoredAccount {
     pub auth_mode: AuthMode,
     /// Authentication credentials
     pub auth_data: AuthData,
+    /// Time credentials were issued or refreshed, if known. Switching does not advance it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_last_refresh: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "ChatGptLogin::is_empty")]
+    pub(crate) codex_login: ChatGptLogin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_auth_mode: Option<String>,
     /// When the account was added
     pub created_at: DateTime<Utc>,
     /// Last time this account was used
@@ -131,6 +180,9 @@ impl StoredAccount {
             subscription_expires_at: None,
             auth_mode: AuthMode::ApiKey,
             auth_data: AuthData::ApiKey { key: api_key },
+            auth_last_refresh: None,
+            codex_login: ChatGptLogin::default(),
+            codex_auth_mode: None,
             created_at: Utc::now(),
             last_used_at: None,
         }
@@ -161,6 +213,9 @@ impl StoredAccount {
                 refresh_token,
                 account_id,
             },
+            auth_last_refresh: None,
+            codex_login: ChatGptLogin::default(),
+            codex_auth_mode: None,
             created_at: Utc::now(),
             last_used_at: None,
         }
@@ -269,31 +324,26 @@ pub enum AuthData {
 #[derive(Debug, Clone, Default)]
 pub struct ChatGptIdTokenClaims {
     pub email: Option<String>,
+    pub user_id: Option<String>,
+    pub subject: Option<String>,
     pub plan_type: Option<String>,
     pub account_id: Option<String>,
     pub subscription_expires_at: Option<DateTime<Utc>>,
 }
 
 pub fn parse_chatgpt_id_token_claims(id_token: &str) -> ChatGptIdTokenClaims {
-    let parts: Vec<&str> = id_token.split('.').collect();
-    if parts.len() != 3 {
+    let Some(json) = jwt_payload(id_token) else {
         return ChatGptIdTokenClaims::default();
-    }
-
-    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1]) {
-        Ok(bytes) => bytes,
-        Err(_) => return ChatGptIdTokenClaims::default(),
     };
-
-    let json: serde_json::Value = match serde_json::from_slice(&payload) {
-        Ok(value) => value,
-        Err(_) => return ChatGptIdTokenClaims::default(),
-    };
-
     let auth_claims = json.get("https://api.openai.com/auth");
 
     ChatGptIdTokenClaims {
         email: json.get("email").and_then(|v| v.as_str()).map(String::from),
+        user_id: auth_claims
+            .and_then(|auth| auth.get("chatgpt_user_id"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        subject: json.get("sub").and_then(|v| v.as_str()).map(String::from),
         plan_type: auth_claims
             .and_then(|auth| auth.get("chatgpt_plan_type"))
             .and_then(|v| v.as_str())
@@ -310,13 +360,35 @@ pub fn parse_chatgpt_id_token_claims(id_token: &str) -> ChatGptIdTokenClaims {
     }
 }
 
+pub(crate) fn jwt_payload(token: &str) -> Option<serde_json::Value> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let encoded = parts.next()?;
+    let _signature = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()?;
+    serde_json::from_slice(&payload).ok()
+}
+
+pub(crate) fn jwt_timestamp(token: &str, claim: &str) -> Option<i64> {
+    jwt_payload(token)?.get(claim)?.as_i64()
+}
+
 // ============================================================================
 // Types for Codex's auth.json format (for compatibility)
 // ============================================================================
 
 /// The official Codex auth.json format
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthDotJson {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_mode: Option<String>,
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, serde_json::Value>,
     /// OpenAI API key (for API key auth mode)
     #[serde(rename = "OPENAI_API_KEY", skip_serializing_if = "Option::is_none")]
     pub openai_api_key: Option<String>,
@@ -329,7 +401,8 @@ pub struct AuthDotJson {
 }
 
 /// Token data stored in auth.json
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenData {
     /// JWT ID token
     pub id_token: String,
@@ -340,6 +413,31 @@ pub struct TokenData {
     /// Account ID
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) login_owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) oauth_provenance: Option<OAuthProvenance>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChatGptLogin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provenance: Option<OAuthProvenance>,
+}
+
+impl ChatGptLogin {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuthProvenance {
+    pub issuer: String,
+    pub client_id: String,
 }
 
 // ============================================================================
@@ -356,6 +454,7 @@ pub struct AccountInfo {
     pub subscription_expires_at: Option<DateTime<Utc>>,
     pub auth_mode: AuthMode,
     pub is_active: bool,
+    pub credential_revision: Option<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -372,6 +471,7 @@ impl AccountInfo {
             subscription_expires_at: None,
             auth_mode: account.auth_mode,
             is_active: active_id == Some(&account.id),
+            credential_revision: crate::auth::account_credential_revision(account),
             created_at: account.created_at,
             last_used_at: account.last_used_at,
         }
@@ -383,6 +483,8 @@ impl AccountInfo {
 pub struct UsageInfo {
     /// Account ID
     pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_revision: Option<String>,
     /// Plan type
     pub plan_type: Option<String>,
     /// Primary rate limit window usage (percentage 0-100)
@@ -411,6 +513,7 @@ impl UsageInfo {
     pub fn error(account_id: String, error: String) -> Self {
         Self {
             account_id,
+            credential_revision: None,
             plan_type: None,
             primary_used_percent: None,
             primary_window_minutes: None,

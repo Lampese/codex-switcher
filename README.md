@@ -31,7 +31,7 @@
 - **Tray Display Modes** – Choose between the app icon with session percentage, a text-only hourly/weekly percentage display, or a hidden tray icon
 - **macOS Dock Control** – Keep Codex Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
-- **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
+- **Blocked Switch Recovery** – Detect running Codex sessions and offer to close recognized Desktop apps before retrying the switch
 - **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS chats interrupted by account switching
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
 
@@ -133,20 +133,48 @@ the last 7 days, while keeping the normal rate-limit refresh flow separate.
 
 ## Safe Account Switching
 
-ChatGPT can replace an OAuth refresh token after using it. Once replaced, the
-older token may no longer be accepted. Before Codex Switcher writes another
-account to `~/.codex/auth.json`, it now saves the latest tokens from the account
-that is currently active. Switching back therefore restores the current session
-instead of an older snapshot.
+Switcher manages file-backed API key and standard ChatGPT OAuth logins in
+`$CODEX_HOME/auth.json` (usually `~/.codex/auth.json`). Use
+`cli_auth_credentials_store = "file"` in the Codex home's `config.toml`.
+Switcher refuses non-file modes it detects there, including `auto`,
+`keyring`, and `ephemeral`. It cannot inspect credential storage selected through managed
+configuration or runtime overrides. Auth files managed through symbolic links
+or containing unsupported authentication modes are also refused.
 
-Token refreshes and account switches are serialized so a background refresh
-cannot finish late and overwrite the account you just selected. Codex Switcher
-also avoids refreshing the active account while Codex or ChatGPT is running;
-close the running app before switching accounts.
+The active account follows the login Codex actually has on disk. Selecting a
+saved account explicitly can restore it after signing out. Usage polling never
+refreshes credentials or signs you back in. Before replacing a login, Switcher
+preserves a newer generation it can reliably associate with a saved account.
+If credentials cannot be attributed safely, sign in again and add the fresh
+login.
 
-If an older Codex Switcher version already saved an invalid refresh token, sign
-in to that account again or remove and re-add it once. An invalidated token
-cannot be recovered locally.
+Close independent Codex terminals, background sessions, and IDE app-servers
+yourself before changing the live login. Switcher can offer to close and reopen
+a recognized Desktop app. On Unix it checks processes owned by the current
+user. On Windows it checks the current desktop session. It uses Codex's `auth.lock` for the final file
+comparison and replacement. That lock covers local writes, while a token
+exchange can still be in flight in another client or on another machine.
+
+If a refresh has an uncertain outcome, Switcher pauses retries for that grant.
+Sign in again to replace a saved login after an uncertain or terminal refresh
+failure. If a local credential write was interrupted, select the affected
+account again with the same Codex home to finish the update. Use **Repair
+login** on the active card or select the account again in the tray. A sudden stop can
+leave a private `.credentials-*.tmp` file beside the destination. Treat any
+such file as credential material.
+
+Full and slim exports contain usable credentials. Keep them private and export
+only for migration. Switcher refuses backups with blocked grants or an
+unfinished credential update. Choose the full format to retain workspace and
+login metadata. Refreshing a restored login can rotate a token still held by
+another installation. A saved backup can become obsolete after a rotation.
+Incomplete slim imports stay on the machine where they started.
+
+If a legacy slim import receives a replacement refresh token without an ID
+token, Switcher retains the replacement privately. Import the original
+auth.json containing that slim export's refresh token into the same Switcher
+installation to finish the import without another exchange. If the original
+file is unavailable, sign in again to add a fresh login.
 
 When a switch needs to close Codex, enable **Auto-resume interrupted conversations after switching** in Settings or the close-and-switch confirmation dialog. Recovery scans local session logs modified in
 the last 24 hours, excludes internal subagent sessions, and queues `Continue the previous task.` for up to 32
@@ -174,6 +202,51 @@ restarts, so retrying opens the pending chat without adding another continuation
 Recovery receipts retain safe CLI exit-status or 10-second timeout details across retries. CLI output is not stored. Older receipts remain readable but may lack those details. User-created forks remain eligible for recovery.
 This flow applies to switches through the main window that close and reopen Codex;
 tray-only switches and switches made while Codex is already closed do not run it.
+
+## Automatic account switching
+
+Enable **Auto-switch when quota runs out or sign-in fails** in Settings. It is
+off by default. Desktop Switcher checks once a minute. Quota is exhausted at
+100% of either reported usage window. Accounts with available credits remain
+usable. A confirmed terminal failure of the live refresh grant can trigger
+failover immediately. Local access expiry or a 401 triggers failover only
+after fresh checks at least one minute apart for the same login. An unresolved
+refresh, unknown quota, rate limiting, or a service outage leaves the current
+account selected.
+
+Switcher checks saved ChatGPT accounts in order, starting after the current
+account and wrapping around. It verifies capacity before switching and skips
+API-key accounts. It rechecks the source before acting so a manual switch,
+quota reset, or restored sign-in cancels the automatic decision. Failed
+candidates are checked with bounded delays and rejoin when a passive usage check
+succeeds. The check also runs with an API key active or no saved login active.
+Automatic checks never refresh OAuth credentials. All saved accounts remain
+available for manual renewal.
+
+When every active Codex session is a supported desktop app, enabling this setting
+permits automatically closing, switching, and reopening without the manual
+confirmation dialog, even when manual reopening is disabled, and preserves
+conversation recovery when **Auto-resume interrupted conversations after switching**
+is enabled. Closing is graceful unless **Force close** was explicitly selected in
+Settings. Unsaved work may be lost. If Codex is already closed, only the account
+changes. If any non-desktop session (such as a terminal CLI session) is also
+running, automatic switching pauses and leaves all running processes alone.
+
+The main window shows monitoring, no-capacity, success, and failure status, with a
+**Turn off auto-switch** button. A five-minute cooldown applies to quota
+switches after a successful switch and to all automatic switching after a switch
+fails. Sign-in failures can trigger a switch during the quota cooldown. Switcher
+serializes checks and switches from the main window. Turning it off before
+activation cancels the switch and reopens any desktop that Switcher already
+closed, using its captured identity. If activation may have written credentials,
+Switcher asks you to review the login before reopening. A committed switch
+remains in effect if reopening fails. Conversation recovery runs after a
+successful reopen for eligible quota-stopped or interrupted sessions. Completed
+turns that ended in an authentication error require manual continuation.
+Quota requests time out after 15 seconds. Quitting Switcher stops monitoring.
+On macOS 14+, background suspension is disabled for the
+main window so tray mode can keep monitoring. Hidden-window timing on older macOS
+and Windows is platform-dependent and has not been runtime-verified.
 
 ## macOS Dock and Menu Bar Mode
 

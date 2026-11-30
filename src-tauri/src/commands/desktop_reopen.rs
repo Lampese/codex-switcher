@@ -23,6 +23,27 @@ pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
     desktops.iter().map(|desktop| desktop.pid).collect()
 }
 
+pub(super) fn ensure_all_roots_supported(
+    pids: &[u32],
+    desktops: &[CapturedDesktop],
+) -> Result<(), String> {
+    let supported: std::collections::HashSet<u32> =
+        desktops.iter().map(|desktop| desktop.pid).collect();
+    if pids.iter().all(|pid| supported.contains(pid)) {
+        Ok(())
+    } else {
+        Err("Running Codex processes include sessions that cannot be reopened automatically".into())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_captured_desktop(pid: u32) -> CapturedDesktop {
+    CapturedDesktop {
+        pid,
+        target: DesktopTarget::MacBundle(format!("/Applications/Codex-{pid}.app")),
+    }
+}
+
 struct ReopenTicket {
     token: String,
     created_at: Instant,
@@ -35,16 +56,20 @@ static PENDING_REOPEN: Mutex<Option<ReopenTicket>> = Mutex::new(None);
 pub struct CodexReopenInfo {
     supported: bool,
     desktop_count: usize,
+    active_count: usize,
 }
 
 #[tauri::command]
 pub async fn get_codex_reopen_info() -> Result<CodexReopenInfo, String> {
     tokio::task::spawn_blocking(|| {
-        let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+        let pids = super::find_codex_processes()
+            .map_err(|e| e.to_string())?
+            .desktop_pids;
         let desktops = capture_desktops(&pids)?;
         Ok(CodexReopenInfo {
             supported: cfg!(any(target_os = "macos", windows)),
             desktop_count: desktops.len(),
+            active_count: pids.len(),
         })
     })
     .await
@@ -271,19 +296,19 @@ pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
         let expected = targets.clone();
         for target in &targets {
             if !launch_desktop(target) {
-                return Err("Could not launch Codex desktop. The account change was not undone. Open Codex manually.".into());
+                return Err("Could not launch Codex desktop. Open Codex manually.".into());
             }
         }
         let confirmed = wait_for_desktops(
             &expected,
             Duration::from_secs(20),
             || {
-                let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+                let pids = super::find_codex_processes().map_err(|e| e.to_string())?.desktop_pids;
                 Ok(capture_desktops(&pids)?.into_iter().map(|desktop| desktop.target).collect())
             },
         );
         if !confirmed {
-            return Err("Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".into());
+            return Err("Codex desktop did not appear within 20 seconds. Check the app or open it manually.".into());
         }
         Ok(())
     })
@@ -508,7 +533,7 @@ mod tests {
     #[test]
     #[ignore = "Read-only inspection of live desktop processes; run explicitly"]
     fn inspect_live_desktop_targets() {
-        let (pids, _) = super::super::find_codex_processes().unwrap();
+        let pids = super::super::find_codex_processes().unwrap().desktop_pids;
         let desktops = capture_desktops(&pids).unwrap();
         for desktop in &desktops {
             println!("Desktop PID {}: {:?}", desktop.pid, desktop.target);

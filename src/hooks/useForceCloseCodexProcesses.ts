@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import type { CodexProcessInfo } from "../types";
 import { invokeBackend } from "../lib/platform";
+import type { AutoSwitchSelection } from "../lib/quotaAutoSwitch";
 
 interface KillCodexProcessesResult {
   targeted_count: number;
@@ -25,15 +26,23 @@ export function useForceCloseCodexProcesses({
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [isForceClosing, setIsForceClosing] = useState(false);
 
-  const closeCodexProcesses = useCallback(async (reopenDesktop = false, forceClose = false) => {
+  const closeCodexProcesses = useCallback(async (
+    reopenDesktop = false,
+    forceClose = false,
+    requireAllDesktops = false,
+    automaticSwitch?: AutoSwitchSelection,
+  ) => {
     try {
       setIsForceClosing(true);
 
       const result = await invokeBackend<KillCodexProcessesResult>(
         "kill_codex_processes",
-        { reopenDesktop, forceClose }
+        { reopenDesktop, forceClose, requireAllDesktops, automaticSwitch }
       );
       const latestProcessInfo = await checkProcesses();
+      if (requireAllDesktops) {
+        return { processInfo: latestProcessInfo, reopenToken: result.reopen_token ?? null };
+      }
       const remainingCount = latestProcessInfo?.count ?? processCount;
       const closedCount = Math.max(0, processCount - remainingCount);
 
@@ -64,6 +73,7 @@ export function useForceCloseCodexProcesses({
       return { processInfo: latestProcessInfo, reopenToken: result.reopen_token ?? null };
     } catch (err) {
       console.error("Failed to close Codex processes:", err);
+      if (requireAllDesktops) throw err;
       showToast(`Close failed: ${formatError(err)}`, true);
       return null;
     } finally {

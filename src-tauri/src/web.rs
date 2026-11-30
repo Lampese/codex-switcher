@@ -28,6 +28,14 @@ struct AccountIdArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct WarmupAccountArgs {
+    #[serde(alias = "account_id")]
+    account_id: String,
+    passive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RenameAccountArgs {
     #[serde(alias = "account_id")]
     account_id: String,
@@ -57,6 +65,8 @@ struct MaskedIdsArgs {
 struct CloseCodexArgs {
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
+    #[serde(default, alias = "require_all_desktops")]
+    require_all_desktops: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,8 +169,8 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
         }
         "refresh_all_accounts_usage" => to_json(refresh_all_accounts_usage().await?),
         "warmup_account" => {
-            let args: AccountIdArgs = parse_args(payload)?;
-            to_json(warmup_account(args.account_id).await?)
+            let args: WarmupAccountArgs = parse_args(payload)?;
+            to_json(warmup_account(args.account_id, args.passive).await?)
         }
         "warmup_all_accounts" => to_json(warmup_all_accounts().await?),
         "switch_account" => {
@@ -205,7 +215,15 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
         "check_codex_processes" => to_json(check_codex_processes().await?),
         "kill_codex_processes" => {
             let args: CloseCodexArgs = parse_args(payload)?;
-            to_json(kill_codex_processes(args.reopen_desktop, args.force_close).await?)
+            to_json(
+                kill_codex_processes(
+                    args.reopen_desktop,
+                    args.force_close,
+                    args.require_all_desktops,
+                    None,
+                )
+                .await?,
+            )
         }
         _ => Err(format!("Unsupported web command: {command}")),
     }
