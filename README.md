@@ -31,7 +31,7 @@
 - **Tray Display Modes** – Choose between the app icon with session percentage, a text-only hourly/weekly percentage display, or a hidden tray icon
 - **macOS Dock Control** – Keep Codex Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
-- **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
+- **Blocked Switch Recovery** – Detect running Codex sessions and offer to close recognized Desktop apps before retrying the switch
 - **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS chats interrupted by account switching
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
 
@@ -133,20 +133,48 @@ the last 7 days, while keeping the normal rate-limit refresh flow separate.
 
 ## Safe Account Switching
 
-ChatGPT can replace an OAuth refresh token after using it. Once replaced, the
-older token may no longer be accepted. Before Codex Switcher writes another
-account to `~/.codex/auth.json`, it now saves the latest tokens from the account
-that is currently active. Switching back therefore restores the current session
-instead of an older snapshot.
+Switcher manages file-backed API key and standard ChatGPT OAuth logins in
+`$CODEX_HOME/auth.json` (usually `~/.codex/auth.json`). Use
+`cli_auth_credentials_store = "file"` in the Codex home's `config.toml`.
+Switcher refuses non-file modes it detects there, including `auto`,
+`keyring`, and `ephemeral`. It cannot inspect credential storage selected through managed
+configuration or runtime overrides. Auth files managed through symbolic links
+or containing unsupported authentication modes are also refused.
 
-Token refreshes and account switches are serialized so a background refresh
-cannot finish late and overwrite the account you just selected. Codex Switcher
-also avoids refreshing the active account while Codex or ChatGPT is running;
-close the running app before switching accounts.
+The active account follows the login Codex actually has on disk. Selecting a
+saved account explicitly can restore it after signing out. Usage polling never
+refreshes credentials or signs you back in. Before replacing a login, Switcher
+preserves a newer generation it can reliably associate with a saved account.
+If credentials cannot be attributed safely, sign in again and add the fresh
+login.
 
-If an older Codex Switcher version already saved an invalid refresh token, sign
-in to that account again or remove and re-add it once. An invalidated token
-cannot be recovered locally.
+Close independent Codex terminals, background sessions, and IDE app-servers
+yourself before changing the live login. Switcher can offer to close and reopen
+a recognized Desktop app. On Unix it checks processes owned by the current
+user. On Windows it checks the current desktop session. It uses Codex's `auth.lock` for the final file
+comparison and replacement. That lock covers local writes, while a token
+exchange can still be in flight in another client or on another machine.
+
+If a refresh has an uncertain outcome, Switcher pauses retries for that grant.
+Sign in again to replace a saved login after an uncertain or terminal refresh
+failure. If a local credential write was interrupted, select the affected
+account again with the same Codex home to finish the update. Use **Repair
+login** on the active card or select the account again in the tray. A sudden stop can
+leave a private `.credentials-*.tmp` file beside the destination. Treat any
+such file as credential material.
+
+Full and slim exports contain usable credentials. Keep them private and export
+only for migration. Switcher refuses backups with blocked grants or an
+unfinished credential update. Choose the full format to retain workspace and
+login metadata. Refreshing a restored login can rotate a token still held by
+another installation. A saved backup can become obsolete after a rotation.
+Incomplete slim imports stay on the machine where they started.
+
+If a legacy slim import receives a replacement refresh token without an ID
+token, Switcher retains the replacement privately. Import the original
+auth.json containing that slim export's refresh token into the same Switcher
+installation to finish the import without another exchange. If the original
+file is unavailable, sign in again to add a fresh login.
 
 When a switch needs to close Codex, enable **Auto-resume interrupted conversations after switching** in Settings or the close-and-switch confirmation dialog. Recovery scans local session logs modified in
 the last 24 hours, excludes internal subagent sessions, and queues `Continue the previous task.` for up to 32

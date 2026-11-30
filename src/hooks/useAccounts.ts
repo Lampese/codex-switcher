@@ -259,9 +259,9 @@ export function useAccounts() {
     }
   }, [buildUsageError, refreshMetadata, reportUsageToTray]);
 
-  const warmupAccount = useCallback(async (accountId: string) => {
+  const warmupAccount = useCallback(async (accountId: string, passive = false) => {
     try {
-      await invokeBackend("warmup_account", { accountId });
+      await invokeBackend("warmup_account", { accountId, passive });
     } catch (err) {
       console.error("Failed to warm up account:", err);
       throw err;
