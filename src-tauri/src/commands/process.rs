@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 mod desktop_reopen;
 pub use desktop_reopen::*;
 
-#[cfg(any(windows, test))]
+#[cfg(any(unix, windows, test))]
 use anyhow::Context;
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::collections::HashMap;
 
 #[cfg(any(unix, windows, test))]
@@ -44,8 +44,10 @@ pub struct CodexProcessInfo {
     pub count: usize,
     /// Number of ignored background/stale Codex-related processes
     pub background_count: usize,
-    /// Whether switching is allowed (no active Codex app instances)
+    /// Whether every detected credential consumer is idle.
     pub can_switch: bool,
+    /// An independent process must be closed by the user.
+    pub blocked_reason: Option<String>,
     /// Process IDs of active Codex app instances
     pub pids: Vec<u32>,
 }
@@ -62,49 +64,67 @@ pub struct KillCodexProcessesResult {
     pub reopen_token: Option<String>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct UnixProcessSnapshot {
     children_by_parent: HashMap<u32, Vec<u32>>,
-    uid_by_pid: HashMap<u32, u32>,
+    commands: HashMap<u32, String>,
+}
+
+#[derive(Default)]
+struct CodexProcesses {
+    desktop_pids: Vec<u32>,
+    background_count: usize,
+    independent_auth: bool,
+    #[cfg(unix)]
+    snapshot: Option<UnixProcessSnapshot>,
+    #[cfg(windows)]
+    windows_snapshot: Vec<WindowsCodexProcess>,
 }
 
 const CODEX_RUNNING_SWITCH_BLOCKED_PREFIX: &str = "Cannot switch accounts while ";
+const INDEPENDENT_AUTH_BLOCK: &str =
+    "Close the running Codex terminal, background session, or IDE app-server before changing Codex credentials";
 
-/// Check for running Codex processes
+impl CodexProcesses {
+    fn info(self) -> CodexProcessInfo {
+        CodexProcessInfo {
+            count: self.desktop_pids.len(),
+            background_count: self.background_count,
+            can_switch: self.desktop_pids.is_empty() && !self.independent_auth,
+            blocked_reason: self
+                .independent_auth
+                .then(|| INDEPENDENT_AUTH_BLOCK.to_owned()),
+            pids: self.desktop_pids,
+        }
+    }
+
+    fn require_no_independent_auth(&self) -> Result<(), String> {
+        if self.independent_auth {
+            return Err(INDEPENDENT_AUTH_BLOCK.into());
+        }
+        Ok(())
+    }
+}
+
+/// Check for running Codex processes.
 #[tauri::command]
 pub async fn check_codex_processes() -> Result<CodexProcessInfo, String> {
-    let (pids, bg_count) = find_codex_processes().map_err(|e| e.to_string())?;
-    let count = pids.len();
-
-    Ok(CodexProcessInfo {
-        count,
-        background_count: bg_count,
-        can_switch: count == 0,
-        pids,
-    })
+    find_codex_processes()
+        .map(CodexProcesses::info)
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn ensure_codex_not_running() -> Result<(), String> {
-    let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
-    ensure_no_codex_roots(&pids)
+    let processes = find_codex_processes().map_err(|e| e.to_string())?;
+    ensure_no_codex_roots(&processes.desktop_pids)
 }
 
 #[cfg(not(test))]
 pub(crate) fn ensure_codex_auth_idle() -> Result<(), String> {
-    #[cfg(windows)]
-    let (pids, _) = {
-        let processes = read_windows_codex_processes().map_err(|e| e.to_string())?;
-        let desktop = classify_windows_codex_processes(&processes);
-        if desktop.0.is_empty() && windows_auth_process_running(&processes) {
-            return Err("Close the running Codex terminal or IDE app-server before changing Codex credentials".into());
-        }
-        desktop
-    };
-    #[cfg(windows)]
-    return ensure_no_codex_roots(&pids);
-
-    #[cfg(not(windows))]
-    ensure_codex_not_running()
+    let processes = find_codex_processes().map_err(|e| e.to_string())?;
+    processes.require_no_independent_auth()?;
+    ensure_no_codex_roots(&processes.desktop_pids)
 }
 
 fn ensure_no_codex_roots(pids: &[u32]) -> Result<(), String> {
@@ -151,11 +171,7 @@ fn close_codex_processes_blocking(
         reopen_desktop,
         force_close,
         require_all_desktops,
-        || {
-            find_codex_processes()
-                .map(|(pids, _)| pids)
-                .map_err(|e| e.to_string())
-        },
+        || find_codex_processes().map_err(|error| error.to_string()),
         desktop_reopen::capture_desktops,
         terminate_codex_processes,
     )
@@ -165,15 +181,18 @@ fn close_codex_processes_with(
     reopen_desktop: bool,
     force_close: bool,
     require_all_desktops: bool,
-    find_roots: impl FnOnce() -> Result<Vec<u32>, String>,
+    mut find_processes: impl FnMut() -> Result<CodexProcesses, String>,
     capture_desktops: impl FnOnce(&[u32]) -> Result<Vec<desktop_reopen::CapturedDesktop>, String>,
     terminate: impl FnOnce(
+        &CodexProcesses,
         &[u32],
         Vec<desktop_reopen::CapturedDesktop>,
         bool,
     ) -> KillCodexProcessesResult,
 ) -> Result<KillCodexProcessesResult, String> {
-    let pids = find_roots()?;
+    let initial = find_processes()?;
+    initial.require_no_independent_auth()?;
+    let pids = initial.desktop_pids;
     let desktops = if require_all_desktops {
         if pids.is_empty() {
             Vec::new()
@@ -189,10 +208,20 @@ fn close_codex_processes_with(
     } else {
         Vec::new()
     };
-    Ok(terminate(&pids, desktops, force_close))
+    let current = find_processes()?;
+    current.require_no_independent_auth()?;
+    if require_all_desktops && pids != current.desktop_pids {
+        return Err("Codex processes changed before closing. Try the switch again".into());
+    }
+    let targets: Vec<_> = pids
+        .into_iter()
+        .filter(|pid| current.desktop_pids.contains(pid))
+        .collect();
+    Ok(terminate(&current, &targets, desktops, force_close))
 }
 
 fn terminate_codex_processes(
+    processes: &CodexProcesses,
     pids: &[u32],
     desktops: Vec<desktop_reopen::CapturedDesktop>,
     force_close: bool,
@@ -201,27 +230,26 @@ fn terminate_codex_processes(
     let mut killed_pids = Vec::new();
     let mut failed_pids = Vec::new();
 
-    #[cfg(target_os = "macos")]
-    let mut admin_targets: Vec<u32> = Vec::new();
+    #[cfg(unix)]
+    let snapshot = processes.snapshot.as_ref();
 
     #[cfg(unix)]
-    let snapshot = read_unix_process_snapshot();
-
-    #[cfg(unix)]
-    let targets = expand_process_targets(pids, snapshot.as_ref());
+    let targets = desktop_close_targets(pids, snapshot);
 
     #[cfg(windows)]
-    let targets = expand_process_targets(pids);
-
-    #[cfg(target_os = "macos")]
-    let current_uid = current_unix_uid();
+    let mut targets = windows_close_targets(pids, &processes.windows_snapshot);
+    #[cfg(windows)]
+    if !force_close {
+        // Give Desktop a graceful shutdown before signalling any verified helpers.
+        targets.rotate_right(pids.len());
+    }
 
     #[cfg(target_os = "macos")]
     let desktop_processes = if force_close {
         HashSet::new()
     } else {
         let desktop_roots = desktop_reopen::desktop_pids(&desktops);
-        expand_process_targets(&desktop_roots, snapshot.as_ref())
+        desktop_close_targets(&desktop_roots, snapshot)
             .into_iter()
             .collect::<HashSet<_>>()
     };
@@ -237,48 +265,11 @@ fn terminate_codex_processes(
             continue;
         }
 
-        #[cfg(target_os = "macos")]
-        if snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.uid_by_pid.get(&pid).copied())
-            .zip(current_uid)
-            .is_some_and(|(owner_uid, current_uid)| owner_uid != current_uid)
-        {
-            admin_targets.push(pid);
-            continue;
-        }
-
         if close_process(pid, force_close) {
             killed_pids.push(pid);
         } else {
             failed_pids.push(pid);
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        admin_targets.extend(failed_pids.iter().copied());
-        admin_targets.sort_unstable();
-        admin_targets.dedup();
-
-        let mut still_failed = Vec::new();
-        if close_processes_with_admin_privileges(&admin_targets, force_close) {
-            for pid in admin_targets.iter().copied() {
-                if process_exists(pid) {
-                    still_failed.push(pid);
-                } else if !killed_pids.contains(&pid) {
-                    killed_pids.push(pid);
-                }
-            }
-        } else {
-            still_failed.extend(
-                admin_targets
-                    .iter()
-                    .copied()
-                    .filter(|pid| process_exists(*pid)),
-            );
-        }
-        failed_pids = still_failed;
     }
 
     if !force_close {
@@ -304,7 +295,7 @@ fn terminate_codex_processes(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn expand_process_targets(root_pids: &[u32], snapshot: Option<&UnixProcessSnapshot>) -> Vec<u32> {
     let mut targets = Vec::new();
     let mut visited = HashSet::new();
@@ -338,60 +329,108 @@ fn expand_process_targets(root_pids: &[u32], snapshot: Option<&UnixProcessSnapsh
     targets
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn recovery_process_targets() -> Result<Vec<u32>, String> {
-    let (roots, _) = find_codex_processes().map_err(|error| error.to_string())?;
-    let snapshot =
-        read_unix_process_snapshot().ok_or("Could not inspect Codex processes before recovery")?;
-    Ok(expand_process_targets(&roots, Some(&snapshot)))
+#[cfg(any(unix, test))]
+fn desktop_close_targets(root_pids: &[u32], snapshot: Option<&UnixProcessSnapshot>) -> Vec<u32> {
+    let Some(snapshot) = snapshot else {
+        return root_pids.to_vec();
+    };
+    let mut targets = Vec::new();
+    for root in root_pids {
+        let bundle = snapshot.commands.get(root).and_then(|command| {
+            command
+                .split_once(".app/Contents/")
+                .map(|(bundle, _)| bundle)
+        });
+        targets.extend(
+            expand_process_targets(&[*root], Some(snapshot))
+                .into_iter()
+                .filter(|pid| {
+                    *pid == *root
+                        || bundle.is_some_and(|bundle| {
+                            snapshot.commands.get(pid).is_some_and(|command| {
+                                command
+                                    .strip_prefix(bundle)
+                                    .is_some_and(|rest| rest.starts_with(".app/Contents/"))
+                            })
+                        })
+                }),
+        );
+    }
+    targets
 }
 
-#[cfg(windows)]
-fn expand_process_targets(root_pids: &[u32]) -> Vec<u32> {
-    root_pids.to_vec()
+#[cfg(target_os = "macos")]
+pub(crate) fn recovery_process_targets() -> Result<Vec<u32>, String> {
+    let processes = find_codex_processes().map_err(|error| error.to_string())?;
+    processes.require_no_independent_auth()?;
+    Ok(expand_process_targets(
+        &processes.desktop_pids,
+        processes.snapshot.as_ref(),
+    ))
 }
 
 #[cfg(unix)]
-fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
+fn read_unix_process_snapshot() -> anyhow::Result<UnixProcessSnapshot> {
     let output = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,uid="])
+        .args(["-axwwo", "pid=,ppid=,uid=,command="])
         .output()
-        .ok()?;
+        .context("Could not inspect running Codex processes")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Could not inspect running Codex processes"
+    );
+    let uid = current_unix_uid()
+        .context("Could not determine the current user for Codex process detection")?;
+    parse_unix_process_snapshot(&String::from_utf8_lossy(&output.stdout), uid)
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut children_by_parent = HashMap::new();
-    let mut uid_by_pid = HashMap::new();
+#[cfg(any(unix, test))]
+fn parse_unix_process_snapshot(
+    stdout: &str,
+    current_uid: u32,
+) -> anyhow::Result<UnixProcessSnapshot> {
+    let mut snapshot = UnixProcessSnapshot {
+        children_by_parent: HashMap::new(),
+        commands: HashMap::new(),
+    };
 
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(pid_str) = parts.next() else {
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let malformed = || anyhow::anyhow!("Could not parse the running process list");
+        let (pid, rest) = line
+            .trim()
+            .split_once(char::is_whitespace)
+            .ok_or_else(malformed)?;
+        let (parent, rest) = rest
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .ok_or_else(malformed)?;
+        let (uid, command) = rest
+            .trim_start()
+            .split_once(char::is_whitespace)
+            .ok_or_else(malformed)?;
+        let (pid, parent, uid) = (
+            pid.parse().map_err(|_| malformed())?,
+            parent.parse().map_err(|_| malformed())?,
+            uid.parse::<u32>().map_err(|_| malformed())?,
+        );
+        if uid != current_uid {
             continue;
-        };
-        let Some(ppid_str) = parts.next() else {
-            continue;
-        };
-        let Some(uid_str) = parts.next() else {
-            continue;
-        };
-        let (Ok(pid), Ok(ppid), Ok(uid)) = (
-            pid_str.parse::<u32>(),
-            ppid_str.parse::<u32>(),
-            uid_str.parse::<u32>(),
-        ) else {
-            continue;
-        };
-
-        children_by_parent
-            .entry(ppid)
-            .or_insert_with(Vec::new)
+        }
+        snapshot
+            .children_by_parent
+            .entry(parent)
+            .or_default()
             .push(pid);
-        uid_by_pid.insert(pid, uid);
+        snapshot
+            .commands
+            .insert(pid, command.trim_start().to_owned());
     }
 
-    Some(UnixProcessSnapshot {
-        children_by_parent,
-        uid_by_pid,
-    })
+    anyhow::ensure!(
+        !snapshot.commands.is_empty(),
+        "Could not inspect running Codex processes"
+    );
+    Ok(snapshot)
 }
 
 fn close_process(pid: u32, force: bool) -> bool {
@@ -408,13 +447,19 @@ fn close_process(pid: u32, force: bool) -> bool {
 
     #[cfg(windows)]
     {
+        let session = super::windows_native::process_session_id(std::process::id());
+        if !session.is_ok_and(|session| {
+            super::windows_native::process_session_id(pid).ok() == Some(session)
+        }) {
+            return !process_exists(pid);
+        }
         let mut command = Command::new("taskkill");
         command.creation_flags(CREATE_NO_WINDOW);
         if force {
             command.arg("/F");
         }
         let killed = command
-            .args(["/T", "/PID", &pid.to_string()])
+            .args(["/PID", &pid.to_string()])
             .status()
             .map(|status| status.success())
             .unwrap_or(false);
@@ -423,31 +468,6 @@ fn close_process(pid: u32, force: bool) -> bool {
 
     #[allow(unreachable_code)]
     false
-}
-
-#[cfg(target_os = "macos")]
-fn close_processes_with_admin_privileges(pids: &[u32], force: bool) -> bool {
-    if pids.is_empty() {
-        return true;
-    }
-
-    let pid_args = pids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let signal = if force { "-9" } else { "-TERM" };
-    let action = if force { "force close" } else { "close" };
-    let script = format!(
-        r#"do shell script "for pid in {pid_args}; do /bin/kill {signal} \"$pid\" 2>/dev/null || true; done" with administrator privileges with prompt "Codex Switcher needs permission to {action} sudo/root Codex processes.""#
-    );
-
-    Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -466,7 +486,7 @@ fn wait_for_processes_to_exit(pids: &[u32], timeout: Duration) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn current_unix_uid() -> Option<u32> {
     Command::new("id")
         .arg("-u")
@@ -515,127 +535,95 @@ fn process_exists(pid: u32) -> bool {
     false
 }
 
-/// Find all running codex processes. Returns (active_pids, background_count)
-fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
+fn find_codex_processes() -> anyhow::Result<CodexProcesses> {
     #[cfg(unix)]
     {
-        let mut pids = Vec::new();
-        let mut bg_count = 0;
-        let process_names = read_unix_process_names();
-
-        // Include TTY so we can distinguish interactive CLI sessions from
-        // background helper processes such as lingering app-server instances.
-        let output = Command::new("ps")
-            .args(["-axo", "pid=,tty=,command="])
-            .output();
-
-        if let Ok(output) = output {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-
-                let mut parts = line.split_whitespace();
-                let Some(pid_str) = parts.next() else {
-                    continue;
-                };
-                let Some(tty) = parts.next() else {
-                    continue;
-                };
-                let command = parts.collect::<Vec<_>>().join(" ");
-                if command.is_empty() {
-                    continue;
-                }
-
-                let Ok(pid) = pid_str.parse::<u32>() else {
-                    continue;
-                };
-
-                let lowercase_command = command.to_ascii_lowercase();
-                let is_switcher = lowercase_command.contains("codex-switcher");
-
-                if is_switcher {
-                    continue;
-                }
-
-                // macOS app bundle paths can contain spaces (`Codex Helper.app`), so
-                // splitting on whitespace can turn helper processes into false
-                // positives for the main `Codex` app. Detect by full command shape
-                // instead of relying on the first token.
-                let first_token = command.split_whitespace().next().unwrap_or("");
-                let is_codex_cli = first_token == "codex" || first_token.ends_with("/codex");
-                let process_name = process_names.get(&pid).map(String::as_str);
-                #[cfg(target_os = "macos")]
-                let bundle_identifier = read_macos_app_bundle_identifier(&command, process_name);
-                #[cfg(not(target_os = "macos"))]
-                let bundle_identifier: Option<String> = None;
-                let is_codex_desktop = is_macos_codex_desktop_process(
-                    &command,
-                    process_name,
-                    bundle_identifier.as_deref(),
-                );
-
-                if !is_codex_cli && !is_codex_desktop {
-                    continue;
-                }
-
-                if pid == std::process::id() || pids.contains(&pid) {
-                    continue;
-                }
-
-                let is_ide_plugin = is_ide_plugin_process(&lowercase_command);
-                let is_app_server = lowercase_command.contains("codex app-server");
-                let has_tty = tty != "??" && tty != "?";
-
-                if is_ide_plugin || is_app_server {
-                    bg_count += 1;
-                    continue;
-                }
-
-                if is_codex_desktop || has_tty {
-                    pids.push(pid);
-                } else {
-                    // Headless or orphaned codex processes should not block switching.
-                    bg_count += 1;
-                }
-            }
-        }
-
-        pids.sort_unstable();
-        pids.dedup();
-
-        return Ok((pids, bg_count));
+        let snapshot = read_unix_process_snapshot()?;
+        let names = read_unix_process_names()?;
+        let mut processes = classify_unix_codex_processes(&snapshot, &names);
+        processes.snapshot = Some(snapshot);
+        return Ok(processes);
     }
 
     #[cfg(windows)]
     {
-        return find_windows_codex_processes();
+        let processes = read_windows_codex_processes()?;
+        let (desktop_pids, background_count) = classify_windows_codex_processes(&processes);
+        let independent_auth = windows_independent_auth(&processes, &desktop_pids);
+        return Ok(CodexProcesses {
+            desktop_pids,
+            background_count,
+            independent_auth,
+            windows_snapshot: processes,
+        });
     }
 
     #[allow(unreachable_code)]
-    Ok((Vec::new(), 0))
+    Ok(CodexProcesses::default())
+}
+
+#[cfg(any(unix, test))]
+fn classify_unix_codex_processes(
+    snapshot: &UnixProcessSnapshot,
+    names: &HashMap<u32, String>,
+) -> CodexProcesses {
+    let mut processes = CodexProcesses::default();
+    for (pid, command) in &snapshot.commands {
+        let name = names.get(pid).map(String::as_str);
+        #[cfg(target_os = "macos")]
+        let bundle = read_macos_app_bundle_identifier(command, name);
+        #[cfg(not(target_os = "macos"))]
+        let bundle: Option<String> = None;
+        if is_macos_codex_desktop_process(command, name, bundle.as_deref()) {
+            processes.desktop_pids.push(*pid);
+        }
+    }
+    processes.desktop_pids.sort_unstable();
+    let managed = desktop_close_targets(&processes.desktop_pids, Some(snapshot));
+    processes.independent_auth = snapshot.commands.iter().any(|(pid, command)| {
+        let exe = command
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        let is_codex = names
+            .get(pid)
+            .is_some_and(|name| name.eq_ignore_ascii_case("codex"))
+            || exe
+                .rsplit('/')
+                .next()
+                .is_some_and(|exe| exe.eq_ignore_ascii_case("codex"));
+        is_codex && !managed.contains(pid)
+    });
+    processes
 }
 
 #[cfg(unix)]
-fn read_unix_process_names() -> HashMap<u32, String> {
-    let Ok(output) = Command::new("ps").args(["-axo", "pid=,ucomm="]).output() else {
-        return HashMap::new();
-    };
+fn read_unix_process_names() -> anyhow::Result<HashMap<u32, String>> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,ucomm="])
+        .output()
+        .context("Could not inspect running Codex process names")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Could not inspect running Codex process names"
+    );
 
-    String::from_utf8_lossy(&output.stdout)
+    let names: HashMap<_, _> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
-            let mut parts = line.trim().splitn(2, char::is_whitespace);
-            let pid = parts.next()?.parse::<u32>().ok()?;
-            let name = parts.next()?.trim();
-            (!name.is_empty()).then(|| (pid, name.to_string()))
+            let (pid, name) = line.trim().split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, name.trim().to_owned()))
         })
-        .collect()
+        .collect();
+    anyhow::ensure!(
+        !names.is_empty(),
+        "Could not inspect running Codex process names"
+    );
+    Ok(names)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn is_macos_codex_desktop_process(
     command: &str,
     process_name: Option<&str>,
@@ -697,25 +685,100 @@ fn read_macos_app_bundle_identifier(command: &str, process_name: Option<&str>) -
         .map(str::to_owned)
 }
 
-#[cfg(windows)]
-fn find_windows_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
-    Ok(classify_windows_codex_processes(
-        &read_windows_codex_processes()?,
-    ))
+#[cfg(test)]
+fn windows_auth_process_running(processes: &[WindowsCodexProcess]) -> bool {
+    windows_independent_auth(processes, &classify_windows_codex_processes(processes).0)
 }
 
-// A terminal, IDE helper or orphaned Desktop app-server may retain auth
-// even when process discovery for closing the Desktop finds no active root.
 #[cfg(any(windows, test))]
-fn windows_auth_process_running(processes: &[WindowsCodexProcess]) -> bool {
+fn windows_independent_auth(processes: &[WindowsCodexProcess], desktop_pids: &[u32]) -> bool {
+    let managed = windows_close_targets(desktop_pids, processes);
     processes.iter().any(|process| {
         process.name.eq_ignore_ascii_case("codex.exe")
-            && !process.command_line.split_whitespace().any(|arg| {
-                arg.trim_start_matches('"')
-                    .to_ascii_lowercase()
-                    .starts_with("--type=")
-            })
+            && !managed.contains(&process.process_id)
+            && !(is_windows_legacy_desktop(&windows_process_path(process))
+                && windows_first_argument(&process.command_line).is_none())
     })
+}
+
+#[cfg(any(windows, test))]
+fn windows_close_targets(desktop_pids: &[u32], processes: &[WindowsCodexProcess]) -> Vec<u32> {
+    let mut targets: Vec<_> = processes
+        .iter()
+        .filter(|child| {
+            desktop_pids
+                .iter()
+                .filter_map(|pid| processes.iter().find(|root| root.process_id == *pid))
+                .any(|root| {
+                    (windows_electron_role(root, child).is_some()
+                        || windows_bundled_backend(root, child))
+                        && windows_has_descendant_matching(root.process_id, processes, |entry| {
+                            entry.process_id == child.process_id
+                        })
+                })
+        })
+        .map(|child| child.process_id)
+        .collect();
+    targets.extend_from_slice(desktop_pids);
+    targets
+}
+
+#[cfg(any(windows, test))]
+fn windows_electron_role<'a>(
+    root: &WindowsCodexProcess,
+    child: &'a WindowsCodexProcess,
+) -> Option<&'a str> {
+    let role = windows_first_argument(&child.command_line)?.strip_prefix("--type=")?;
+    let root_path = windows_process_path(root);
+    (root.process_id != child.process_id
+        && !root_path.is_empty()
+        && root_path == windows_process_path(child)
+        && matches!(
+            role,
+            "renderer" | "utility" | "gpu-process" | "zygote" | "crashpad-handler"
+        ))
+    .then_some(role)
+}
+
+#[cfg(any(windows, test))]
+fn windows_bundled_backend(root: &WindowsCodexProcess, child: &WindowsCodexProcess) -> bool {
+    let root_path = windows_process_path(root);
+    let Some((directory, _)) = root_path.rsplit_once('\\') else {
+        return false;
+    };
+    windows_process_path(child).strip_prefix(directory) == Some("\\resources\\codex.exe")
+        && matches!(
+            windows_first_argument(&child.command_line),
+            Some("app-server" | "exec-server")
+        )
+}
+
+#[cfg(any(windows, test))]
+fn windows_process_path(process: &WindowsCodexProcess) -> String {
+    let path = process.executable_path.trim();
+    normalize_windows_path(if path.is_empty() {
+        windows_command_executable_path(&process.command_line).unwrap_or("")
+    } else {
+        path
+    })
+}
+
+#[cfg(any(windows, test))]
+fn windows_first_argument(command: &str) -> Option<&str> {
+    let command = command.trim_start();
+    let args = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.split_once('"')?.1
+    } else {
+        command.split_once(char::is_whitespace)?.1
+    };
+    args.split_whitespace().next()
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_legacy_desktop(path: &str) -> bool {
+    path.ends_with("\\programs\\codex\\codex.exe")
+        || (path.contains("\\windowsapps\\openai.codex_")
+            && path.contains("__2p2nqsd0c76g0\\app\\codex.exe"))
 }
 
 #[cfg(windows)]
@@ -760,7 +823,8 @@ Get-Process -Name Codex,ChatGPT -ErrorAction SilentlyContinue | ForEach-Object {
 }
 
 # Restrict WMI query on the server instead of enumerating all processes.
-Get-CimInstance -ErrorAction Stop -ClassName Win32_Process -Filter "Name='Codex.exe' OR Name='ChatGPT.exe'" |
+$sessionId = (Get-Process -ErrorAction Stop -Id $PID).SessionId
+Get-CimInstance -ErrorAction Stop -ClassName Win32_Process -Filter "SessionId = $sessionId AND (Name='Codex.exe' OR Name='ChatGPT.exe')" |
   ForEach-Object {
     [PSCustomObject]@{
       Name = $_.Name
@@ -823,8 +887,8 @@ fn classify_windows_codex_processes(processes: &[WindowsCodexProcess]) -> (Vec<u
         .iter()
         .filter(|process| is_windows_codex_root_process(process))
     {
-        let command = process.command_line.to_ascii_lowercase();
-        if is_ide_plugin_process(&command) {
+        let path = windows_process_path(process);
+        if is_ide_plugin_process(&path) {
             ignored_count += 1;
             continue;
         }
@@ -832,18 +896,15 @@ fn classify_windows_codex_processes(processes: &[WindowsCodexProcess]) -> (Vec<u
         let has_window = !process.main_window_title.trim().is_empty();
         let has_renderer =
             windows_has_descendant_matching(process.process_id, processes, |child| {
-                child
-                    .command_line
-                    .to_ascii_lowercase()
-                    .contains("--type=renderer")
+                windows_electron_role(process, child) == Some("renderer")
             });
         let has_app_server =
             windows_has_descendant_matching(process.process_id, processes, |child| {
-                let command = normalize_windows_path(&child.command_line);
-                command.contains("resources\\codex.exe") && command.contains("app-server")
+                windows_bundled_backend(process, child)
             });
-
-        if has_window || has_renderer || has_app_server {
+        let known_desktop =
+            is_windows_legacy_desktop(&path) || is_windows_codex_package_chatgpt_process(process);
+        if (has_window && known_desktop) || has_renderer || has_app_server {
             active_pids.push(process.process_id);
         } else {
             // Ignore stale helper trees left behind after the window has already closed.
@@ -883,16 +944,16 @@ fn parse_windows_codex_processes(stdout: &str) -> anyhow::Result<Vec<WindowsCode
 #[cfg(any(windows, test))]
 fn is_windows_codex_root_process(process: &WindowsCodexProcess) -> bool {
     let name = process.name.to_ascii_lowercase();
-    let command = normalize_windows_path(&process.command_line);
-
-    if command.contains("codex-switcher") || command.contains("--type=") {
+    let path = windows_process_path(process);
+    if process.command_line.trim_start().starts_with("--type=")
+        || windows_first_argument(&process.command_line)
+            .is_some_and(|arg| arg.starts_with("--type="))
+    {
         return false;
     }
 
     if name == "codex.exe" {
-        let executable_path = normalize_windows_path(&process.executable_path);
-        return !command.contains("resources\\codex.exe")
-            && !executable_path.contains("resources\\codex.exe");
+        return !path.ends_with("\\resources\\codex.exe");
     }
 
     name == "chatgpt.exe" && is_windows_codex_package_chatgpt_process(process)
@@ -955,7 +1016,6 @@ fn is_ide_plugin_process(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::is_macos_codex_desktop_process;
     use super::{
         classify_windows_codex_processes, is_windows_codex_root_process,
@@ -980,7 +1040,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn detects_only_the_legacy_macos_codex_desktop_root_process() {
         assert!(is_macos_codex_desktop_process(
@@ -1255,14 +1314,110 @@ mod tests {
                 process
             )));
         }
-        assert!(!super::windows_auth_process_running(&[windows_process(
+        assert!(super::windows_auth_process_running(&[windows_process(
             "Codex.exe",
             14,
             1,
             "C:/Users/test/Codex.exe",
-            "Codex.exe --type=renderer",
+            r#"Codex.exe exec "explain --type=renderer""#,
             "",
         )]));
+    }
+
+    #[test]
+    fn unix_desktop_can_close_only_its_bundled_processes() {
+        let desktop = "10 1 100 /Applications/Codex.app/Contents/MacOS/Codex";
+        let backend = "11 10 100 /Applications/Codex.app/Contents/Resources/codex app-server";
+        let terminal = "12 10 100 /opt/bin/codex exec";
+        let ide = "13 1 100 /home/test/.vscode/extensions/openai.chatgpt/bin/codex app-server";
+        let unrelated = "14 10 100 /usr/bin/python command";
+        let names = [
+            (10, "Codex".into()),
+            (11, "codex".into()),
+            (12, "codex".into()),
+        ]
+        .into();
+        let classify = |rows: &[&str]| {
+            let snapshot = super::parse_unix_process_snapshot(&rows.join("\n"), 100).unwrap();
+            let processes = super::classify_unix_codex_processes(&snapshot, &names);
+            let targets = super::desktop_close_targets(&processes.desktop_pids, Some(&snapshot));
+            (processes, targets)
+        };
+        let foreign_desktop = "20 1 200 /Applications/Codex.app/Contents/MacOS/Codex";
+        let foreign_backend =
+            "21 10 200 /Applications/Codex.app/Contents/Resources/codex app-server";
+        let foreign_cli = "22 1 200 /usr/local/bin/codex exec";
+        let (known, targets) = classify(&[
+            desktop,
+            backend,
+            unrelated,
+            foreign_desktop,
+            foreign_backend,
+            foreign_cli,
+        ]);
+        assert_eq!(known.desktop_pids, vec![10]);
+        assert!(!known.independent_auth);
+        assert_eq!(targets, vec![11, 10]);
+        let (mixed, targets) = classify(&[desktop, backend, terminal, ide, unrelated]);
+        assert!(mixed.require_no_independent_auth().is_err());
+        assert!(!mixed.info().can_switch);
+        assert_eq!(targets, vec![11, 10]);
+        assert!(classify(&[backend]).0.independent_auth);
+        assert!(super::parse_unix_process_snapshot("", 100).is_err());
+        assert!(super::parse_unix_process_snapshot("10 1 ? /usr/local/bin/codex", 100).is_err());
+    }
+
+    #[test]
+    fn desktop_backend_is_not_independent_but_orphans_and_ide_are() {
+        let app = windows_process(
+            "Codex.exe",
+            20,
+            1,
+            r"C:\Users\test\AppData\Local\Programs\Codex\Codex.exe",
+            r"C:\Users\test\AppData\Local\Programs\Codex\Codex.exe",
+            "Codex Desktop",
+        );
+        let backend = windows_process(
+            "Codex.exe",
+            21,
+            20,
+            r"C:\Users\test\AppData\Local\Programs\Codex\resources\codex.exe",
+            r"C:\Users\test\AppData\Local\Programs\Codex\resources\codex.exe app-server",
+            "",
+        );
+        let ide = windows_process(
+            "Codex.exe",
+            30,
+            1,
+            r"C:\Users\test\.vscode\extensions\openai.chatgpt\bin\codex.exe",
+            r"C:\Users\test\.vscode\extensions\openai.chatgpt\bin\codex.exe app-server",
+            "",
+        );
+        let mut renderer = app.clone();
+        renderer.process_id = 22;
+        renderer.parent_process_id = app.process_id;
+        renderer.command_line.push_str(" --type=renderer");
+        renderer.main_window_title.clear();
+        let mut interactive = backend.clone();
+        interactive.process_id = 23;
+        interactive.command_line = r#""C:\Users\test\AppData\Local\Programs\Codex\resources\codex.exe" exec "explain --type=renderer""#.into();
+        let desktop_tree = [app.clone(), backend.clone(), renderer.clone()];
+        assert!(!super::windows_auth_process_running(&desktop_tree));
+        assert_eq!(
+            super::windows_close_targets(&[20], &desktop_tree),
+            vec![21, 22, 20]
+        );
+        assert!(super::windows_auth_process_running(&[
+            app.clone(),
+            renderer,
+            interactive
+        ]));
+        assert!(super::windows_auth_process_running(&[
+            app,
+            backend.clone(),
+            ide
+        ]));
+        assert!(super::windows_auth_process_running(&[backend]));
     }
 
     #[test]
@@ -1305,9 +1460,14 @@ mod tests {
             true,
             false,
             true,
-            || Ok(vec![101, 202]),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101, 202],
+                    ..Default::default()
+                })
+            },
             |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
-            |_, _, _| {
+            |_, _, _, _| {
                 terminated = true;
                 panic!("mixed sessions must not terminate any process")
             },
@@ -1320,9 +1480,14 @@ mod tests {
             true,
             false,
             true,
-            || Ok(vec![101]),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101],
+                    ..Default::default()
+                })
+            },
             |_| Err("desktop inspection failed".into()),
-            |_, _, _| panic!("capture failure must abort automatic close"),
+            |_, _, _, _| panic!("capture failure must abort automatic close"),
         )
         .unwrap_err();
         assert_eq!(err, "desktop inspection failed");
@@ -1331,14 +1496,19 @@ mod tests {
             true,
             false,
             true,
-            || Ok(vec![101, 102]),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101, 102],
+                    ..Default::default()
+                })
+            },
             |_| {
                 Ok(vec![
                     super::desktop_reopen::test_captured_desktop(101),
                     super::desktop_reopen::test_captured_desktop(102),
                 ])
             },
-            |pids, desktops, force| super::KillCodexProcessesResult {
+            |_, pids, desktops, force| super::KillCodexProcessesResult {
                 targeted_count: pids.len(),
                 killed_pids: pids.to_vec(),
                 failed_pids: if force { vec![1] } else { vec![] },
@@ -1353,9 +1523,14 @@ mod tests {
             true,
             false,
             false,
-            || Ok(vec![101, 202]),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101, 202],
+                    ..Default::default()
+                })
+            },
             |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
-            |pids, desktops, _| super::KillCodexProcessesResult {
+            |_, pids, desktops, _| super::KillCodexProcessesResult {
                 targeted_count: pids.len(),
                 killed_pids: pids.to_vec(),
                 failed_pids: vec![],

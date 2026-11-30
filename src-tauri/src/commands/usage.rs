@@ -5,27 +5,35 @@ use crate::api::usage::{
     warmup_account as send_warmup, ChatGptAccountMetadata,
 };
 use crate::auth::{
-    account_for_passive_access, get_account, load_accounts, lock_account_store,
-    update_account_metadata,
+    account_auth_generation, account_for_passive_access, active_account_for_store, get_account,
+    load_accounts, lock_account_store, update_account_metadata,
 };
-use crate::types::{AccountInfo, AuthData, UsageInfo, WarmupSummary};
+use crate::types::{AccountInfo, AuthData, StoredAccount, UsageInfo, WarmupSummary};
 use futures::{stream, StreamExt};
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex},
 };
 
-static ACCOUNT_METADATA_CACHE: LazyLock<Mutex<HashMap<String, ChatGptAccountMetadata>>> =
+struct CachedMetadata {
+    generation: String,
+    metadata: ChatGptAccountMetadata,
+}
+
+static ACCOUNT_METADATA_CACHE: LazyLock<Mutex<HashMap<String, CachedMetadata>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn apply_cached_account_metadata(account: &mut AccountInfo) {
+pub(crate) fn apply_cached_account_metadata(stored: &StoredAccount, account: &mut AccountInfo) {
     let Ok(cache) = ACCOUNT_METADATA_CACHE.lock() else {
         return;
     };
-    let Some(metadata) = cache.get(&account.id) else {
+    let Some(cached) = cache.get(&account.id) else {
         return;
     };
-
+    if !account_auth_generation(stored).is_ok_and(|generation| generation == cached.generation) {
+        return;
+    }
+    let metadata = &cached.metadata;
     if metadata.plan_type.is_some() {
         account.plan_type = metadata.plan_type.clone();
     }
@@ -72,28 +80,41 @@ pub async fn refresh_account_metadata(account_id: String) -> Result<AccountInfo,
                 .await
                 .map_err(|e| e.to_string())?;
 
+            let generation = account_auth_generation(&refreshed).map_err(|e| e.to_string())?;
             let _guard = lock_account_store().await.map_err(|e| e.to_string())?;
-            update_account_metadata(
-                &account_id,
-                None,
-                None,
-                live_metadata.plan_type.clone(),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+            let saved = get_account(&account_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Account not found: {account_id}"))?;
+            if account_auth_generation(&saved).is_ok_and(|saved| saved == generation) {
+                update_account_metadata(
+                    &account_id,
+                    None,
+                    None,
+                    live_metadata.plan_type.clone(),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            }
 
             ACCOUNT_METADATA_CACHE
                 .lock()
                 .map_err(|_| "Account metadata cache is unavailable".to_string())?
-                .insert(account_id.clone(), live_metadata.clone());
+                .insert(
+                    account_id.clone(),
+                    CachedMetadata {
+                        generation,
+                        metadata: live_metadata.clone(),
+                    },
+                );
 
             (refreshed, Some(live_metadata))
         }
     };
 
     let store = load_accounts().map_err(|e| e.to_string())?;
-    let active_id = store.active_account_id.as_deref();
-    let mut info = AccountInfo::from_stored(&updated, active_id);
+    let active = active_account_for_store(&store).ok().flatten();
+    let mut info =
+        AccountInfo::from_stored(&updated, active.as_ref().map(|account| account.id.as_str()));
     if let Some(metadata) = live_metadata {
         if metadata.plan_type.is_some() {
             info.plan_type = metadata.plan_type;
