@@ -133,6 +133,29 @@ pub(crate) fn live_auth_owner<'a>(
         }
         return Ok(first);
     }
+    let fingerprint = live
+        .tokens
+        .as_ref()
+        .map(|tokens| refresh_fingerprint(&tokens.refresh_token));
+    if let Some(owner) = fingerprint
+        .as_ref()
+        .filter(|fp| store.refresh_attempts.get(*fp) == Some(&RefreshAttempt::Superseded))
+        .and_then(|fp| store.retired_refresh_owners.get(fp))
+    {
+        for other in &store.accounts {
+            let evidence = login_evidence(other, live);
+            anyhow::ensure!(
+                evidence != Some(LoginEvidence::Conflict)
+                    && (other.id == *owner
+                        || !matches!(
+                            evidence,
+                            Some(LoginEvidence::Owner | LoginEvidence::RefreshGrant)
+                        )),
+                UNKNOWN_LIVE_LOGIN
+            );
+        }
+        return Ok(store.accounts.iter().find(|account| &account.id == owner));
+    }
     let mut best = None;
     let mut strength = None;
     let mut ambiguous = false;
@@ -193,6 +216,15 @@ pub(crate) fn resolve_saved_account(
     account_id: &str,
     live: Option<&AuthDotJson>,
 ) -> Result<StoredAccount> {
+    resolve_saved_account_with_policy(store, account_id, live, false)
+}
+
+fn resolve_saved_account_with_policy(
+    store: &AccountsStore,
+    account_id: &str,
+    live: Option<&AuthDotJson>,
+    allow_retired_live: bool,
+) -> Result<StoredAccount> {
     let mut account = store
         .accounts
         .iter()
@@ -216,8 +248,26 @@ pub(crate) fn resolve_saved_account(
                     && account_refresh_fingerprint(other).as_deref() == Some(fingerprint)
             })
     });
+    let retired_live = live.tokens.as_ref().is_some_and(|tokens| {
+        store
+            .refresh_attempts
+            .get(&refresh_fingerprint(&tokens.refresh_token))
+            == Some(&RefreshAttempt::Superseded)
+    });
+    let established_retirement = retired_live
+        && allow_retired_live
+        && live.tokens.as_ref().is_some_and(|tokens| {
+            let fingerprint = refresh_fingerprint(&tokens.refresh_token);
+            account_refresh_fingerprint(&account).as_ref() != Some(&fingerprint)
+                && (store
+                    .retired_refresh_owners
+                    .get(&fingerprint)
+                    .is_some_and(|owner| owner == account_id)
+                    || login_evidence(&account, live) == Some(LoginEvidence::Owner))
+        });
     anyhow::ensure!(
-        super::account_represents_live(&account, live)?,
+        (!retired_live && super::account_represents_live(&account, live)?)
+            || established_retirement,
         UNKNOWN_LIVE_LOGIN
     );
     Ok(account)
@@ -230,7 +280,24 @@ pub(crate) fn reconcile_saved_account(
     account_id: &str,
     live: Option<&AuthDotJson>,
 ) -> Result<StoredAccount> {
-    let account = resolve_saved_account(store, account_id, live)?;
+    reconcile_saved_account_with_policy(store, account_id, live, false)
+}
+
+pub(crate) fn reconcile_saved_account_for_switch(
+    store: &mut AccountsStore,
+    account_id: &str,
+    live: Option<&AuthDotJson>,
+) -> Result<StoredAccount> {
+    reconcile_saved_account_with_policy(store, account_id, live, true)
+}
+
+fn reconcile_saved_account_with_policy(
+    store: &mut AccountsStore,
+    account_id: &str,
+    live: Option<&AuthDotJson>,
+    allow_retired_live: bool,
+) -> Result<StoredAccount> {
+    let account = resolve_saved_account_with_policy(store, account_id, live, allow_retired_live)?;
     let saved = store
         .accounts
         .iter_mut()
@@ -246,10 +313,16 @@ pub(crate) fn reconcile_saved_account(
         if let Some(previous) = previous
             .filter(|previous| Some(previous) != account_refresh_fingerprint(&account).as_ref())
         {
-            store
+            let attempt = store
                 .refresh_attempts
-                .entry(previous)
+                .entry(previous.clone())
                 .or_insert(RefreshAttempt::Superseded);
+            if *attempt == RefreshAttempt::Superseded {
+                store
+                    .retired_refresh_owners
+                    .entry(previous)
+                    .or_insert_with(|| account_id.to_owned());
+            }
         }
         save_accounts(store)?;
     }
@@ -285,25 +358,32 @@ fn adopt_live_tokens(
         if blocked(&refresh_fingerprint(&tokens.refresh_token)) {
             return false;
         }
-        let timestamps = [
-            jwt_timestamp(access_token, "iat").zip(jwt_timestamp(&tokens.access_token, "iat")),
-            jwt_timestamp(id_token, "iat").zip(jwt_timestamp(&tokens.id_token, "iat")),
-            account
-                .auth_last_refresh
-                .zip(auth.last_refresh)
-                .map(|(saved, live)| (saved.timestamp_millis(), live.timestamp_millis())),
-        ];
-        // Expiration reflects a token's TTL. Only comparable issuance or
-        // refresh times can establish that this is a newer generation.
-        if timestamps
-            .iter()
-            .flatten()
-            .any(|(saved, live)| live < saved)
-            || !timestamps
-                .iter()
-                .flatten()
-                .any(|(saved, live)| live > saved)
-        {
+        use std::cmp::Ordering;
+
+        let access_issuance = jwt_timestamp(&tokens.access_token, "iat")
+            .zip(jwt_timestamp(access_token, "iat"))
+            .map(|(live, saved)| live.cmp(&saved));
+        let id_issuance = jwt_timestamp(&tokens.id_token, "iat")
+            .zip(jwt_timestamp(id_token, "iat"))
+            .map(|(live, saved)| live.cmp(&saved));
+        // A workspace exchange keeps the ID token, grant, and refresh time.
+        // The returned access token must explicitly identify the new route.
+        let workspace_exchange = access_issuance == Some(Ordering::Equal)
+            && *id_token == tokens.id_token
+            && *refresh_token == tokens.refresh_token
+            && tokens.account_id.is_some()
+            && *account_id != next_account_id
+            && parse_chatgpt_id_token_claims(&tokens.access_token).account_id == next_account_id
+            && comparable_user_identity(id_token, &tokens.access_token) == Some(true);
+        let issuance = access_issuance
+            .filter(|order| *order != Ordering::Equal)
+            .or_else(|| id_issuance.filter(|order| *order != Ordering::Equal));
+        let newer = issuance.or_else(|| {
+            auth.last_refresh
+                .zip(account.auth_last_refresh)
+                .map(|(live, saved)| live.cmp(&saved))
+        }) == Some(Ordering::Greater);
+        if !newer && !workspace_exchange {
             return false;
         }
     }
@@ -501,22 +581,69 @@ pub fn add_account(account: StoredAccount) -> Result<StoredAccount> {
 
 fn add_account_to_store(
     store: &mut AccountsStore,
-    account: StoredAccount,
+    mut account: StoredAccount,
 ) -> Result<StoredAccount> {
     // Check for duplicate names
     if store.accounts.iter().any(|a| a.name == account.name) {
         anyhow::bail!("An account with name '{}' already exists", account.name);
     }
 
+    let original_recovery = account_refresh_fingerprint(&account)
+        .filter(|fingerprint| store.slim_import_recovery.contains_key(fingerprint));
+    if let Some(original) = &original_recovery {
+        restore_slim_import(&mut account, &store.slim_import_recovery[original])?;
+    }
     if let Some(fingerprint) = account_refresh_fingerprint(&account) {
-        anyhow::ensure!(!store.refresh_attempts.contains_key(&fingerprint)
+        let pending_for_other_import =
+            store
+                .slim_import_recovery
+                .iter()
+                .any(|(original, pending)| {
+                    Some(original) != original_recovery.as_ref()
+                        && refresh_fingerprint(&pending.refresh_token) == fingerprint
+                });
+        anyhow::ensure!(!pending_for_other_import && !store.refresh_attempts.contains_key(&fingerprint)
             && !store.accounts.iter().any(|existing| {
                 account_refresh_fingerprint(existing).as_ref() == Some(&fingerprint)
             }), "This refresh credential was already used or is already saved. Sign in again to add a new login");
     }
+    if let Some(original) = original_recovery {
+        store.slim_import_recovery.remove(&original);
+        store
+            .retired_refresh_owners
+            .insert(original, account.id.clone());
+    }
     let account_clone = account.clone();
     store.accounts.push(account);
     Ok(account_clone)
+}
+
+fn restore_slim_import(
+    account: &mut StoredAccount,
+    pending: &crate::types::SlimImportRecovery,
+) -> Result<()> {
+    let AuthData::ChatGPT {
+        id_token,
+        access_token,
+        refresh_token,
+        account_id,
+    } = &mut account.auth_data
+    else {
+        anyhow::bail!("The original ChatGPT auth.json is required to recover this slim import");
+    };
+    let recovered_workspace = parse_chatgpt_id_token_claims(&pending.access_token).account_id;
+    anyhow::ensure!(
+        comparable_user_identity(id_token, &pending.access_token) != Some(false)
+            && account_id
+                .as_ref()
+                .zip(recovered_workspace.as_ref())
+                .is_none_or(|(selected, recovered)| selected == recovered),
+        "The original ChatGPT user or workspace does not match the recovered credentials"
+    );
+    access_token.clone_from(&pending.access_token);
+    refresh_token.clone_from(&pending.refresh_token);
+    account.auth_last_refresh = Some(pending.refreshed_at);
+    Ok(())
 }
 
 /// Remove an account by ID

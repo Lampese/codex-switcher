@@ -8,12 +8,13 @@ use super::{
     account_refresh_fingerprint, check_file_auth_storage, check_live_auth_replaceable,
     ensure_auth_consumers_stopped, finish_pending_auth_write, get_codex_auth_file,
     live_auth_generation, live_auth_owner, load_accounts, lock_account_store, lock_codex_auth,
-    read_auth_file, read_current_auth, reconcile_saved_account, refresh_fingerprint,
-    resolve_saved_account, same_chatgpt_user, save_accounts, stage_auth_write, validate_saved_auth,
+    read_auth_file, read_current_auth, reconcile_saved_account, reconcile_saved_account_for_switch,
+    refresh_fingerprint, resolve_saved_account, same_chatgpt_user, save_accounts, stage_auth_write,
+    validate_saved_auth,
 };
 use crate::types::{
     jwt_timestamp, parse_chatgpt_id_token_claims, AccountsStore, AuthData, RefreshAttempt,
-    StoredAccount,
+    SlimImportRecovery, StoredAccount,
 };
 
 pub(crate) const DEFAULT_ISSUER: &str = "https://auth.openai.com";
@@ -169,7 +170,11 @@ async fn refresh_chatgpt_tokens_locked(
         "Codex credentials changed during the switch. Review the active account and retry"
     );
     let was_used = super::account_auth_generation(&current)?;
-    current = reconcile_saved_account(&mut store, &current.id, live.as_ref())?;
+    current = if expected.is_some() {
+        reconcile_saved_account_for_switch(&mut store, &current.id, live.as_ref())?
+    } else {
+        reconcile_saved_account(&mut store, &current.id, live.as_ref())?
+    };
     check_refresh_attempt(&store, &current)?;
     if was_used != super::account_auth_generation(&current)?
         && !chatgpt_tokens_need_refresh(&current)
@@ -300,14 +305,40 @@ pub(crate) async fn create_chatgpt_account_from_refresh_token(
     account_name: String,
     refresh_token: String,
 ) -> Result<StoredAccount> {
-    // Other clients can start or change auth while earlier entries await OAuth.
-    // Validate every grant at the point it is about to be used.
+    import_slim_chatgpt_account(store, account_name, refresh_token, DEFAULT_ISSUER).await
+}
+
+async fn import_slim_chatgpt_account(
+    store: &mut AccountsStore,
+    account_name: String,
+    refresh_token: String,
+    issuer: &str,
+) -> Result<StoredAccount> {
+    // Recheck immediately before submission. Earlier entries may have awaited OAuth.
     check_slim_refresh_available(store, &refresh_token)?;
     let fingerprint = refresh_fingerprint(&refresh_token);
-    let refreshed = submit_refresh(store, &refresh_token, DEFAULT_ISSUER).await?;
-    let id_token = refreshed
-        .id_token
-        .context("Refresh response did not include id_token")?;
+    let refreshed = submit_refresh(store, &refresh_token, issuer).await?;
+    let Some(id_token) = refreshed.id_token else {
+        if let Some(next) = refreshed
+            .refresh_token
+            .filter(|next| next != &refresh_token)
+        {
+            store
+                .refresh_attempts
+                .insert(fingerprint.clone(), RefreshAttempt::Superseded);
+            store.slim_import_recovery.insert(
+                fingerprint,
+                SlimImportRecovery {
+                    refresh_token: next,
+                    access_token: refreshed.access_token,
+                    refreshed_at: Utc::now(),
+                },
+            );
+            save_accounts(store)?;
+            anyhow::bail!("The refresh did not return an ID token. Import the original auth.json on this machine to finish restoring this account");
+        }
+        anyhow::bail!("The refresh did not return an ID token or replacement refresh credential. Sign in again in Switcher");
+    };
     let next_refresh_token = refreshed.refresh_token.unwrap_or(refresh_token);
     let claims = parse_chatgpt_id_token_claims(&id_token);
     let mut account = StoredAccount::new_chatgpt(
@@ -341,6 +372,21 @@ fn check_slim_refresh_available(store: &AccountsStore, token: &str) -> Result<()
         !matches_live && !already_saved,
         "Slim import includes a refresh credential already present locally"
     );
+    check_slim_refresh_token_available(store, token)
+}
+
+pub(crate) fn check_slim_refresh_token_available(store: &AccountsStore, token: &str) -> Result<()> {
+    anyhow::ensure!(
+        !store.slim_import_recovery.contains_key(&refresh_fingerprint(token)),
+        "An incomplete slim import holds the replacement credential. Import the original auth.json on this machine to finish restoring this account"
+    );
+    anyhow::ensure!(
+        !store
+            .slim_import_recovery
+            .values()
+            .any(|pending| pending.refresh_token == token),
+        "This refresh credential belongs to an incomplete slim import"
+    );
     check_refresh_token_available(store, token)
 }
 
@@ -350,7 +396,10 @@ fn finish_refresh_attempt(store: &mut AccountsStore, fingerprint: String, accoun
     } else {
         store
             .refresh_attempts
-            .insert(fingerprint, RefreshAttempt::Superseded);
+            .insert(fingerprint.clone(), RefreshAttempt::Superseded);
+        store
+            .retired_refresh_owners
+            .insert(fingerprint, account.id.clone());
     }
 }
 
@@ -381,7 +430,7 @@ async fn submit_refresh(
 
     let response = match client.execute(request).await {
         Ok(response) => response,
-        Err(error) if connection_was_refused(&error) => {
+        Err(error) if known_undelivered_connect_failure(&error) => {
             store.refresh_attempts.remove(&fingerprint);
             save_accounts(store)?;
             anyhow::bail!("Could not connect to the OAuth server. Retry the operation");
@@ -490,17 +539,28 @@ fn build_refresh_request(token: &str, issuer: &str) -> Result<(reqwest::Client, 
     Ok((client, request))
 }
 
-fn connection_was_refused(error: &reqwest::Error) -> bool {
+fn known_undelivered_connect_failure(error: &reqwest::Error) -> bool {
     use std::error::Error;
-    if !error.is_connect() {
+    connect_failed_before_submission(error.is_connect(), error.source())
+}
+
+// Require both the connector phase and a precise OS error kind. DNS failures
+// without structured resolver evidence remain uncertain.
+fn connect_failed_before_submission(
+    connect_phase: bool,
+    mut cause: Option<&(dyn std::error::Error + 'static)>,
+) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkUnreachable};
+    if !connect_phase {
         return false;
     }
-    let mut cause = error.source();
     while let Some(error) = cause {
-        if error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
-        {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ConnectionRefused | HostUnreachable | NetworkUnreachable
+            )
+        }) {
             return true;
         }
         cause = error.source();
@@ -1052,6 +1112,109 @@ mod tests {
                 }
             }
             assert!(current.pending_auth_write.is_none());
+        }
+    }
+
+    #[test]
+    fn resets_only_known_preconnect_failure_kinds() {
+        use std::io::{Error, ErrorKind::*};
+        for kind in [ConnectionRefused, HostUnreachable, NetworkUnreachable] {
+            let error = Error::from(kind);
+            assert!(super::connect_failed_before_submission(true, Some(&error)));
+            assert!(!super::connect_failed_before_submission(
+                false,
+                Some(&error)
+            ));
+        }
+        for kind in [
+            TimedOut,
+            ConnectionAborted,
+            ConnectionReset,
+            NotFound,
+            Other,
+        ] {
+            let error = Error::from(kind);
+            assert!(!super::connect_failed_before_submission(true, Some(&error)));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_slim_rotation_can_be_recovered_from_original_auth_after_restart() {
+        use super::{
+            check_slim_refresh_token_available, import_slim_chatgpt_account, load_accounts,
+        };
+
+        for omit_id in [false, true] {
+            let _home = crate::auth::test_support::TestHome::new();
+            let old = "fixture-original-slim-grant";
+            let new = "fixture-successor-slim-grant";
+            let workspace = "fixture-workspace";
+            let id_token = account_jwt(workspace, chrono::Utc::now().timestamp() + 3600, "source");
+            let access_token =
+                account_jwt(workspace, chrono::Utc::now().timestamp() + 7200, "latest");
+            let mut body = serde_json::json!({"access_token":access_token,"refresh_token":new});
+            if !omit_id {
+                body["id_token"] = serde_json::json!(id_token);
+            }
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let issuer = format!("http://{}", server.server_addr());
+            let responder = std::thread::spawn(move || {
+                let mut request = server
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                let mut form = String::new();
+                request.as_reader().read_to_string(&mut form).unwrap();
+                assert!(form.contains(old));
+                request
+                    .respond(tiny_http::Response::from_string(body.to_string()))
+                    .unwrap();
+            });
+            let result = import_slim_chatgpt_account(
+                &mut load_accounts().unwrap(),
+                "Slim".into(),
+                old.into(),
+                &issuer,
+            )
+            .await;
+            responder.join().unwrap();
+
+            if omit_id {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("original auth.json"));
+                let reopened = load_accounts().unwrap();
+                assert!(reopened.accounts.is_empty());
+                assert!(check_slim_refresh_token_available(&reopened, old).is_err());
+                assert!(check_slim_refresh_token_available(&reopened, new).is_err());
+
+                let source = serde_json::json!({"tokens":{
+                    "id_token":id_token,"access_token":"fixture-old-access","refresh_token":old,
+                    "account_id":workspace
+                }})
+                .to_string();
+                let account = crate::commands::account::add_account_from_auth_json_text(
+                    "Slim".into(),
+                    source,
+                )
+                .await
+                .unwrap();
+                let reopened = load_accounts().unwrap();
+                assert!(reopened.slim_import_recovery.is_empty());
+                assert_eq!(reopened.accounts[0].id, account.id);
+                assert!(super::check_refresh_token_available(&reopened, old).is_err());
+                assert!(
+                    matches!(&reopened.accounts[0].auth_data, AuthData::ChatGPT {
+                    id_token: restored_id, access_token: restored_access, refresh_token, ..
+                } if restored_id == &id_token && restored_access == &access_token && refresh_token == new)
+                );
+            } else {
+                let account = result.unwrap();
+                assert!(matches!(&account.auth_data, AuthData::ChatGPT {
+                    id_token: restored_id, refresh_token, ..
+                } if restored_id == &id_token && refresh_token == new));
+            }
         }
     }
 

@@ -22,6 +22,10 @@ pub struct AccountsStore {
     /// Local record of refresh credentials that must not be submitted again.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(crate) refresh_attempts: HashMap<String, RefreshAttempt>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) retired_refresh_owners: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) slim_import_recovery: HashMap<String, SlimImportRecovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_auth_write: Option<PendingAuthWrite>,
 }
@@ -35,6 +39,14 @@ pub(crate) enum RefreshAttempt {
     Reused,
     Invalidated,
     InvalidGrant,
+}
+
+/// An incomplete legacy slim import, retained only in the local credential store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SlimImportRecovery {
+    pub refresh_token: String,
+    pub access_token: String,
+    pub refreshed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +105,8 @@ impl Default for AccountsStore {
             active_account_id: None,
             masked_account_ids: Vec::new(),
             refresh_attempts: HashMap::new(),
+            retired_refresh_owners: HashMap::new(),
+            slim_import_recovery: HashMap::new(),
             pending_auth_write: None,
         }
     }
