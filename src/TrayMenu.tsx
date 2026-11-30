@@ -347,6 +347,7 @@ function TrayMenu() {
         await emit(SWITCH_ACCOUNT_BLOCKED_EVENT, {
           accountId: account.id,
           error: message,
+          canCloseDesktop: true,
         });
         void invokeBackend("open_main_window"); // focus main + hide tray
         return;

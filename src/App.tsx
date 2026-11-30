@@ -51,10 +51,12 @@ const AUTO_WARMUP_RETRY_BACKOFF_MS = 60 * 1000;
 const LIMIT_FULL_THRESHOLD = 99.5;
 const ACCOUNT_SEARCH_THRESHOLD = 8;
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
+const CODEX_DESKTOP_SWITCH_BLOCK = "Cannot switch accounts while ";
 const CLOSE_BEHAVIOR_REQUESTED_EVENT = "close-behavior-requested";
 interface SwitchAccountBlockedPayload {
   accountId?: string;
   error?: string;
+  canCloseDesktop?: boolean;
 }
 interface CloseBehaviorRequestedPayload {
   requestId?: number;
@@ -461,6 +463,7 @@ function App() {
           prev &&
           prev.can_switch === info.can_switch &&
           prev.count === info.count &&
+          prev.blocked_reason === info.blocked_reason &&
           prev.background_count === info.background_count &&
           prev.pids.length === info.pids.length &&
           prev.pids.every((pid, index) => pid === info.pids[index])
@@ -586,27 +589,22 @@ function App() {
   const handleSwitch = async (accountId: string) => {
     try {
       setSwitchingId(accountId);
-      const latestProcessInfo = await checkProcesses();
-      if (!latestProcessInfo) {
-        showWarmupToast("Could not check running Codex processes. Try again.", true);
-        return;
-      }
-      if (!latestProcessInfo.can_switch) {
-        setPendingSwitchAccountId(accountId);
-        setForceCloseConfirmOpen(true);
-        return;
-      }
-
       await switchAccount(accountId);
     } catch (err) {
-      console.error("Failed to switch account:", err);
-      const latestProcessInfo = await checkProcesses();
-      if (latestProcessInfo && !latestProcessInfo.can_switch) {
-        setPendingSwitchAccountId(accountId);
-        setForceCloseConfirmOpen(true);
-      } else {
-        showWarmupToast(`Switch failed: ${formatWarmupError(err)}`, true);
+      const message = formatWarmupError(err);
+      if (message.startsWith(CODEX_DESKTOP_SWITCH_BLOCK)) {
+        const latestProcessInfo = await checkProcesses();
+        if (latestProcessInfo?.blocked_reason) {
+          showWarmupToast(latestProcessInfo.blocked_reason, true);
+          return;
+        }
+        if (latestProcessInfo && latestProcessInfo.count > 0) {
+          setPendingSwitchAccountId(accountId);
+          setForceCloseConfirmOpen(true);
+          return;
+        }
       }
+      showWarmupToast(`Switch failed: ${message}`, true);
     } finally {
       setSwitchingId(null);
     }
@@ -717,10 +715,18 @@ function App() {
         SWITCH_ACCOUNT_BLOCKED_EVENT,
         async (event) => {
           if (forceCloseInFlightRef.current) return;
+          if (!event.payload?.canCloseDesktop) {
+            showWarmupToast(event.payload?.error || "Account switch failed.", true);
+            return;
+          }
           const latestProcessInfo = await checkProcesses();
-          const accountId = event.payload?.accountId;
+          const accountId = event.payload.accountId;
+          if (latestProcessInfo?.blocked_reason) {
+            showWarmupToast(latestProcessInfo.blocked_reason, true);
+            return;
+          }
 
-          if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
+          if (accountId && latestProcessInfo && latestProcessInfo.count > 0) {
             setPendingSwitchAccountId(accountId);
             setForceCloseConfirmOpen(true);
             return;
@@ -812,6 +818,15 @@ function App() {
     let reopened = false;
     setIsCompletingForceClose(true);
     try {
+      const latestProcessInfo = await checkProcesses();
+      if (!latestProcessInfo || latestProcessInfo.blocked_reason) {
+        setForceCloseConfirmOpen(false);
+        showWarmupToast(
+          latestProcessInfo?.blocked_reason || "Could not check running Codex processes. Try again.",
+          true,
+        );
+        return;
+      }
       if (accountId && autoResumeSessions && shouldReopen) {
         preparedRecoveryCount = await invokeBackend<number>("prepare_codex_session_recovery");
       }
@@ -827,6 +842,9 @@ function App() {
       }
       const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
       if (!result?.processInfo?.can_switch) {
+        if (result?.processInfo?.blocked_reason) {
+          showWarmupToast(result.processInfo.blocked_reason, true);
+        }
         if (preparedRecoveryCount > 0) {
           await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
         }

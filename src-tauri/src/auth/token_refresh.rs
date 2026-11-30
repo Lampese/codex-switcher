@@ -2,21 +2,22 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use super::{
-    account_refresh_fingerprint, adopt_live_tokens, ensure_auth_consumers_stopped,
-    finish_pending_auth_write, live_auth_generation, live_auth_matches_account,
-    live_generation_unresolved, load_accounts, lock_account_store, read_current_auth,
-    reconcile_saved_account, refresh_fingerprint, save_accounts, stage_auth_write,
+    account_refresh_fingerprint, check_file_auth_storage, check_live_auth_replaceable,
+    ensure_auth_consumers_stopped, finish_pending_auth_write, get_codex_auth_file,
+    live_auth_generation, live_auth_owner, load_accounts, lock_account_store, lock_codex_auth,
+    read_auth_file, read_current_auth, reconcile_saved_account, refresh_fingerprint,
+    resolve_saved_account, same_chatgpt_user, save_accounts, stage_auth_write, validate_saved_auth,
 };
 use crate::types::{
     jwt_timestamp, parse_chatgpt_id_token_claims, AccountsStore, AuthData, RefreshAttempt,
     StoredAccount,
 };
 
-const DEFAULT_ISSUER: &str = "https://auth.openai.com";
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub(crate) const DEFAULT_ISSUER: &str = "https://auth.openai.com";
+pub(crate) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const EXPIRY_SKEW_SECONDS: i64 = 60;
 
 #[derive(serde::Deserialize)]
@@ -64,35 +65,21 @@ fn refresh_attempt_error(attempt: RefreshAttempt) -> anyhow::Error {
 /// Read usable access credentials for polling. This path cannot write or refresh.
 pub(crate) fn account_for_passive_access(account: &StoredAccount) -> Result<StoredAccount> {
     let store = load_accounts()?;
-    let mut current = store
-        .accounts
-        .iter()
-        .find(|candidate| candidate.id == account.id)
-        .context("Account not found")?
-        .clone();
-    if matches!(current.auth_data, AuthData::ApiKey { .. }) {
-        return Ok(current);
-    }
-    if store.pending_auth_write.as_ref().is_some_and(|pending| {
-        pending.account_id == current.id || store.active_account_id.as_deref() == Some(&current.id)
-    }) {
+    if store
+        .pending_auth_write
+        .as_ref()
+        .is_some_and(|pending| pending.account_id == account.id)
+    {
         anyhow::bail!(
             "Codex credential update is pending. Switch to the account again to finish it"
         );
     }
-    if let Some(live) = read_current_auth()? {
-        if live_auth_matches_account(&current, &live) {
-            let adopted = adopt_live_tokens(&mut current, &live, |fingerprint| {
-                store.refresh_attempts.contains_key(fingerprint)
-            });
-            anyhow::ensure!(
-                adopted || !live_generation_unresolved(&store, &current, &live)?,
-                "Switcher could not determine which Codex credentials are current"
-            );
-        } else if store.active_account_id.as_deref() == Some(&current.id) {
-            anyhow::bail!("Codex is signed in as a different account. Select this account to restore its credentials");
-        }
+    if matches!(account.auth_data, AuthData::ApiKey { .. }) {
+        return resolve_saved_account(&store, &account.id, None);
     }
+    let live = read_current_auth()?;
+    let current = resolve_saved_account(&store, &account.id, live.as_ref())?;
+    validate_saved_auth(&current)?;
     check_refresh_attempt(&store, &current)?;
     if access_has_expired(&current) {
         anyhow::bail!("Access token expired. Select this account or renew its Codex sign-in before polling again");
@@ -110,13 +97,11 @@ pub async fn ensure_chatgpt_tokens_fresh(account: &StoredAccount) -> Result<Stor
 }
 
 /// The caller holds the Switcher store lock throughout.
-pub(crate) async fn ensure_chatgpt_tokens_fresh_locked(
-    account_id: &str,
-) -> Result<StoredAccount> {
+async fn ensure_chatgpt_tokens_fresh_locked(account_id: &str) -> Result<StoredAccount> {
     let (store, account) = load_account_reconciling_live_auth(account_id)?;
     check_refresh_attempt(&store, &account)?;
     if chatgpt_tokens_need_refresh(&account) {
-        return refresh_chatgpt_tokens_locked(store, account, DEFAULT_ISSUER).await;
+        return refresh_chatgpt_tokens_locked(store, account, DEFAULT_ISSUER, None).await;
     }
     Ok(account)
 }
@@ -141,20 +126,48 @@ pub async fn refresh_chatgpt_tokens(account: &StoredAccount) -> Result<StoredAcc
     if exchanged {
         return Ok(current);
     }
-    refresh_chatgpt_tokens_locked(store, current, DEFAULT_ISSUER).await
+    refresh_chatgpt_tokens_locked(store, current, DEFAULT_ISSUER, None).await
+}
+
+/// The switch owns this snapshot and may proceed only while it is still current.
+pub(crate) async fn refresh_switch_target(
+    account: StoredAccount,
+    path: &Path,
+    previous_generation: Option<&str>,
+) -> Result<StoredAccount> {
+    if !chatgpt_tokens_need_refresh(&account) {
+        return Ok(account);
+    }
+    refresh_chatgpt_tokens_locked(
+        load_accounts()?,
+        account,
+        DEFAULT_ISSUER,
+        Some((path, previous_generation)),
+    )
+    .await
 }
 
 async fn refresh_chatgpt_tokens_locked(
     mut store: AccountsStore,
     mut current: StoredAccount,
     issuer: &str,
+    expected: Option<(&Path, Option<&str>)>,
 ) -> Result<StoredAccount> {
     let index = store
         .accounts
         .iter()
         .position(|account| account.id == current.id)
         .context("Account not found")?;
-    let live = read_current_auth()?;
+    let auth_path = get_codex_auth_file()?;
+    check_file_auth_storage(&auth_path)?;
+    let live = read_auth_file(&auth_path)?;
+    let previous_generation = live_auth_generation(live.as_ref())?;
+    anyhow::ensure!(
+        expected
+            .is_none_or(|(path, generation)| auth_path == path
+                && previous_generation.as_deref() == generation),
+        "Codex credentials changed during the switch. Review the active account and retry"
+    );
     let was_used = super::account_auth_generation(&current)?;
     current = reconcile_saved_account(&mut store, &current.id, live.as_ref())?;
     check_refresh_attempt(&store, &current)?;
@@ -164,16 +177,17 @@ async fn refresh_chatgpt_tokens_locked(
         return Ok(current);
     }
 
-    let matches_live = live
-        .as_ref()
-        .is_some_and(|auth| live_auth_matches_account(&current, auth));
-    let recorded_active = store.active_account_id.as_deref() == Some(&current.id);
-    if recorded_active && live.is_some() && !matches_live {
-        anyhow::bail!("Codex is signed in as a different account. Switch to this saved account before refreshing it");
-    }
-    let updates_live = matches_live || recorded_active;
+    validate_saved_auth(&current)?;
+    let updates_live = match live.as_ref() {
+        Some(auth) => live_auth_owner(&store, auth)
+            .is_ok_and(|owner| owner.is_some_and(|owner| owner.id == current.id)),
+        None => false,
+    };
     if updates_live {
+        check_live_auth_replaceable(&auth_path, live.as_ref())?;
         ensure_auth_consumers_stopped()?;
+        // Fail before consuming a grant if Codex is already writing the file.
+        drop(lock_codex_auth(&auth_path)?);
     }
     let AuthData::ChatGPT {
         id_token,
@@ -199,9 +213,9 @@ async fn refresh_chatgpt_tokens_locked(
         anyhow::bail!("This refresh credential is present in more than one saved account. Remove the duplicate before renewing");
     }
 
-    let previous_generation = live_auth_generation(live.as_ref())?;
     anyhow::ensure!(
-        live_auth_generation(read_current_auth()?.as_ref())? == previous_generation,
+        get_codex_auth_file()? == auth_path
+            && live_auth_generation(read_current_auth()?.as_ref())? == previous_generation,
         "Codex credentials changed before the refresh. Review the active account and retry"
     );
     let refreshed = submit_refresh(&mut store, refresh_token, issuer).await?;
@@ -213,43 +227,44 @@ async fn refresh_chatgpt_tokens_locked(
         now.timestamp(),
     );
     let claims = parse_chatgpt_id_token_claims(&next.id_token);
-    let next_account_id = claims.account_id.or_else(|| account_id.clone());
-
-    let candidate = crate::types::AuthDotJson {
-        openai_api_key: None,
-        tokens: Some(crate::types::TokenData {
-            id_token: next.id_token.clone(),
-            access_token: next.access_token.clone(),
-            refresh_token: next.refresh_token.clone(),
-            account_id: next_account_id.clone(),
-        }),
-        last_refresh: Some(now),
-    };
-    if !live_auth_matches_account(&current, &candidate) {
-        anyhow::bail!("Refresh response does not match the saved ChatGPT user and workspace. Switcher paused retries");
-    }
+    let next_account_id = account_id.clone().or_else(|| claims.account_id.clone());
+    let access_workspace = parse_chatgpt_id_token_claims(&next.access_token).account_id;
+    anyhow::ensure!(
+        same_chatgpt_user(id_token, &next.id_token)
+            && next_account_id.as_ref().zip(access_workspace.as_ref())
+                .is_none_or(|(expected, actual)| expected == actual),
+        "Refresh response does not match the saved ChatGPT user and workspace. Switcher paused retries"
+    );
 
     current.auth_data = AuthData::ChatGPT {
         id_token: next.id_token,
         access_token: next.access_token,
         refresh_token: next.refresh_token,
-        account_id: next_account_id,
+        account_id: next_account_id.clone(),
     };
     current.auth_last_refresh = Some(now);
     if claims.email.is_some() {
         current.email = claims.email;
     }
-    if claims.plan_type.is_some() {
-        current.plan_type = claims.plan_type;
-    }
-    if claims.subscription_expires_at.is_some() {
-        current.subscription_expires_at = claims.subscription_expires_at;
+    if claims.account_id.as_ref() == next_account_id.as_ref() {
+        if claims.plan_type.is_some() {
+            current.plan_type = claims.plan_type;
+        }
+        if claims.subscription_expires_at.is_some() {
+            current.subscription_expires_at = claims.subscription_expires_at;
+        }
     }
     finish_refresh_attempt(&mut store, fingerprint, &current);
     store.accounts[index] = current.clone();
 
     if updates_live {
-        stage_auth_write(&mut store, &current.id, previous_generation, false)?;
+        stage_auth_write(
+            &mut store,
+            &current.id,
+            &auth_path,
+            previous_generation,
+            false,
+        )?;
         finish_pending_auth_write(&mut store)?;
     } else {
         save_accounts(&store)?;
@@ -274,6 +289,7 @@ fn load_account_reconciling_live_auth(account_id: &str) -> Result<(AccountsStore
     finish_pending_auth_write(&mut store)?;
     let live = read_current_auth()?;
     let account = reconcile_saved_account(&mut store, account_id, live.as_ref())?;
+    validate_saved_auth(&account)?;
     Ok((store, account))
 }
 
@@ -354,6 +370,7 @@ async fn submit_refresh(
     issuer: &str,
 ) -> Result<RefreshTokenResponse> {
     check_refresh_token_available(store, token)?;
+    let (client, request) = build_refresh_request(token, issuer)?;
     let fingerprint = refresh_fingerprint(token);
     // Save before sending. A dropped response or interrupted process must not
     // allow later calls to resubmit a credential the server may have consumed.
@@ -362,7 +379,16 @@ async fn submit_refresh(
         .insert(fingerprint.clone(), RefreshAttempt::Uncertain);
     save_accounts(store)?;
 
-    match refresh_tokens_with_refresh_token(token, issuer).await {
+    let response = match client.execute(request).await {
+        Ok(response) => response,
+        Err(error) if connection_was_refused(&error) => {
+            store.refresh_attempts.remove(&fingerprint);
+            save_accounts(store)?;
+            anyhow::bail!("Could not connect to the OAuth server. Retry the operation");
+        }
+        Err(_) => return Err(refresh_attempt_error(RefreshAttempt::Uncertain)),
+    };
+    match parse_refresh_response(response).await {
         Ok(result) => Ok(result),
         Err(attempt) => {
             if attempt != RefreshAttempt::Uncertain {
@@ -440,50 +466,76 @@ fn merge_refresh_response(
     }
 }
 
-async fn refresh_tokens_with_refresh_token(
-    token: &str,
-    issuer: &str,
-) -> std::result::Result<RefreshTokenResponse, RefreshAttempt> {
-    let client = reqwest::Client::builder()
+fn build_refresh_request(token: &str, issuer: &str) -> Result<(reqwest::Client, reqwest::Request)> {
+    let builder = reqwest::Client::builder()
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10));
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    let client = builder
         .build()
-        .map_err(|_| RefreshAttempt::Uncertain)?;
+        .map_err(|_| anyhow::anyhow!("Could not create the OAuth client"))?;
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
         urlencoding::encode(token),
         urlencoding::encode(CLIENT_ID),
     );
-    let response = client
+    let request = client
         .post(format!("{issuer}/oauth/token"))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
-        .send()
-        .await
-        .map_err(|_| RefreshAttempt::Uncertain)?;
+        .build()
+        .map_err(|_| anyhow::anyhow!("Could not prepare the OAuth request"))?;
+    Ok((client, request))
+}
 
-    if !response.status().is_success() {
-        if matches!(
-            response.status(),
-            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
-        ) {
-            if let Ok(body) = response.json::<serde_json::Value>().await {
-                let code = body.get("error").and_then(|error| {
-                    error
-                        .as_str()
-                        .or_else(|| error.get("code").and_then(|code| code.as_str()))
-                });
-                return Err(match code {
-                    Some("refresh_token_expired") => RefreshAttempt::Expired,
-                    Some("refresh_token_reused") => RefreshAttempt::Reused,
-                    Some("refresh_token_invalidated") => RefreshAttempt::Invalidated,
-                    Some("invalid_grant") => RefreshAttempt::InvalidGrant,
-                    _ => RefreshAttempt::Uncertain,
-                });
-            }
+fn connection_was_refused(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    if !error.is_connect() {
+        return false;
+    }
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return true;
         }
-        return Err(RefreshAttempt::Uncertain);
+        cause = error.source();
+    }
+    false
+}
+
+async fn parse_refresh_response(
+    response: reqwest::Response,
+) -> std::result::Result<RefreshTokenResponse, RefreshAttempt> {
+    let status = response.status();
+    if !status.is_success() {
+        let Ok(body) = response.json::<serde_json::Value>().await else {
+            return Err(RefreshAttempt::Uncertain);
+        };
+        let code = body.get("error").and_then(|error| {
+            error
+                .as_str()
+                .or_else(|| error.get("code").and_then(|code| code.as_str()))
+        });
+        let normalized = code.map(str::to_ascii_lowercase);
+        return Err(match normalized.as_deref() {
+            Some("refresh_token_expired") => RefreshAttempt::Expired,
+            Some("refresh_token_reused") => RefreshAttempt::Reused,
+            Some("refresh_token_invalidated") => RefreshAttempt::Invalidated,
+            Some("invalid_grant")
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
+                ) =>
+            {
+                RefreshAttempt::InvalidGrant
+            }
+            _ => RefreshAttempt::Uncertain,
+        });
     }
 
     let tokens: RefreshTokenResponse = response
@@ -512,7 +564,7 @@ mod tests {
 
     fn account_jwt(account_id: &str, exp: i64, signature: &str) -> String {
         let payload = URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"exp":{exp},"sub":"synthetic-user","https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#
+            r#"{{"exp":{exp},"iat":{exp},"sub":"synthetic-user","https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#
         ));
         format!("header.{payload}.{signature}")
     }
@@ -603,8 +655,10 @@ mod tests {
                 access_token: jwt_with_exp(now + 3_600),
                 refresh_token: "live-refresh".into(),
                 account_id: Some("workspace-a".into()),
+                ..Default::default()
             }),
             last_refresh: None,
+            ..Default::default()
         };
 
         assert!(chatgpt_tokens_need_refresh(&account));
@@ -643,8 +697,10 @@ mod tests {
                 access_token: jwt_with_exp(now + 3_600),
                 refresh_token: "live-refresh".into(),
                 account_id: Some("workspace-a".into()),
+                ..Default::default()
             }),
             last_refresh: None,
+            ..Default::default()
         };
 
         assert!(!crate::auth::sync_active_account_tokens(&mut store, &auth));
@@ -674,6 +730,20 @@ mod tests {
         assert_eq!(update.id_token, current_id_token);
         assert_eq!(update.refresh_token, "rotated-refresh");
         assert!(update.id_token_error.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refused_preconnect_refresh_remains_available_after_reopening() {
+        use super::{check_refresh_token_available, load_accounts, submit_refresh};
+        let _home = crate::auth::test_support::TestHome::new();
+        // Bind without listening so connecting is refused while the port remains reserved.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let issuer = format!("http://{}", socket.local_addr().unwrap());
+        let token = "synthetic-refused-refresh";
+        let mut store = load_accounts().unwrap();
+        assert!(submit_refresh(&mut store, token, &issuer).await.is_err());
+        check_refresh_token_available(&load_accounts().unwrap(), token).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -802,7 +872,7 @@ mod tests {
                     break;
                 }
             }
-            let body = r#"{"error":{"code":"refresh_token_invalidated","message":"synthetic private data"}}"#;
+            let body = r#"{"error":{"code":"ReFrEsH_ToKeN_InVaLiDaTeD","message":"synthetic private data"}}"#;
             let response = format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             socket
                 .get_mut()
@@ -888,7 +958,7 @@ mod tests {
             true
         });
 
-        let refreshed = refresh_chatgpt_tokens_locked(store, old, &issuer).await;
+        let refreshed = refresh_chatgpt_tokens_locked(store, old, &issuer, None).await;
         assert!(
             !server.await.unwrap(),
             "the old refresh credential was submitted"
@@ -902,6 +972,87 @@ mod tests {
         assert!(!reopened
             .refresh_attempts
             .contains_key(&super::refresh_fingerprint("fixture-refresh-newer")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_only_updates_auth_when_it_owns_the_live_login() {
+        use super::{load_accounts, refresh_chatgpt_tokens_locked, save_accounts};
+        use crate::auth::{
+            account_represents_live, get_codex_auth_file, read_current_auth, switch_to_account,
+        };
+        use std::time::Duration;
+
+        let now = chrono::Utc::now().timestamp();
+        for live_is_a in [Some(true), Some(false), None] {
+            let _home = crate::auth::test_support::TestHome::new();
+            let a = StoredAccount::new_chatgpt(
+                "A".into(),
+                None,
+                None,
+                None,
+                account_jwt("workspace-a", now - 3600, "fixture-id"),
+                jwt_with_exp(now - 3600),
+                "fixture-refresh-a".into(),
+                Some("workspace-a".into()),
+            );
+            let b = StoredAccount::new_api_key("B".into(), "fixture-b".into());
+            if let Some(is_a) = live_is_a {
+                switch_to_account(if is_a { &a } else { &b }).unwrap();
+            }
+            let stale = if live_is_a == Some(true) { &b } else { &a };
+            let store = AccountsStore {
+                active_account_id: Some(stale.id.clone()),
+                accounts: vec![a.clone(), b.clone()],
+                ..Default::default()
+            };
+            save_accounts(&store).unwrap();
+
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let issuer = format!("http://{}", server.server_addr());
+            let responder = std::thread::spawn(move || {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/oauth/token");
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                assert!(body.contains("refresh_token=fixture-refresh-a"));
+                let response = tiny_http::Response::from_string(
+                    r#"{"access_token":"fixture-new-access","refresh_token":"fixture-new-refresh"}"#,
+                );
+                request.respond(response).unwrap();
+            });
+
+            let refreshed = refresh_chatgpt_tokens_locked(store, a.clone(), &issuer, None)
+                .await
+                .unwrap();
+            responder.join().unwrap();
+            let live = read_current_auth().unwrap();
+            let current = load_accounts().unwrap();
+            match live_is_a {
+                Some(true) => {
+                    assert!(account_represents_live(&refreshed, &live.unwrap()).unwrap());
+                    assert_eq!(current.active_account_id.as_deref(), Some(a.id.as_str()));
+                }
+                Some(false) => {
+                    assert!(account_represents_live(&b, &live.unwrap()).unwrap());
+                    crate::commands::account::switch_account_by_id(&a.id)
+                        .await
+                        .unwrap();
+                    assert!(account_represents_live(
+                        &refreshed,
+                        &read_current_auth().unwrap().unwrap()
+                    )
+                    .unwrap());
+                }
+                None => {
+                    assert!(live.is_none());
+                    assert!(!get_codex_auth_file().unwrap().exists());
+                }
+            }
+            assert!(current.pending_auth_write.is_none());
+        }
     }
 
     #[test]

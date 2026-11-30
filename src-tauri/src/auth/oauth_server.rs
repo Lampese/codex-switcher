@@ -14,8 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::types::{parse_chatgpt_id_token_claims, OAuthLoginInfo, StoredAccount};
 
-const DEFAULT_ISSUER: &str = "https://auth.openai.com";
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+use super::{CLIENT_ID, DEFAULT_ISSUER};
 const DEFAULT_PORT: u16 = 1455; // Same as official Codex
 
 /// PKCE codes for OAuth

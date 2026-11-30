@@ -3,7 +3,7 @@
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -119,6 +119,10 @@ pub struct StoredAccount {
     /// Time credentials were issued or refreshed, if known. Switching does not advance it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_last_refresh: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "ChatGptLogin::is_empty")]
+    pub(crate) codex_login: ChatGptLogin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_auth_mode: Option<String>,
     /// When the account was added
     pub created_at: DateTime<Utc>,
     /// Last time this account was used
@@ -163,6 +167,8 @@ impl StoredAccount {
             auth_mode: AuthMode::ApiKey,
             auth_data: AuthData::ApiKey { key: api_key },
             auth_last_refresh: None,
+            codex_login: ChatGptLogin::default(),
+            codex_auth_mode: None,
             created_at: Utc::now(),
             last_used_at: None,
         }
@@ -194,6 +200,8 @@ impl StoredAccount {
                 account_id,
             },
             auth_last_refresh: None,
+            codex_login: ChatGptLogin::default(),
+            codex_auth_mode: None,
             created_at: Utc::now(),
             last_used_at: None,
         }
@@ -361,8 +369,12 @@ pub(crate) fn jwt_timestamp(token: &str, claim: &str) -> Option<i64> {
 // ============================================================================
 
 /// The official Codex auth.json format
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthDotJson {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_mode: Option<String>,
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, serde_json::Value>,
     /// OpenAI API key (for API key auth mode)
     #[serde(rename = "OPENAI_API_KEY", skip_serializing_if = "Option::is_none")]
     pub openai_api_key: Option<String>,
@@ -375,7 +387,8 @@ pub struct AuthDotJson {
 }
 
 /// Token data stored in auth.json
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenData {
     /// JWT ID token
     pub id_token: String,
@@ -386,6 +399,31 @@ pub struct TokenData {
     /// Account ID
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) login_owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) oauth_provenance: Option<OAuthProvenance>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChatGptLogin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provenance: Option<OAuthProvenance>,
+}
+
+impl ChatGptLogin {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuthProvenance {
+    pub issuer: String,
+    pub client_id: String,
 }
 
 // ============================================================================
