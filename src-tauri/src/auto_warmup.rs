@@ -513,7 +513,7 @@ mod scheduler {
                     account_id: account.id.clone(),
                 },
             );
-            let (entry, error) = match warmup_account(&account).await {
+            let (entry, error) = match warmup_account(&account, false).await {
                 Ok(()) => match record_warmup(&account.id, now_ms(), Some(&window)) {
                     Ok(entry) => (Some(entry), None),
                     Err(error) => (None, Some(error.to_string())),

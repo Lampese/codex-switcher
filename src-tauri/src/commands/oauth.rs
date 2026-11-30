@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use crate::auth::oauth_server::{start_oauth_login, wait_for_oauth_login, OAuthLoginResult};
 use crate::auth::{
     add_account, load_accounts, read_current_auth, save_accounts, switch_to_account,
-    AUTH_OPERATION_LOCK,
+    lock_account_store,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AuthData, AuthDotJson, OAuthLoginInfo,
@@ -74,7 +74,7 @@ fn ensure_live_auth_is_not_another_login(account: &StoredAccount) -> Result<(), 
         .map_err(|e| format!("Could not read Codex auth; saved account was not changed: {e}"))?;
     match live {
         Some(live)
-            if !super::account::live_auth_matches_account(account, &live)
+            if !crate::auth::live_auth_matches_account(account, &live)
                 || has_different_subject(account, &live) => Err(
             "Codex is signed in to a different account. Switch to another account in Switcher first, then re-login to this one."
                 .into(),
@@ -202,7 +202,7 @@ pub(crate) async fn complete_login_queued(
     let result = async {
         let account = wait_for_oauth_login(rx).await.map_err(|e| e.to_string())?;
         let _queued = queue.lock().await;
-        let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
+        let _auth_guard = lock_account_store().await.map_err(|e| e.to_string())?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("OAuth login cancelled".into());
         }
