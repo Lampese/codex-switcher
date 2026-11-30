@@ -217,6 +217,19 @@ fn codex_binary() -> PathBuf {
 
 async fn open_desktop_thread(id: String) -> Result<(), String> {
     let url = format!("codex://threads/{id}");
+    // Ask the shell for the registered handler directly; PowerShell remains the fallback.
+    #[cfg(windows)]
+    {
+        use super::windows_native::{shell_open, ShellOpen};
+        let target = url.clone();
+        // shell_open has its own timeout. After one, the chat may still open late,
+        // so report it instead of starting the PowerShell fallback as a second launch.
+        match tokio::task::spawn_blocking(move || shell_open(&target)).await {
+            Ok(ShellOpen::Opened) => return Ok(()),
+            Ok(ShellOpen::TimedOut) => return Err("Opening the conversation timed out".into()),
+            Ok(ShellOpen::Failed) | Err(_) => {}
+        }
+    }
     #[cfg(target_os = "macos")]
     let mut command = tokio::process::Command::new("open");
     #[cfg(windows)]
