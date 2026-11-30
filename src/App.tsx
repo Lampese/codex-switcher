@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
-import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
+import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AutoSwitchPool } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
@@ -183,6 +183,8 @@ function matchesAccountSearch(
 }
 
 function App() {
+  const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
+  const autoSwitchPool = useRef<AutoSwitchPool>(new Map()).current;
   const {
     accounts,
     loading,
@@ -203,7 +205,7 @@ function App() {
     cancelOAuthLogin,
     loadMaskedAccountIds,
     saveMaskedAccountIds,
-  } = useAccounts();
+  } = useAccounts(isTauriRuntime() && autoSwitchEnabled ? autoSwitchPool : undefined);
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
@@ -267,7 +269,6 @@ function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [autoResumeSessions, setAutoResumeSessions] = useState(() => readAutoResumeSessions());
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
-  const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
   const autoSwitchEnabledRef = useRef(autoSwitchEnabled);
   autoSwitchEnabledRef.current = autoSwitchEnabled;
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
@@ -887,6 +888,8 @@ function App() {
 
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
+    accounts,
+    pool: autoSwitchPool,
     blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
     switchAccount: async (target, sourceId, reopen) => {
       if (reopen) {

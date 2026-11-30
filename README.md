@@ -177,17 +177,21 @@ tray-only switches and switches made while Codex is already closed do not run it
 
 ## Automatic account switching
 
-Enable **Auto-switch when the active account runs out of quota** in Settings.
-It is off by default. While the desktop Switcher is running, it checks once a
-minute and confirms exhaustion at 100% of either reported usage window. Accounts
-with credits available are still usable. Unknown quota and failed usage requests
-never trigger switching.
+Enable **Auto-switch when quota runs out or sign-in fails** in Settings. It is
+off by default. While desktop Switcher is running, it checks once a minute and
+also checks when the active account reports an authentication failure. Quota
+is exhausted at 100% of either reported usage window. Accounts with available
+credits are still usable. Unknown quota and service outages leave the current
+account selected.
 
-Switcher checks other saved ChatGPT accounts in order, starting after the current
-account and wrapping around. It verifies available quota before switching, skips
-API-key accounts, and leaves the current account alone when none is available.
-It rechecks the active account before acting so a manual switch or quota reset
-cancels the automatic decision.
+Switcher checks saved ChatGPT accounts in order, starting after the current
+account and wrapping around. It verifies capacity before switching and skips
+API-key accounts. It rechecks the source before acting so a manual switch,
+quota reset, or restored sign-in cancels the automatic decision. Logins that
+need renewal are excluded from auto-switch. Other failed accounts are checked
+with increasing delays and rejoin when a passive usage check succeeds. Automatic
+checks never refresh OAuth credentials, and saved accounts remain available for
+manual renewal.
 
 When every active Codex session is a supported desktop app, enabling this setting
 permits automatically closing, switching, and reopening without the manual
@@ -199,11 +203,13 @@ changes. If any non-desktop session (such as a terminal CLI session) is also
 running, automatic switching pauses and leaves all running processes alone.
 
 The main window shows monitoring, no-capacity, success, and failure status, with a
-**Turn off auto-switch** button. A five-minute cooldown follows each switch or
-error; overlapping checks and manual main-window switches are suppressed. Turning
-off cancels checks before closing starts; an already-started close/switch/reopen
-sequence finishes. Quota requests time out after 15 seconds. Keep Switcher running;
-quitting stops monitoring. On macOS 14+, background suspension is disabled for the
+**Turn off auto-switch** button. A five-minute cooldown applies to quota
+switches after a successful switch and to all automatic switching after a switch
+fails. Sign-in failures can trigger a switch during the quota cooldown. Switcher
+serializes checks and switches from the main window. Turning off cancels checks
+before closing starts. An already-started close/switch/reopen sequence finishes.
+Quota requests time out after 15 seconds. Quitting Switcher stops monitoring.
+On macOS 14+, background suspension is disabled for the
 main window so tray mode can keep monitoring. Hidden-window timing on older macOS
 and Windows is platform-dependent and has not been runtime-verified.
 

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  automaticUsageAccounts,
   checkQuotaAutoSwitch,
+  observeAccountUsage,
+  type AutoSwitchPool,
   quotaState,
   readAutoSwitchEnabled,
   runAutomaticDesktopSwitch,
@@ -23,6 +26,11 @@ test("only confirmed exhausted quota triggers; unknown values and credits remain
 
 function fixture(options: {
   quotas?: Record<string, UsageInfo>;
+  sourceUsage?: (index: number) => UsageInfo;
+  usageErrors?: Record<string, string | Error>;
+  activeId?: string;
+  candidateLastUsedAt?: string;
+  allowQuotaSwitch?: boolean;
   running?: boolean;
   processCount?: number;
   desktopCount?: number;
@@ -31,21 +39,34 @@ function fixture(options: {
   changed?: boolean;
   reset?: boolean;
   cancel?: boolean;
+  cancelDuringUsage?: string;
   fail?: boolean;
 } = {}) {
   const calls: string[] = [];
   const switched: string[] = [];
   let activeReads = 0;
   let sourceReads = 0;
+  let now = 0;
+  let cancelled = false;
+  const pool: AutoSwitchPool = new Map();
   const invoke = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
     calls.push(`${command}:${args?.accountId ?? ""}`);
     let value: unknown;
-    if (command === "get_active_account_info") value = account(options.changed && activeReads++ > 0 ? "other" : "source");
-    else if (command === "list_accounts") value = [account("before"), account("source"), account("api", true), account("bad"), account("next")];
+    const activeId = options.activeId ?? "source";
+    if (command === "get_active_account_info") value = account(options.changed && activeReads++ > 0 ? "other" : activeId);
+    else if (command === "list_accounts") {
+      value = [account("before"), account("source"), account("api", true), account("bad"), {
+        ...account("next"),
+        last_used_at: options.candidateLastUsedAt ?? null,
+      }];
+    }
     else if (command === "get_usage") {
       const id = args!.accountId as string;
+      if (options.cancelDuringUsage === id) cancelled = true;
+      if (options.usageErrors && id in options.usageErrors) throw options.usageErrors[id];
       if (id === "bad") throw new Error("Expired credentials");
-      value = options.quotas?.[id] ?? (id === "source" ? usage(options.reset && sourceReads++ > 0 ? 0 : 100) : usage(0));
+      value = (id === activeId && options.sourceUsage ? options.sourceUsage(sourceReads++) : options.quotas?.[id]) ??
+        (id === activeId ? usage(options.reset && sourceReads++ > 0 ? 0 : 100) : usage(0));
     } else if (command === "check_codex_processes") {
       const count = options.processCount ?? (options.running ? 1 : 0);
       value = { count, can_switch: count === 0 };
@@ -58,11 +79,18 @@ function fixture(options: {
     } else throw new Error(command);
     return value as T;
   };
-  const run = () => checkQuotaAutoSwitch({ invoke, cancelled: () => !!options.cancel, switchAccount: async (target, source, reopen) => {
-    if (options.fail) throw new Error("Close failed");
-    switched.push(`${source}->${target.id}:${reopen}`);
-  } });
-  return { run, calls, switched };
+  const run = () => checkQuotaAutoSwitch({
+    invoke,
+    pool,
+    now: () => now,
+    allowQuotaSwitch: options.allowQuotaSwitch,
+    cancelled: () => !!options.cancel || cancelled,
+    switchAccount: async (target, source, reopen) => {
+      if (options.fail) throw new Error("Close failed");
+      switched.push(`${source}->${target.id}:${reopen}`);
+    },
+  });
+  return { run, calls, switched, setTime: (time: number) => { now = time; } };
 }
 
 test("checks fresh quota, skips API keys and failed requests, selects next saved account", async () => {
@@ -71,6 +99,175 @@ test("checks fresh quota, skips API keys and failed requests, selects next saved
   assert.deepEqual(f.switched, ["source->next:true"]);
   assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
   assert.ok(!f.calls.includes("get_usage:api"));
+});
+
+test("a revoked active login switches immediately to the next eligible account", async () => {
+  const f = fixture({ quotas: { source: usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" }) } });
+  assert.equal((await f.run()).switched, true);
+  assert.deepEqual(f.switched, ["source->next:false"]);
+  assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
+});
+
+test("terminal Tauri string and Error rejections bypass the quota cooldown", async () => {
+  for (const error of ["Token refresh failed: refresh_token_invalidated", new Error("Token refresh failed: refresh_token_reused")]) {
+    const f = fixture({ usageErrors: { source: error }, allowQuotaSwitch: false });
+    assert.equal((await f.run()).switched, true);
+    assert.deepEqual(f.switched, ["source->next:false"]);
+  }
+
+  const exhausted = fixture({ allowQuotaSwitch: false });
+  assert.equal((await exhausted.run()).switched, false);
+  assert.equal(exhausted.calls.includes("list_accounts:"), false);
+});
+
+test("temporary credential errors are checked again before closing Codex", async () => {
+  for (const error of [
+    "API error: 401 Unauthorized",
+    "Access token expired. Select this account or renew its Codex sign-in before polling again",
+    "Refresh outcome is uncertain. Switcher paused retries for this saved login",
+  ]) {
+    const f = fixture({ quotas: { source: usage(null, null, { error }) }, running: true });
+    assert.equal((await f.run()).switched, true);
+    assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
+    assert.deepEqual(f.switched, ["source->next:true"]);
+  }
+
+  for (const recovered of [usage(0), usage(null, null, { error: "API error: 503 Service Unavailable" })]) {
+    const f = fixture({
+      sourceUsage: index => index === 0 ? usage(null, null, { error: "API error: 401 Unauthorized" }) : recovered,
+      running: true,
+    });
+    assert.equal((await f.run()).switched, false);
+    assert.equal(f.calls.includes("check_codex_processes:"), false);
+  }
+});
+
+test("generic usage and storage errors leave the active account alone", async () => {
+  for (const error of [
+    "Quota check timed out",
+    "API error: 429 Too Many Requests",
+    "API error: 403 Forbidden",
+    "API error: 503 Service Unavailable",
+    "Codex credential update is pending. Switch to the account again to finish it",
+    "Switcher could not determine which Codex credentials are current",
+    "Account 401 was not found",
+  ]) {
+    const f = fixture({ usageErrors: { source: error } });
+    assert.equal((await f.run()).switched, false);
+    assert.equal(f.calls.includes("list_accounts:"), false);
+  }
+});
+
+test("temporary failures back off, are probed on schedule, and recover without switching back", async () => {
+  const options = {
+    activeId: "source",
+    quotas: {
+      source: usage(null, null, { error: "API error: 401 Unauthorized" }),
+      next: usage(0),
+      before: usage(100),
+    },
+  };
+  const f = fixture(options);
+  assert.equal((await f.run()).switched, true);
+  options.activeId = "next";
+  f.calls.length = 0;
+
+  f.setTime(60_000);
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.includes("get_usage:source"), false);
+  f.setTime(120_000);
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.filter(c => c === "get_usage:source").length, 1);
+
+  f.calls.length = 0;
+  options.quotas.source = usage(0);
+  f.setTime(300_000);
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.includes("get_usage:source"), false);
+  f.setTime(360_000);
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.filter(c => c === "get_usage:source").length, 1);
+  assert.deepEqual(f.switched, ["source->next:false"]);
+
+  options.quotas.next = usage(100);
+  assert.equal((await f.run()).switched, true);
+  assert.deepEqual(f.switched, ["source->next:false", "next->source:false"]);
+});
+
+test("a known working candidate takes precedence over due recovery probes", async () => {
+  const quotas = {
+    before: usage(100),
+    next: usage(null, null, { error: "API error: 503 Service Unavailable" }),
+  };
+  const f = fixture({ quotas });
+  assert.equal((await f.run()).switched, false);
+
+  f.setTime(120_000);
+  f.calls.length = 0;
+  quotas.before = usage(0);
+  assert.equal((await f.run()).switched, true);
+  assert.deepEqual(f.switched, ["source->before:false"]);
+  assert.equal(f.calls.includes("get_usage:next"), false);
+  assert.equal(f.calls.includes("get_usage:bad"), false);
+});
+
+test("automatic account-card polling leaves excluded accounts to recovery probes", () => {
+  const pool: AutoSwitchPool = new Map();
+  const active = { ...account("source"), is_active: true };
+  const transient = { ...account("temporary"), is_active: false };
+  const revoked = { ...account("revoked"), is_active: false, last_used_at: null };
+  const unclassified = { ...account("new"), is_active: false };
+  const accounts = [active, transient, revoked, unclassified];
+  const unavailable = usage(null, null, { error: "API error: 503 Service Unavailable" });
+  const terminal = usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" });
+
+  observeAccountUsage(pool, transient, unavailable, 0);
+  observeAccountUsage(pool, revoked, terminal, 0);
+  assert.deepEqual(automaticUsageAccounts(accounts, pool), [active, unclassified]);
+  assert.deepEqual(automaticUsageAccounts(accounts), accounts);
+
+  observeAccountUsage(pool, transient, unavailable, 60_000);
+  assert.deepEqual(pool.get(transient.id), { status: "retry", delay: 120_000, retryAt: 120_000 });
+  observeAccountUsage(pool, transient, usage(0), 120_000);
+  assert.deepEqual(automaticUsageAccounts(accounts, pool), [active, transient, unclassified]);
+
+  const afterManualSelection = { ...revoked, last_used_at: "2026-11-30T18:00:00Z" };
+  assert.deepEqual(automaticUsageAccounts([afterManualSelection], pool), [afterManualSelection]);
+  assert.deepEqual(automaticUsageAccounts([{ ...revoked, is_active: true }], pool), [{ ...revoked, is_active: true }]);
+});
+
+test("terminal candidates are not probed on a timer and can return after manual selection", async () => {
+  const options = {
+    quotas: {
+      next: usage(null, null, { error: "Token refresh failed: refresh_token_invalidated" }),
+      before: usage(100),
+    },
+    candidateLastUsedAt: undefined as string | undefined,
+  };
+  const f = fixture(options);
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.includes("get_usage:next"), true);
+
+  f.calls.length = 0;
+  f.setTime(600_000);
+  assert.equal((await f.run()).switched, false);
+  assert.equal(f.calls.includes("get_usage:next"), false);
+
+  options.candidateLastUsedAt = "2026-11-30T18:00:00Z";
+  options.quotas.next = usage(0);
+  assert.equal((await f.run()).switched, true);
+  assert.deepEqual(f.switched, ["source->next:false"]);
+});
+
+test("auth failover stops if the source changes or the check is cancelled", async () => {
+  for (const options of [{ changed: true }, { cancel: true }, { cancelDuringUsage: "next" }]) {
+    const f = fixture({
+      ...options,
+      usageErrors: { source: "Token refresh failed: refresh_token_invalidated" },
+    });
+    assert.equal((await f.run()).switched, false);
+    assert.equal(f.calls.includes("check_codex_processes:"), false);
+  }
 });
 
 test("wraps saved order and switches without reopening when Codex is closed", async () => {

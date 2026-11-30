@@ -4,6 +4,14 @@ export function needsRelogin(error: string | null | undefined): boolean {
   return /refresh_token_(?:reused|expired|invalidated|superseded)|\binvalid_grant\b|missing refresh token/i.test(error);
 }
 
+export function usageAuthFailure(error: string | null | undefined): "terminal" | "recoverable" | null {
+  if (needsRelogin(error)) return "terminal";
+  if (error && /^(?:access token expired\b|refresh outcome is uncertain\b|(?:api error:\s*|http(?: status)?\s+)401\b)/i.test(error)) {
+    return "recoverable";
+  }
+  return null;
+}
+
 /** Use only messages emitted by the upstream token refresh and usage backends. */
 export function formatUsageError(error: string): { title: string; message: string } {
   if (needsRelogin(error)) {

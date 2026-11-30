@@ -7,12 +7,15 @@ import type {
   ImportAccountsSummary,
 } from "../types";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
+import { automaticUsageAccounts, type AutoSwitchPool } from "../lib/quotaAutoSwitch";
 
-export function useAccounts() {
+export function useAccounts(automaticUsagePool?: AutoSwitchPool) {
   const [accounts, setAccounts] = useState<AccountWithUsage[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const accountsRef = useRef<AccountWithUsage[]>([]);
+  const automaticUsagePoolRef = useRef(automaticUsagePool);
+  automaticUsagePoolRef.current = automaticUsagePool;
   const metadataRefreshInFlightRef = useRef(new Set<string>());
   const maxConcurrentUsageRequests = 10;
 
@@ -446,7 +449,8 @@ export function useAccounts() {
     
     // Auto-refresh usage every 60 seconds (same as official Codex CLI)
     const usageInterval = setInterval(() => {
-      refreshUsage().catch(() => {});
+      const list = automaticUsageAccounts(accountsRef.current, automaticUsagePoolRef.current);
+      refreshUsage(list).catch(() => {});
     }, 60000);
 
     const metadataInterval = !isTauriRuntime()

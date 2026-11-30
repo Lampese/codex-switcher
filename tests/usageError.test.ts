@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatUsageError, needsRelogin } from "../src/lib/usageError.ts";
+import { formatUsageError, needsRelogin, usageAuthFailure } from "../src/lib/usageError.ts";
 
 test("transient access failures do not suggest an invalid saved login", () => {
   for (const error of [
@@ -55,4 +55,16 @@ test("unknown refresh outcome pauses retries without claiming revocation", () =>
   const error = "Refresh outcome is uncertain. Switcher paused retries for this saved login";
   assert.equal(needsRelogin(error), false);
   assert.equal(formatUsageError(error).title, "Switcher could not confirm renewal");
+});
+
+test("auto-switch distinguishes recoverable access failures and confirmed terminal credentials", () => {
+  for (const error of ["API error: 401 Unauthorized", "HTTP status 401", "Access token expired.", "Refresh outcome is uncertain."]) {
+    assert.equal(usageAuthFailure(error), "recoverable");
+  }
+  for (const error of ["Token refresh failed: refresh_token_invalidated", "Token refresh failed: invalid_grant"]) {
+    assert.equal(usageAuthFailure(error), "terminal");
+  }
+  for (const error of ["server at port 401 did not respond", "API error: 429 Too Many Requests", "API error: 403 Forbidden", null]) {
+    assert.equal(usageAuthFailure(error), null);
+  }
 });

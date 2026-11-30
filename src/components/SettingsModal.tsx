@@ -207,10 +207,10 @@ export function SettingsModal({
           </p>
           <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
             <input type="checkbox" checked={autoSwitchEnabled} onChange={(event) => onAutoSwitchEnabledChange(event.target.checked)} disabled={!desktop} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />
-            Auto-switch when the active account runs out of quota
+            Auto-switch when quota runs out or sign-in fails
           </label>
           <p className="text-sm text-gray-500 dark:text-gray-400">
-            While Switcher is running, check once a minute and use the next saved ChatGPT account with confirmed quota. When only supported desktop sessions are running, automatically close and reopen Codex (even if manual reopening is off) and resume interrupted conversations when enabled above. Use graceful closing unless force close is selected above; unsaved work may be lost. Pause five minutes after a switch or error.
+            While Switcher is running, check account availability and use the next saved ChatGPT account with confirmed quota. When only supported desktop sessions are running, automatically close and reopen Codex (even if manual reopening is off) and resume interrupted conversations when enabled above. Use graceful closing unless force close is selected above; unsaved work may be lost. Wait five minutes between quota switches and after a failed switch.
           </p>
         </div>
         <div className="flex justify-end p-5 border-t border-gray-100 dark:border-gray-800">

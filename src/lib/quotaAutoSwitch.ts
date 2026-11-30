@@ -1,5 +1,6 @@
 import type { AccountInfo, CodexProcessInfo, UsageInfo } from "../types";
 import { finishForceClose } from "./desktopReopen.ts";
+import { usageAuthFailure } from "./usageError.ts";
 import { finishSessionRecovery, type RecoveryProgress, type RecoveryState } from "./sessionRecovery.ts";
 
 export const AUTO_SWITCH_STORAGE_KEY = "auto-switch-exhausted-codex-account";
@@ -24,35 +25,160 @@ export function quotaState(usage: UsageInfo): "available" | "exhausted" | "unkno
   return "available";
 }
 
+type AccountStatus = ReturnType<typeof quotaState> | "terminal" | "recoverable" | "usage-unavailable";
+type SwitchReason = "quota" | "auth";
+type ExcludedAccount =
+  | { status: "terminal"; lastUsedAt: AccountInfo["last_used_at"] }
+  | { status: "retry"; delay: number; retryAt: number };
+
+export type AutoSwitchPool = Map<string, ExcludedAccount>;
+
+const FIRST_RECOVERY_DELAY_MS = 2 * AUTO_SWITCH_INTERVAL_MS;
+const MAX_RECOVERY_DELAY_MS = 10 * AUTO_SWITCH_INTERVAL_MS;
+
 interface AutoSwitchDependencies {
   invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
   cancelled: () => boolean;
-  switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean) => Promise<void>;
+  switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean, reason: SwitchReason) => Promise<void>;
+  pool?: AutoSwitchPool;
+  now?: () => number;
+  allowQuotaSwitch?: boolean;
 }
 
-export async function checkQuotaAutoSwitch({ invoke, cancelled, switchAccount }: AutoSwitchDependencies): Promise<{ message: string; switched: boolean }> {
+function accountUsageStatus(usage: UsageInfo): AccountStatus {
+  return usage.error ? usageAuthFailure(usage.error) ?? "usage-unavailable" : quotaState(usage);
+}
+
+async function readAccountStatus(invoke: AutoSwitchDependencies["invoke"], accountId: string): Promise<AccountStatus> {
+  try {
+    return accountUsageStatus(await invoke<UsageInfo>("get_usage", { accountId }));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : typeof error === "string" ? error : null;
+    return usageAuthFailure(message) ?? "usage-unavailable";
+  }
+}
+
+function recordAccountStatus(pool: AutoSwitchPool, account: AccountInfo, status: AccountStatus, now: number) {
+  const previous = pool.get(account.id);
+  if (status === "terminal") {
+    pool.set(account.id, { status, lastUsedAt: account.last_used_at });
+  } else if (status === "recoverable" || status === "usage-unavailable") {
+    if (previous?.status === "terminal" && previous.lastUsedAt === account.last_used_at) return;
+    const delay = previous?.status === "retry"
+      ? Math.min(previous.delay * 2, MAX_RECOVERY_DELAY_MS)
+      : FIRST_RECOVERY_DELAY_MS;
+    pool.set(account.id, { status: "retry", delay, retryAt: now + delay });
+  } else {
+    pool.delete(account.id);
+  }
+}
+
+function inAutomaticPool(pool: AutoSwitchPool, account: AccountInfo) {
+  const record = pool.get(account.id);
+  return !record || (record.status === "terminal" && account.last_used_at !== record.lastUsedAt);
+}
+
+export function automaticUsageAccounts<T extends AccountInfo>(accounts: T[], pool?: AutoSwitchPool): T[] {
+  return pool ? accounts.filter(account => account.is_active || inAutomaticPool(pool, account)) : accounts;
+}
+
+export function observeAccountUsage(pool: AutoSwitchPool, account: AccountInfo, usage: UsageInfo, now: number) {
+  if (account.auth_mode === "api_key") return;
+  const status = accountUsageStatus(usage);
+  // The failover check owns the retry schedule. Card results can exclude a
+  // newly failed account, or return it to the pool after a successful read.
+  const observingExistingRetry = pool.get(account.id)?.status === "retry";
+  if (observingExistingRetry && (status === "recoverable" || status === "usage-unavailable")) return;
+  recordAccountStatus(pool, account, status, now);
+}
+
+function recoveryProbe(accounts: AccountInfo[], pool: AutoSwitchPool, now: number) {
+  let probe: AccountInfo | undefined;
+  let earliestRetry = Infinity;
+  for (const account of accounts) {
+    const record = pool.get(account.id);
+    if (record?.status === "retry" && record.retryAt <= now && record.retryAt < earliestRetry) {
+      probe = account;
+      earliestRetry = record.retryAt;
+    }
+  }
+  return probe;
+}
+
+export async function checkQuotaAutoSwitch({
+  invoke,
+  cancelled,
+  switchAccount,
+  pool = new Map(),
+  now = Date.now,
+  allowQuotaSwitch = true,
+}: AutoSwitchDependencies): Promise<{ message: string; switched: boolean }> {
   const result = (message: string, switched = false) => ({ message, switched });
+  const cancelledResult = () => result("Auto-switch check cancelled.");
+  if (cancelled()) return cancelledResult();
   const active = await invoke<AccountInfo | null>("get_active_account_info");
   if (!active || active.auth_mode === "api_key") return result("Waiting for an active ChatGPT account.");
-  const usage = await invoke<UsageInfo>("get_usage", { accountId: active.id });
-  const state = quotaState(usage);
-  if (state !== "exhausted") return result(state === "available" ? "Monitoring quota. The active account still has capacity." : "Could not confirm the active account’s quota. No switch made.");
-  const accounts = await invoke<AccountInfo[]>("list_accounts");
+  if (cancelled()) return cancelledResult();
+
+  const sourceStatus = await readAccountStatus(invoke, active.id);
+  if (cancelled()) return cancelledResult();
+  recordAccountStatus(pool, active, sourceStatus, now());
+  const authFailed = sourceStatus === "terminal" || sourceStatus === "recoverable";
+  const shouldSwitch = authFailed || (sourceStatus === "exhausted" && allowQuotaSwitch);
+  const hasDueProbe = [...pool].some(([id, record]) =>
+    id !== active.id && record.status === "retry" && record.retryAt <= now()
+  );
+  let accounts: AccountInfo[];
+  if (shouldSwitch || hasDueProbe) {
+    accounts = await invoke<AccountInfo[]>("list_accounts");
+  } else {
+    accounts = [];
+  }
+  if (cancelled()) return cancelledResult();
+
   const index = accounts.findIndex((account) => account.id === active.id);
-  if (index < 0) return result("The active account changed. Checking again next minute.");
-  const candidates = [...accounts.slice(index + 1), ...accounts.slice(0, index)];
-  for (const candidate of candidates) {
-    if (cancelled()) return result("Auto-switch check cancelled.");
-    if (candidate.auth_mode === "api_key") continue;
-    let candidateUsage: UsageInfo;
-    try { candidateUsage = await invoke<UsageInfo>("get_usage", { accountId: candidate.id }); }
-    catch { continue; }
-    if (quotaState(candidateUsage) !== "available") continue;
-    // Recheck the source after candidate requests, which can take several seconds.
+  if (shouldSwitch && index < 0) return result("The active account changed. Checking again next minute.");
+  const candidates = (index < 0 ? accounts : [...accounts.slice(index + 1), ...accounts.slice(0, index)])
+    .filter((account) => account.auth_mode !== "api_key");
+  const probe = recoveryProbe(candidates, pool, now());
+
+  if (!shouldSwitch) {
+    if (probe) {
+      const status = await readAccountStatus(invoke, probe.id);
+      if (cancelled()) return cancelledResult();
+      recordAccountStatus(pool, probe, status, now());
+    }
+    if (sourceStatus === "available") return result("Monitoring quota. The active account still has capacity.");
+    if (sourceStatus === "exhausted") return result("Quota exhausted. Waiting for the recent switch cooldown.");
+    return result("Could not confirm the active account's quota. No switch made.");
+  }
+
+  const eligible = candidates.filter((account) => inAutomaticPool(pool, account));
+  // Check accounts already in the pool first. Try at most one due recovery
+  // probe if none of them can take over.
+  if (probe) eligible.push(probe);
+  for (const candidate of eligible) {
+    if (cancelled()) return cancelledResult();
+    const status = await readAccountStatus(invoke, candidate.id);
+    if (cancelled()) return cancelledResult();
+    recordAccountStatus(pool, candidate, status, now());
+    if (status !== "available") continue;
+
+    // A candidate request can take several seconds. Recheck the source
+    // identity and the original reason for switching before touching Codex.
     const current = await invoke<AccountInfo | null>("get_active_account_info");
     if (current?.id !== active.id) return result("The active account changed. No automatic switch made.");
-    if (quotaState(await invoke<UsageInfo>("get_usage", { accountId: active.id })) !== "exhausted") return result("The active account’s quota changed. No switch needed.");
+    if (cancelled()) return cancelledResult();
+    const recheck = await readAccountStatus(invoke, active.id);
+    if (cancelled()) return cancelledResult();
+    if (recheck !== sourceStatus) recordAccountStatus(pool, active, recheck, now());
+    if (authFailed ? recheck !== "terminal" && recheck !== "recoverable" : recheck !== "exhausted") {
+      return result(authFailed
+        ? "The active account's sign-in failure could not be confirmed. No switch made."
+        : "The active account's quota changed. No switch needed.");
+    }
     const processes = await invoke<CodexProcessInfo>("check_codex_processes");
+    if (cancelled()) return cancelledResult();
     let reopen = !processes.can_switch;
     if (reopen) {
       const desktop = await invoke<{ supported: boolean; desktop_count: number; active_count?: number }>("get_codex_reopen_info");
@@ -70,11 +196,15 @@ export async function checkQuotaAutoSwitch({ invoke, cancelled, switchAccount }:
         }
       }
     }
-    if (cancelled()) return result("Auto-switch check cancelled.");
-    await switchAccount(candidate, active.id, reopen);
-    return result("Account switched automatically. Monitoring resumes in five minutes.", true);
+    if (cancelled()) return cancelledResult();
+    await switchAccount(candidate, active.id, reopen, authFailed ? "auth" : "quota");
+    return result(authFailed
+      ? "Switched accounts because the previous sign-in is unavailable."
+      : "Account switched automatically. Quota switching resumes in five minutes.", true);
   }
-  return result("No other account has confirmed available quota. Checking again next minute.");
+  return result(authFailed
+    ? "The active account's sign-in is unavailable. No other account has confirmed capacity."
+    : "No other account has confirmed available quota. Checking again next minute.");
 }
 
 export async function runAutomaticDesktopSwitch(options: {
