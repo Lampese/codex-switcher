@@ -254,12 +254,21 @@ fn take_targets(
 }
 
 #[tauri::command]
-pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
+pub async fn reopen_closed_codex_desktop(
+    token: String,
+    recover_goals: Option<bool>,
+) -> Result<(), String> {
+    let targets = take_targets(
+        &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
+        &token,
+    )?;
+    if recover_goals == Some(true) {
+        tokio::task::spawn_blocking(super::ensure_codex_not_running)
+            .await
+            .map_err(|e| e.to_string())??;
+        crate::commands::session_recovery::reactivate_pending_goals().await;
+    }
     tokio::task::spawn_blocking(move || {
-        let targets = take_targets(
-            &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
-            &token,
-        )?;
         super::ensure_codex_not_running()?;
         let expected = targets.clone();
         for target in &targets {

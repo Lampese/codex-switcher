@@ -161,7 +161,11 @@ recovery. It is off by default and requires a Codex CLI
 supporting `codex queue` and a desktop app registered for `codex://` links.
 Enable desktop reopening as well. After a successful reopen, Switcher opens each
 queued conversation and waits up to 60 seconds for its recovery message in a new turn;
-queue acceptance alone is not reported as success. The entire recovery run is capped
+queue acceptance alone is not reported as success. An interrupted active Goal resumes
+when its thread opens. For a quota-limited Goal, Switcher first reactivates the existing
+Goal through Codex's app server while Desktop is closed. Switcher checks for a new Goal
+turn and reports when it cannot verify one. Older Codex rollouts without turn
+attribution use message recovery for still-running turns. The entire recovery run is capped
 at two minutes, with live progress in the main window. Results stay visible until
 dismissed, listing every conversation that needs attention with an **Open conversation**
 button. Conversations not attempted before the limit are listed too; pending messages

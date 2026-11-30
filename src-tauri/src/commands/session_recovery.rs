@@ -2,11 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 const ACTIVE_WINDOW_SECS: u64 = 24 * 60 * 60;
 const MAX_SESSIONS: usize = 32;
@@ -20,6 +22,19 @@ struct StoppedSession {
     running: Option<super::running_recovery::RunningTurn>,
 }
 
+impl StoppedSession {
+    fn needs_recovery(&self) -> bool {
+        has_usage_limit_failure(&self.path)
+            || self.running.as_ref().is_some_and(|snapshot| {
+                super::running_recovery::still_interrupted(&self.path, snapshot)
+            })
+    }
+
+    fn should_check_goal(&self) -> bool {
+        self.running.as_ref().is_none_or(|snapshot| snapshot.goal) && self.needs_recovery()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct RecoveryReceipt {
     offset: u64,
@@ -29,19 +44,72 @@ struct RecoveryReceipt {
     queue_error: Option<String>,
 }
 
-static PENDING_SESSIONS: Mutex<Vec<StoppedSession>> = Mutex::new(Vec::new());
+enum GoalRecovery {
+    Open(GoalReopen),
+    Skip,
+    Failed(String),
+}
+
+#[derive(Clone, Copy)]
+struct GoalReopen {
+    offset: u64,
+    active_confirmed: bool,
+}
+
+impl GoalReopen {
+    fn unconfirmed(self) -> &'static str {
+        if self.active_confirmed {
+            "Codex reported the Goal active before reopening. A Goal turn could not be verified. Open the conversation to check."
+        } else {
+            "Switcher could not verify the saved Goal status or a new Goal turn. Open the conversation to check."
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GoalLookup {
+    Message,
+    Unavailable,
+    Unsupported,
+    Skip,
+    Active,
+    Reactivate,
+}
+
+enum RecoveryConfirmation {
+    Started,
+    Unconfirmed(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GoalTurnEvidence {
+    Pending,
+    Unattributed,
+    Started,
+}
+
+#[derive(Default)]
+struct PendingRecovery {
+    sessions: Vec<StoppedSession>,
+    goals: HashMap<String, GoalRecovery>,
+}
+
+static PENDING_RECOVERY: LazyLock<Mutex<PendingRecovery>> =
+    LazyLock::new(|| Mutex::new(PendingRecovery::default()));
 static RECOVERY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionRecoveryReport {
     pub resumed: Vec<String>,
     pub skipped: Vec<String>,
-    pub failed: Vec<RecoveryFailure>,
+    pub failed: Vec<RecoveryNotice>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed: Vec<RecoveryNotice>,
     pub timed_out: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct RecoveryFailure {
+pub struct RecoveryNotice {
     pub session_id: String,
     pub reason: String,
 }
@@ -60,18 +128,25 @@ pub async fn prepare_codex_session_recovery() -> Result<usize, String> {
 }
 
 fn prepare_sessions(open: &std::collections::HashSet<PathBuf>) -> Result<usize, String> {
-    let sessions = find_recoverable_sessions(&open);
+    store_pending_sessions(find_recoverable_sessions(open))
+}
+
+fn store_pending_sessions(sessions: Vec<StoppedSession>) -> Result<usize, String> {
     let count = sessions.len();
-    *PENDING_SESSIONS.lock().map_err(|error| error.to_string())? = sessions;
+    let _guard = RECOVERY_LOCK
+        .try_lock()
+        .map_err(|_| "Conversation recovery is already running")?;
+    *PENDING_RECOVERY.lock().map_err(|error| error.to_string())? = PendingRecovery {
+        sessions,
+        goals: HashMap::new(),
+    };
     Ok(count)
 }
 
 #[tauri::command]
-pub fn cancel_codex_session_recovery() -> Result<(), String> {
-    PENDING_SESSIONS
-        .lock()
-        .map_err(|error| error.to_string())?
-        .clear();
+pub async fn cancel_codex_session_recovery() -> Result<(), String> {
+    let _guard = RECOVERY_LOCK.lock().await;
+    *PENDING_RECOVERY.lock().map_err(|error| error.to_string())? = PendingRecovery::default();
     Ok(())
 }
 
@@ -89,11 +164,12 @@ async fn resume_pending_sessions(
     on_progress: impl Fn(RecoveryProgress),
 ) -> Result<SessionRecoveryReport, String> {
     let _guard = RECOVERY_LOCK.lock().await;
-    let sessions =
-        std::mem::take(&mut *PENDING_SESSIONS.lock().map_err(|error| error.to_string())?);
+    let PendingRecovery { sessions, goals } =
+        std::mem::take(&mut *PENDING_RECOVERY.lock().map_err(|error| error.to_string())?);
     let home = crate::auth::get_codex_home().map_err(|error| error.to_string())?;
     Ok(recover_sessions(
         sessions,
+        goals,
         &home,
         &codex_binary(),
         open_desktop_thread,
@@ -105,6 +181,7 @@ async fn resume_pending_sessions(
 
 async fn recover_sessions<F, Fut>(
     sessions: Vec<StoppedSession>,
+    mut goals: HashMap<String, GoalRecovery>,
     home: &Path,
     binary: &Path,
     open_thread: F,
@@ -119,17 +196,40 @@ where
         resumed: Vec::new(),
         skipped: Vec::new(),
         failed: Vec::new(),
+        unconfirmed: Vec::new(),
         timed_out: false,
     };
     let deadline = tokio::time::Instant::now() + budget;
     let total = sessions.len();
     for (index, session) in sessions.into_iter().enumerate() {
+        let goal = match goals.remove(&session.id) {
+            Some(GoalRecovery::Open(goal)) => Some(goal),
+            Some(GoalRecovery::Skip) => {
+                report.skipped.push(session.id);
+                continue;
+            }
+            Some(GoalRecovery::Failed(reason)) => {
+                report.failed.push(RecoveryNotice {
+                    session_id: session.id,
+                    reason,
+                });
+                continue;
+            }
+            None => None,
+        };
         if tokio::time::Instant::now() >= deadline {
             report.timed_out = true;
-            report.failed.push(RecoveryFailure {
-                session_id: session.id,
-                reason: "Not attempted: the recovery time limit was reached. Open this conversation to inspect its state and any pending queue.".into(),
-            });
+            if let Some(goal) = goal {
+                report.unconfirmed.push(RecoveryNotice {
+                    session_id: session.id,
+                    reason: goal.unconfirmed().into(),
+                });
+            } else {
+                report.failed.push(RecoveryNotice {
+                    session_id: session.id,
+                    reason: "Not attempted: the recovery time limit was reached. Open this conversation to inspect its state and any pending queue.".into(),
+                });
+            }
             continue;
         }
         on_progress(RecoveryProgress {
@@ -137,32 +237,46 @@ where
             total,
             current_session_id: Some(session.id.clone()),
         });
-        // The user or another client may have continued it during the switch.
-        if !has_usage_limit_failure(&session.path)
-            && !session.running.as_ref().is_some_and(|snapshot| {
-                super::running_recovery::still_interrupted(&session.path, snapshot)
-            })
-        {
+        // Goal recovery can already have started when Desktop reopens.
+        if goal.is_none() && !session.needs_recovery() {
             report.skipped.push(session.id);
         } else {
             // Dropping an overdue attempt keeps its receipt and kills any CLI child.
-            let result = tokio::time::timeout_at(
-                deadline,
-                resume_session(&session, home, binary, &open_thread, 60),
-            )
+            let result = tokio::time::timeout_at(deadline, async {
+                if let Some(goal) = goal {
+                    resume_goal_session(&session, goal, &open_thread).await
+                } else {
+                    resume_session(&session, home, binary, &open_thread, 60)
+                        .await
+                        .map(|()| RecoveryConfirmation::Started)
+                }
+            })
             .await;
             match result {
-                Ok(Ok(())) => report.resumed.push(session.id),
-                Ok(Err(reason)) => report.failed.push(RecoveryFailure {
+                Ok(Ok(RecoveryConfirmation::Started)) => report.resumed.push(session.id),
+                Ok(Ok(RecoveryConfirmation::Unconfirmed(reason))) => {
+                    report.unconfirmed.push(RecoveryNotice {
+                        session_id: session.id,
+                        reason: reason.into(),
+                    })
+                }
+                Ok(Err(reason)) => report.failed.push(RecoveryNotice {
                     session_id: session.id,
                     reason,
                 }),
                 Err(_) => {
                     report.timed_out = true;
-                    report.failed.push(RecoveryFailure {
-                        session_id: session.id,
-                        reason: "The recovery time limit was reached before this turn was confirmed. A continuation may still be queued; open the conversation to inspect it. Its receipt is kept to prevent duplicate messages.".into(),
-                    });
+                    if let Some(goal) = goal {
+                        report.unconfirmed.push(RecoveryNotice {
+                            session_id: session.id,
+                            reason: goal.unconfirmed().into(),
+                        });
+                    } else {
+                        report.failed.push(RecoveryNotice {
+                            session_id: session.id,
+                            reason: "The recovery time limit was reached before this turn was confirmed. A continuation may still be queued; open the conversation to inspect it. Its receipt is kept to prevent duplicate messages.".into(),
+                        });
+                    }
                 }
             }
         }
@@ -215,6 +329,252 @@ fn codex_binary() -> PathBuf {
     "codex".into()
 }
 
+// Run while Desktop is closed so it can acquire the rollout writer on launch.
+pub(super) async fn reactivate_pending_goals() {
+    let _guard = RECOVERY_LOCK.lock().await;
+    let mut candidates = match PENDING_RECOVERY.lock() {
+        Ok(pending) => pending.sessions.clone(),
+        Err(_) => return,
+    };
+    candidates.retain(StoppedSession::should_check_goal);
+    if candidates.is_empty() {
+        return;
+    }
+
+    let home = match crate::auth::get_codex_home() {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!("Could not locate Codex home for Goal recovery: {error}");
+            return;
+        }
+    };
+    let mut goals = running_goal_fallbacks(&candidates, &home);
+    // A read failure leaves ordinary chats on the queue path and known Goals on the
+    // open-only path. A possibly committed mutation has its own outcome.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        reactivate_goals(&candidates, &home, &mut goals),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => eprintln!("Goal recovery helper stopped: {reason}"),
+        Err(_) => eprintln!("Goal recovery helper timed out"),
+    }
+    if let Ok(mut pending) = PENDING_RECOVERY.lock() {
+        pending.goals = goals;
+    }
+}
+
+fn running_goal_fallbacks(
+    candidates: &[StoppedSession],
+    home: &Path,
+) -> HashMap<String, GoalRecovery> {
+    candidates
+        .iter()
+        .filter(|session| session.running.as_ref().is_some_and(|running| running.goal))
+        .map(|session| {
+            let outcome = goal_reopen_offset(session, home)
+                .map(|offset| {
+                    GoalRecovery::Open(GoalReopen {
+                        offset,
+                        active_confirmed: false,
+                    })
+                })
+                .unwrap_or_else(GoalRecovery::Failed);
+            (session.id.clone(), outcome)
+        })
+        .collect()
+}
+
+fn goal_reopen_offset(session: &StoppedSession, home: &Path) -> Result<u64, String> {
+    let length = fs::metadata(&session.path)
+        .map_err(|_| "Could not read the conversation log for Goal recovery")?
+        .len();
+    let receipt = recovery_receipt_path(home, &session.id);
+    if load_pending_receipt(&receipt, &session.path, length)?.is_some() {
+        return Err("An earlier recovery message may still be queued. Open the conversation to check its queue before resuming the Goal.".into());
+    }
+    Ok(length)
+}
+
+async fn reactivate_goals(
+    candidates: &[StoppedSession],
+    home: &Path,
+    outcomes: &mut HashMap<String, GoalRecovery>,
+) -> Result<(), String> {
+    let mut command = tokio::process::Command::new(codex_binary());
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let mut child = command
+        .arg("app-server")
+        .env("CODEX_HOME", home)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start Codex app server for Goal recovery".to_string())?;
+    let mut stdin = child.stdin.take().ok_or("Codex app server has no stdin")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Codex app server has no stdout")?;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    reactivate_goals_on_server(candidates, home, outcomes, &mut stdin, &mut lines).await?;
+    drop(stdin);
+    while lines.next_line().await.is_ok_and(|line| line.is_some()) {}
+    child
+        .wait()
+        .await
+        .map_err(|_| "Could not close Codex app server after Goal recovery")?;
+    Ok(())
+}
+
+async fn reactivate_goals_on_server(
+    candidates: &[StoppedSession],
+    home: &Path,
+    outcomes: &mut HashMap<String, GoalRecovery>,
+    stdin: &mut (impl AsyncWrite + Unpin),
+    lines: &mut tokio::io::Lines<impl AsyncBufRead + Unpin>,
+) -> Result<(), String> {
+    let initialized = goal_rpc(
+        stdin,
+        lines,
+        0,
+        "initialize",
+        serde_json::json!({
+            "clientInfo": {"name": "codex-switcher", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {"experimentalApi": true}
+        }),
+    )
+    .await?;
+    if initialized.get("result").is_none() {
+        return Err("Codex app server rejected Goal recovery initialization".into());
+    }
+    stdin
+        .write_all(b"{\"method\":\"initialized\"}\n")
+        .await
+        .map_err(|_| "Could not initialize Codex app server")?;
+
+    for (index, session) in candidates.iter().enumerate() {
+        if matches!(outcomes.get(&session.id), Some(GoalRecovery::Failed(_))) {
+            continue;
+        }
+        let id = 1 + index * 2;
+        let response = goal_rpc(
+            stdin,
+            lines,
+            id,
+            "thread/goal/get",
+            serde_json::json!({"threadId": session.id}),
+        )
+        .await?;
+        let lookup = goal_lookup(&response);
+        match lookup {
+            GoalLookup::Message => {
+                if outcomes.contains_key(&session.id) {
+                    outcomes.insert(session.id.clone(), GoalRecovery::Skip);
+                }
+                continue;
+            }
+            GoalLookup::Unavailable => continue,
+            GoalLookup::Unsupported => break,
+            GoalLookup::Skip => {
+                outcomes.insert(session.id.clone(), GoalRecovery::Skip);
+                continue;
+            }
+            GoalLookup::Active | GoalLookup::Reactivate => {}
+        };
+        let offset = match goal_reopen_offset(session, home) {
+            Ok(offset) => offset,
+            Err(reason) => {
+                outcomes.insert(session.id.clone(), GoalRecovery::Failed(reason));
+                continue;
+            }
+        };
+        if lookup == GoalLookup::Reactivate {
+            outcomes.insert(session.id.clone(), GoalRecovery::Failed(
+                "Codex may have applied the Goal update, but Switcher could not verify it. Open the conversation to check.".into(),
+            ));
+            let updated = goal_rpc(
+                stdin,
+                lines,
+                id + 1,
+                "thread/goal/set",
+                serde_json::json!({"threadId": session.id, "status": "active"}),
+            )
+            .await?;
+            if updated["result"]["goal"]["status"] != "active" {
+                if updated.get("error").is_some() {
+                    outcomes.insert(session.id.clone(), GoalRecovery::Failed(
+                        "Codex returned an error while reactivating the quota-limited Goal. Open the conversation to check.".into(),
+                    ));
+                }
+                continue;
+            }
+        }
+        outcomes.insert(
+            session.id.clone(),
+            GoalRecovery::Open(GoalReopen {
+                offset,
+                active_confirmed: true,
+            }),
+        );
+    }
+    Ok(())
+}
+
+fn goal_lookup(response: &Value) -> GoalLookup {
+    let error = &response["error"];
+    let message = error["message"].as_str().unwrap_or_default();
+    if error["code"] == -32601
+        || (error["code"] == -32600
+            && message.contains("thread/goal/get")
+            && (message.contains("unknown variant") || message.contains("unknown method")))
+        || message == "goals feature is disabled"
+    {
+        return GoalLookup::Unsupported;
+    }
+    let Some(goal) = response.pointer("/result/goal") else {
+        return GoalLookup::Unavailable;
+    };
+    match goal["status"].as_str() {
+        Some("usageLimited") => GoalLookup::Reactivate,
+        Some("active") => GoalLookup::Active,
+        Some("complete") => GoalLookup::Message,
+        Some(_) => GoalLookup::Skip,
+        None if goal.is_null() => GoalLookup::Message,
+        None => GoalLookup::Unavailable,
+    }
+}
+
+async fn goal_rpc(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    lines: &mut tokio::io::Lines<impl AsyncBufRead + Unpin>,
+    id: usize,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let request = serde_json::json!({"id": id, "method": method, "params": params});
+    stdin
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .map_err(|_| format!("Could not send {method} to Codex app server"))?;
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|_| format!("Could not read {method} response from Codex app server"))?
+    {
+        if let Ok(response) = serde_json::from_str::<Value>(&line) {
+            if response["id"].as_u64() == Some(id as u64) {
+                return Ok(response);
+            }
+        }
+    }
+    Err(format!("Codex app server exited during {method}"))
+}
+
 async fn open_desktop_thread(id: String) -> Result<(), String> {
     let url = format!("codex://threads/{id}");
     #[cfg(target_os = "macos")]
@@ -247,6 +607,90 @@ async fn open_desktop_thread(id: String) -> Result<(), String> {
     Ok(())
 }
 
+async fn resume_goal_session<F, Fut>(
+    session: &StoppedSession,
+    goal: GoalReopen,
+    open_thread: F,
+) -> Result<RecoveryConfirmation, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if read_goal_turn(&session.path, goal.offset)? == GoalTurnEvidence::Started {
+        return Ok(RecoveryConfirmation::Started);
+    }
+    open_thread(session.id.clone()).await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut first_unattributed_turn = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        match read_goal_turn(&session.path, goal.offset)? {
+            GoalTurnEvidence::Started => return Ok(RecoveryConfirmation::Started),
+            GoalTurnEvidence::Unattributed => {
+                // Older Codex rollouts cannot prove what started the turn.
+                let observed_at = *first_unattributed_turn.get_or_insert(now);
+                if now.duration_since(observed_at) >= std::time::Duration::from_secs(5) {
+                    return Ok(RecoveryConfirmation::Unconfirmed(goal.unconfirmed()));
+                }
+            }
+            GoalTurnEvidence::Pending => {}
+        }
+        if now >= deadline {
+            return Ok(RecoveryConfirmation::Unconfirmed(goal.unconfirmed()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+fn read_goal_turn(path: &Path, offset: u64) -> Result<GoalTurnEvidence, String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    if file.metadata().map_err(|error| error.to_string())?.len() < offset {
+        return Err("Session log changed before a resumed Goal turn could be confirmed".into());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| error.to_string())?;
+    let mut started = false;
+    let mut saw_unattributed = false;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|error| error.to_string())?;
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value["type"] != "event_msg" {
+            continue;
+        }
+        let payload = &value["payload"];
+        match payload["type"].as_str() {
+            Some("task_started" | "turn_started") => {
+                if started {
+                    return Ok(GoalTurnEvidence::Started);
+                }
+                let trigger = payload["turn_attribution"]["turn_trigger"].as_str();
+                started = trigger == Some("goal");
+                saw_unattributed |= trigger.is_none();
+            }
+            Some("error" | "turn_failed" | "turn_aborted") if started => {
+                return Err("The recovery Goal turn failed or was stopped. Check the conversation in Codex.".into());
+            }
+            Some("task_complete") if started => {
+                return if payload["error"].is_null() {
+                    Ok(GoalTurnEvidence::Started)
+                } else {
+                    Err("The recovery Goal turn failed. Check the conversation in Codex.".into())
+                };
+            }
+            _ => {}
+        }
+    }
+    Ok(if started {
+        GoalTurnEvidence::Started
+    } else if saw_unattributed {
+        GoalTurnEvidence::Unattributed
+    } else {
+        GoalTurnEvidence::Pending
+    })
+}
+
 async fn resume_session<F, Fut>(
     session: &StoppedSession,
     home: &Path,
@@ -260,33 +704,12 @@ where
 {
     // A timed-out delivery may still be queued. Keep a receipt across Switcher
     // restarts so retrying opens that chat instead of submitting a duplicate.
-    let receipts = home.join("switcher-recovery");
-    fs::create_dir_all(&receipts).map_err(|error| error.to_string())?;
-    let receipt = receipts.join(format!("{}.offset", session.id));
-    let previous = match fs::read_to_string(&receipt) {
-        Ok(value) => Some(serde_json::from_str::<RecoveryReceipt>(&value)
-            .map_err(|_| format!("Unreadable recovery receipt at {}. Inspect the chat's queue before removing this receipt to retry", receipt.display()))?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
-    };
+    let receipt = recovery_receipt_path(home, &session.id);
+    fs::create_dir_all(home.join("switcher-recovery")).map_err(|error| error.to_string())?;
     let length = fs::metadata(&session.path)
         .map_err(|error| error.to_string())?
         .len();
-    let pending = match previous {
-        Some(previous) => {
-            if previous.offset > length {
-                return Err(
-                    "Session log changed; inspect the conversation before retrying recovery".into(),
-                );
-            }
-            if read_resume_result(&session.path, &previous)?.is_none() {
-                Some(previous)
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
+    let pending = load_pending_receipt(&receipt, &session.path, length)?;
     let needs_queue = pending.is_none();
     let mut delivery = pending.unwrap_or_else(|| RecoveryReceipt {
         offset: length,
@@ -355,6 +778,31 @@ where
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+}
+
+fn recovery_receipt_path(home: &Path, id: &str) -> PathBuf {
+    home.join("switcher-recovery").join(format!("{id}.offset"))
+}
+
+fn load_pending_receipt(
+    receipt: &Path,
+    rollout: &Path,
+    length: u64,
+) -> Result<Option<RecoveryReceipt>, String> {
+    let previous = match fs::read_to_string(receipt) {
+        Ok(value) => serde_json::from_str::<RecoveryReceipt>(&value)
+            .map_err(|_| format!("Unreadable recovery receipt at {}. Inspect the chat's queue before removing this receipt to retry", receipt.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if previous.offset > length {
+        return Err(
+            "Session log changed; inspect the conversation before retrying recovery".into(),
+        );
+    }
+    Ok(read_resume_result(rollout, &previous)?
+        .is_none()
+        .then_some(previous))
 }
 
 fn save_receipt(path: &Path, receipt: &RecoveryReceipt) -> Result<(), String> {
@@ -588,6 +1036,250 @@ fn is_usage_limit_error(error: &Value) -> bool {
 mod tests {
     use super::has_usage_limit_failure_lines;
     use serde_json::{json, Value};
+
+    #[test]
+    fn goal_recovery_includes_an_owned_running_turn_without_a_quota_error() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("running.jsonl");
+        let started =
+            event(json!({"type":"task_started", "turn_attribution":{"turn_trigger":"goal"}}));
+        std::fs::write(&path, format!("{started}\n")).unwrap();
+        let running = super::super::running_recovery::capture(&path).unwrap();
+        let session = super::StoppedSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            path: path.clone(),
+            running: Some(running),
+        };
+        assert!(session.should_check_goal());
+        let unresolved = super::running_goal_fallbacks(std::slice::from_ref(&session), &home);
+        assert!(matches!(
+            unresolved.get(&session.id),
+            Some(super::GoalRecovery::Open(goal)) if !goal.active_confirmed
+        ));
+        std::fs::create_dir_all(home.join("switcher-recovery")).unwrap();
+        super::save_receipt(
+            &super::recovery_receipt_path(&home, &session.id),
+            &super::RecoveryReceipt {
+                offset: 0,
+                prompt: "Pending recovery".into(),
+                queued: true,
+                queue_error: None,
+            },
+        )
+        .unwrap();
+        let unresolved = super::running_goal_fallbacks(std::slice::from_ref(&session), &home);
+        assert!(matches!(
+            unresolved.get(&session.id),
+            Some(super::GoalRecovery::Failed(reason)) if reason.contains("still be queued")
+        ));
+        let stopped = event(json!({"type":"turn_aborted"}));
+        std::fs::write(&path, format!("{started}\n{stopped}\n")).unwrap();
+        assert!(!session.should_check_goal());
+
+        let ordinary =
+            event(json!({"type":"task_started", "turn_attribution":{"turn_trigger":"composer"}}));
+        std::fs::write(&path, format!("{ordinary}\n")).unwrap();
+        let ordinary_session = super::StoppedSession {
+            running: super::super::running_recovery::capture(&path),
+            ..session
+        };
+        assert!(ordinary_session.needs_recovery());
+        assert!(
+            !ordinary_session.should_check_goal(),
+            "an ordinary turn must ignore any saved Goal"
+        );
+    }
+
+    #[test]
+    fn goal_lookup_keeps_completed_chats_and_lookup_errors_on_message_recovery() {
+        use super::{goal_lookup, GoalLookup};
+
+        for response in [
+            json!({"result": {"goal": null}}),
+            json!({"result": {"goal": {"status": "complete"}}}),
+        ] {
+            assert_eq!(goal_lookup(&response), GoalLookup::Message);
+        }
+        assert_eq!(
+            goal_lookup(&json!({"error": {"code": -32600, "message": "failed to load Goal data"}})),
+            GoalLookup::Unavailable
+        );
+        for status in ["paused", "blocked", "budgetLimited"] {
+            assert_eq!(
+                goal_lookup(&json!({"result": {"goal": {"status": status}}})),
+                GoalLookup::Skip
+            );
+        }
+        assert_eq!(
+            goal_lookup(&json!({"result": {"goal": {"status": "usageLimited"}}})),
+            GoalLookup::Reactivate
+        );
+        assert_eq!(
+            goal_lookup(
+                &json!({"error": {"code": -32600, "message": "Invalid request: unknown variant `thread/goal/get`"}})
+            ),
+            GoalLookup::Unsupported
+        );
+    }
+
+    #[test]
+    fn goal_recovery_requires_a_goal_attributed_turn_after_the_snapshot() {
+        use super::{read_goal_turn, GoalTurnEvidence};
+
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("session.jsonl");
+        let old =
+            event(json!({"type": "task_started", "turn_attribution": {"turn_trigger": "goal"}}));
+        let user =
+            event(json!({"type": "task_started", "turn_attribution": {"turn_trigger": "user"}}));
+        let goal =
+            event(json!({"type": "task_started", "turn_attribution": {"turn_trigger": "goal"}}));
+        let legacy = event(json!({"type": "task_started"}));
+        let offset = (old.len() + 1) as u64;
+        std::fs::write(&path, format!("{old}\n{user}\n")).unwrap();
+        assert_eq!(
+            read_goal_turn(&path, offset).unwrap(),
+            GoalTurnEvidence::Pending
+        );
+        std::fs::write(&path, format!("{old}\n{user}\n{legacy}\n")).unwrap();
+        assert_eq!(
+            read_goal_turn(&path, offset).unwrap(),
+            GoalTurnEvidence::Unattributed
+        );
+        std::fs::write(&path, format!("{old}\n{user}\n{legacy}\n{goal}\n")).unwrap();
+        assert_eq!(
+            read_goal_turn(&path, offset).unwrap(),
+            GoalTurnEvidence::Started
+        );
+        let error = quota_failure();
+        std::fs::write(&path, format!("{old}\n{user}\n{goal}\n{error}\n")).unwrap();
+        assert!(read_goal_turn(&path, offset).is_err());
+    }
+
+    #[tokio::test]
+    async fn lost_goal_update_response_never_falls_back_to_a_second_continuation() {
+        use super::{reactivate_goals_on_server, GoalRecovery, StoppedSession};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("session.jsonl");
+        std::fs::write(&path, quota_failure()).unwrap();
+        let sessions = ["complete", "limited", "unread"].map(|id| StoppedSession {
+            id: id.into(),
+            path: path.clone(),
+            running: None,
+        });
+        let (client, server) = tokio::io::duplex(4096);
+        let (client_reader, mut client_writer) = tokio::io::split(client);
+        let mut client_lines = BufReader::new(client_reader).lines();
+        let (server_reader, mut server_writer) = tokio::io::split(server);
+        let mut server_lines = BufReader::new(server_reader).lines();
+        let mut outcomes = std::collections::HashMap::new();
+        let driver = reactivate_goals_on_server(
+            &sessions,
+            &home,
+            &mut outcomes,
+            &mut client_writer,
+            &mut client_lines,
+        );
+        let server = async move {
+            for (method, result) in [
+                ("initialize", Some(json!({}))),
+                ("initialized", None),
+                (
+                    "thread/goal/get",
+                    Some(json!({"goal":{"status":"complete"}})),
+                ),
+                (
+                    "thread/goal/get",
+                    Some(json!({"goal":{"status":"usageLimited"}})),
+                ),
+                ("thread/goal/set", None),
+            ] {
+                let line = server_lines.next_line().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                if let Some(result) = result {
+                    let response = json!({"id": request["id"], "result": result});
+                    server_writer
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                if method == "thread/goal/set" {
+                    assert_eq!(
+                        request["params"],
+                        json!({"threadId": "limited", "status": "active"})
+                    );
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(driver, server)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            outcomes.get("limited"),
+            Some(GoalRecovery::Failed(reason)) if reason.contains("may have applied")
+        ));
+    }
+
+    #[tokio::test]
+    async fn goal_recovery_keeps_the_message_queue_empty() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("session.jsonl");
+        let failure = format!("{}\n", quota_failure());
+        std::fs::write(&path, &failure).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let sessions = vec![super::StoppedSession {
+            id: id.clone(),
+            path: path.clone(),
+            running: None,
+        }];
+        let goals = [(
+            id.clone(),
+            super::GoalRecovery::Open(super::GoalReopen {
+                offset: failure.len() as u64,
+                active_confirmed: true,
+            }),
+        )]
+        .into_iter()
+        .collect();
+        let report = super::recover_sessions(
+            sessions,
+            goals,
+            &home,
+            &home.join("missing-codex.exe"),
+            |_| {
+                let mut log = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                let turn = event(
+                    json!({"type":"task_started", "turn_attribution":{"turn_trigger":"goal"}}),
+                );
+                std::io::Write::write_all(&mut log, format!("{turn}\n").as_bytes()).unwrap();
+                async { Ok(()) }
+            },
+            |_| {},
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(report.resumed, vec![id]);
+        assert!(report.failed.is_empty());
+        assert!(!home.join("switcher-recovery").exists());
+    }
 
     #[tokio::test]
     async fn missing_cli_does_not_open_a_chat_or_leave_a_pending_receipt() {
@@ -1079,7 +1771,7 @@ mod tests {
         assert_eq!(found[0].path.file_name().unwrap(), "rollout-0.jsonl");
         assert_eq!(found[31].path.file_name().unwrap(), "rollout-31.jsonl");
         assert_eq!(super::prepare_sessions(&Default::default()).unwrap(), 32);
-        super::cancel_codex_session_recovery().unwrap();
+        super::cancel_codex_session_recovery().await.unwrap();
         let report = super::resume_pending_sessions(|_| {}).await.unwrap();
         assert!(report.resumed.is_empty() && report.failed.is_empty() && report.skipped.is_empty());
         assert_eq!(super::prepare_sessions(&Default::default()).unwrap(), 32);
@@ -1142,6 +1834,7 @@ mod tests {
         );
         let report = super::recover_sessions(
             sessions,
+            std::collections::HashMap::new(),
             &home,
             &binary,
             |id| {
@@ -1222,6 +1915,7 @@ mod tests {
         let progress = RefCell::new(Vec::new());
         let report = super::recover_sessions(
             vec![first.clone(), second.clone(), third.clone()],
+            std::collections::HashMap::new(),
             &home,
             &binary,
             |id| {
