@@ -35,6 +35,7 @@ pub(crate) fn processes_named(names: &[&str]) -> std::io::Result<Vec<NativeProce
         TH32CS_SNAPPROCESS,
     };
 
+    let own_session = process_session_id(std::process::id())?;
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
@@ -64,6 +65,9 @@ pub(crate) fn processes_named(names: &[&str]) -> std::io::Result<Vec<NativeProce
     let mut handles = Vec::new();
     let mut processes = Vec::new();
     for (name, process_id) in entries {
+        if process_session_id(process_id)? != own_session {
+            continue;
+        }
         let Some((handle, details)) = process_details(process_id, &name)? else {
             continue;
         };
@@ -87,6 +91,15 @@ pub(crate) fn processes_named(names: &[&str]) -> std::io::Result<Vec<NativeProce
     drop(handles);
 
     Ok(processes)
+}
+
+pub(super) fn process_session_id(process_id: u32) -> std::io::Result<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(process_id, &mut session) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(session)
 }
 
 struct ProcessDetails {

@@ -1978,7 +1978,7 @@ function App() {
                   </h2>
                   <AccountCard
                     account={activeAccount}
-                    onSwitch={() => { }}
+                    onSwitch={() => handleSwitch(activeAccount.id)}
                     onWarmup={() =>
                       handleWarmupAccount(activeAccount.id, activeAccount.name)
                     }

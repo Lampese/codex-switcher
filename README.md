@@ -150,14 +150,16 @@ login.
 
 Close independent Codex terminals, background sessions, and IDE app-servers
 yourself before changing the live login. Switcher can offer to close and reopen
-a recognized Desktop app. It uses Codex's `auth.lock` for the final file
+a recognized Desktop app. On Unix it checks processes owned by the current
+user. On Windows it checks the current desktop session. It uses Codex's `auth.lock` for the final file
 comparison and replacement. That lock covers local writes, while a token
 exchange can still be in flight in another client or on another machine.
 
 If a refresh has an uncertain outcome, Switcher pauses retries for that grant.
 Sign in again to replace a saved login after an uncertain or terminal refresh
 failure. If a local credential write was interrupted, select the affected
-account again with the same Codex home to finish the update. A sudden stop can
+account again with the same Codex home to finish the update. Use **Repair
+login** on the active card or select the account again in the tray. A sudden stop can
 leave a private `.credentials-*.tmp` file beside the destination. Treat any
 such file as credential material.
 
@@ -166,6 +168,13 @@ only for migration. Switcher refuses backups with blocked grants or an
 unfinished credential update. Choose the full format to retain workspace and
 login metadata. Refreshing a restored login can rotate a token still held by
 another installation. A saved backup can become obsolete after a rotation.
+Incomplete slim imports stay on the machine where they started.
+
+If a legacy slim import receives a replacement refresh token without an ID
+token, Switcher retains the replacement privately. Import the original
+auth.json containing that slim export's refresh token into the same Switcher
+installation to finish the import without another exchange. If the original
+file is unavailable, sign in again to add a fresh login.
 
 When a switch needs to close Codex, enable **Auto-resume interrupted conversations after switching** in Settings or the close-and-switch confirmation dialog. Recovery scans local session logs modified in
 the last 24 hours, excludes internal subagent sessions, and queues `Continue the previous task.` for up to 32

@@ -326,10 +326,6 @@ function TrayMenu() {
   }, [load]);
 
   const handleSwitch = useCallback(async (account: AccountInfo) => {
-    if (account.is_active) {
-      void invokeBackend("hide_tray_window");
-      return;
-    }
     try {
       setSwitchingId(account.id);
       setError(null);
@@ -432,6 +428,7 @@ function TrayMenu() {
                 key={account.id}
                 onClick={() => void handleSwitch(account)}
                 disabled={switchingId !== null}
+                title={account.is_active ? "Check or repair the current Codex login" : undefined}
                 className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors disabled:opacity-60 ${
                   account.is_active
                     ? "bg-gray-100 dark:bg-gray-800"
