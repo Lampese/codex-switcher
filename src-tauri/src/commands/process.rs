@@ -131,6 +131,12 @@ fn close_codex_processes_blocking(
     } else {
         Vec::new()
     };
+    #[cfg(windows)]
+    let desktops = if reopen_desktop && force_close {
+        desktop_reopen::with_window_placements(desktops)
+    } else {
+        desktops
+    };
     let targeted_count = pids.len();
     let mut killed_pids = Vec::new();
     let mut failed_pids = Vec::new();

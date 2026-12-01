@@ -4,6 +4,12 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+#[path = "windows_window_placement.rs"]
+mod windows_window_placement;
+#[cfg(windows)]
+use windows_window_placement::{restore_windows, WindowPlacement, WindowProcess};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DesktopTarget {
     #[cfg(any(target_os = "macos", test))]
@@ -17,6 +23,24 @@ enum DesktopTarget {
 pub(super) struct CapturedDesktop {
     pid: u32,
     target: DesktopTarget,
+    #[cfg(windows)]
+    window_placement: Option<WindowPlacement>,
+    #[cfg(windows)]
+    windows_executable: String,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+impl CapturedDesktop {
+    fn new(pid: u32, target: DesktopTarget) -> Self {
+        Self {
+            pid,
+            target,
+            #[cfg(windows)]
+            window_placement: None,
+            #[cfg(windows)]
+            windows_executable: String::new(),
+        }
+    }
 }
 
 pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
@@ -26,7 +50,7 @@ pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
 struct ReopenTicket {
     token: String,
     created_at: Instant,
-    targets: Vec<DesktopTarget>,
+    desktops: Vec<CapturedDesktop>,
 }
 
 static PENDING_REOPEN: Mutex<Option<ReopenTicket>> = Mutex::new(None);
@@ -69,10 +93,7 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
             let name = names.get(&pid).map(String::as_str);
             if let Some(bundle) = mac_bundle_path(command.trim(), name) {
                 if is_codex_bundle(&bundle) {
-                    desktops.push(CapturedDesktop {
-                        pid,
-                        target: DesktopTarget::MacBundle(bundle),
-                    });
+                    desktops.push(CapturedDesktop::new(pid, DesktopTarget::MacBundle(bundle)));
                 }
             }
         }
@@ -96,13 +117,12 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
                             || parent.join("resources/app").is_dir()
                     });
                     (executable.is_file() && has_desktop_resources)
-                        .then_some(DesktopTarget::WindowsExecutable(path))
+                        .then(|| DesktopTarget::WindowsExecutable(path.clone()))
                 };
                 if let Some(target) = target {
-                    desktops.push(CapturedDesktop {
-                        pid: process.process_id,
-                        target,
-                    });
+                    let mut desktop = CapturedDesktop::new(process.process_id, target);
+                    desktop.windows_executable = path;
+                    desktops.push(desktop);
                 }
             }
         }
@@ -111,6 +131,16 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (pids, &mut desktops);
     Ok(desktops)
+}
+
+#[cfg(windows)]
+pub(super) fn with_window_placements(mut desktops: Vec<CapturedDesktop>) -> Vec<CapturedDesktop> {
+    for desktop in &mut desktops {
+        desktop.window_placement = WindowProcess::open(desktop.pid, &desktop.windows_executable)
+            .ok()
+            .and_then(|process| process.capture());
+    }
+    desktops
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -218,11 +248,24 @@ fn valid_windows_app_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-!".contains(c))
 }
 
-fn closed_targets(desktops: Vec<CapturedDesktop>, killed_pids: &[u32]) -> Vec<DesktopTarget> {
-    let mut targets = Vec::new();
+fn closed_desktops(desktops: Vec<CapturedDesktop>, killed_pids: &[u32]) -> Vec<CapturedDesktop> {
+    let mut targets: Vec<CapturedDesktop> = Vec::new();
     for desktop in desktops {
-        if killed_pids.contains(&desktop.pid) && !targets.contains(&desktop.target) {
-            targets.push(desktop.target);
+        if !killed_pids.contains(&desktop.pid) {
+            continue;
+        }
+        match targets
+            .iter_mut()
+            .find(|other| other.target == desktop.target)
+        {
+            None => targets.push(desktop),
+            #[cfg(windows)]
+            Some(other)
+                if other.window_placement.is_none() && desktop.window_placement.is_some() =>
+            {
+                *other = desktop;
+            }
+            Some(_) => {}
         }
     }
     targets
@@ -232,79 +275,110 @@ pub(super) fn remember_closed_desktops(
     desktops: Vec<CapturedDesktop>,
     killed_pids: &[u32],
 ) -> Option<String> {
-    let targets = closed_targets(desktops, killed_pids);
+    let desktops = closed_desktops(desktops, killed_pids);
     let mut pending = PENDING_REOPEN.lock().ok()?;
     *pending = None;
-    if targets.is_empty() {
+    if desktops.is_empty() {
         return None;
     }
     let token = uuid::Uuid::new_v4().to_string();
     *pending = Some(ReopenTicket {
         token: token.clone(),
         created_at: Instant::now(),
-        targets,
+        desktops,
     });
     Some(token)
 }
 
-fn take_targets(
+fn take_desktops(
     pending: &mut Option<ReopenTicket>,
     token: &str,
-) -> Result<Vec<DesktopTarget>, String> {
+) -> Result<Vec<CapturedDesktop>, String> {
     let valid = pending.as_ref().is_some_and(|ticket| {
         ticket.token == token && ticket.created_at.elapsed() < Duration::from_secs(120)
     });
     if !valid {
         return Err("The desktop reopen request expired or is no longer available".into());
     }
-    Ok(pending.take().expect("validated ticket").targets)
+    Ok(pending.take().expect("validated ticket").desktops)
 }
 
 #[tauri::command]
 pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let targets = take_targets(
+        let desktops = take_desktops(
             &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
             &token,
         )?;
         super::ensure_codex_not_running()?;
-        let expected = targets.clone();
-        for target in &targets {
-            if !launch_desktop(target) {
+        for desktop in &desktops {
+            if !launch_desktop(&desktop.target) {
                 return Err("Could not launch Codex desktop. The account change was not undone. Open Codex manually.".into());
             }
         }
-        let confirmed = wait_for_desktops(
-            &expected,
+        let running = wait_for_desktops(
+            &desktops,
             Duration::from_secs(20),
             || {
                 let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
-                Ok(capture_desktops(&pids)?.into_iter().map(|desktop| desktop.target).collect())
+                capture_desktops(&pids)
             },
         );
-        if !confirmed {
+        let Some(running) = running else {
             return Err("Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".into());
-        }
+        };
+        #[cfg(windows)]
+        restore_window_placements(&desktops, &running);
+        #[cfg(not(windows))]
+        let _ = running;
         Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
+fn restore_window_placements(desktops: &[CapturedDesktop], running: &[CapturedDesktop]) {
+    let placements = desktops.iter().filter_map(|desktop| {
+        let placement = desktop.window_placement?;
+        let reopened = running
+            .iter()
+            .find(|reopened| reopened.target == desktop.target)?;
+        match WindowProcess::open(reopened.pid, &reopened.windows_executable) {
+            Ok(process) => Some((process, placement)),
+            Err(error) => {
+                eprintln!("Could not identify the reopened Codex window process: {error}");
+                None
+            }
+        }
+    });
+    let pending = restore_windows(
+        placements.collect(),
+        Instant::now() + Duration::from_secs(5),
+    );
+    for pid in pending {
+        eprintln!("Could not confirm restored Codex window placement for PID {pid}");
+    }
+}
+
 fn wait_for_desktops(
-    expected: &[DesktopTarget],
+    expected: &[CapturedDesktop],
     timeout: Duration,
-    mut inspect: impl FnMut() -> Result<Vec<DesktopTarget>, String>,
-) -> bool {
+    mut inspect: impl FnMut() -> Result<Vec<CapturedDesktop>, String>,
+) -> Option<Vec<CapturedDesktop>> {
     let started = Instant::now();
     loop {
         if let Ok(running) = inspect() {
-            if expected.iter().all(|target| running.contains(target)) {
-                return true;
+            if expected.iter().all(|desktop| {
+                running
+                    .iter()
+                    .any(|current| current.target == desktop.target)
+            }) {
+                return Some(running);
             }
         }
         if started.elapsed() >= timeout {
-            return false;
+            return None;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -353,17 +427,21 @@ mod tests {
 
     #[test]
     fn launch_confirmation_requires_the_exact_desktop_and_handles_detection_failure() {
-        let expected = vec![DesktopTarget::MacBundle("/Applications/ChatGPT.app".into())];
-        assert!(wait_for_desktops(&expected, Duration::ZERO, || Ok(
-            expected.clone()
-        )));
-        assert!(!wait_for_desktops(&expected, Duration::ZERO, || Ok(vec![])));
-        assert!(!wait_for_desktops(&expected, Duration::ZERO, || Err(
-            "query failed".into()
-        )));
-        assert!(!wait_for_desktops(&expected, Duration::ZERO, || Ok(vec![
-            DesktopTarget::MacBundle("/Other/ChatGPT.app".into())
-        ])));
+        let target = DesktopTarget::MacBundle("/Applications/ChatGPT.app".into());
+        let expected = vec![CapturedDesktop::new(1, target.clone())];
+        let running = wait_for_desktops(&expected, Duration::ZERO, || {
+            Ok(vec![CapturedDesktop::new(2, target.clone())])
+        })
+        .unwrap();
+        assert_eq!(running[0].pid, 2);
+        assert!(wait_for_desktops(&expected, Duration::ZERO, || Ok(vec![])).is_none());
+        assert!(
+            wait_for_desktops(&expected, Duration::ZERO, || Err("query failed".into())).is_none()
+        );
+        assert!(wait_for_desktops(&expected, Duration::ZERO, || Ok(vec![
+            CapturedDesktop::new(2, DesktopTarget::MacBundle("/Other/ChatGPT.app".into()))
+        ]))
+        .is_none());
     }
 
     #[test]
@@ -467,21 +545,14 @@ mod tests {
     fn reopens_only_closed_roots_and_deduplicates_same_installation() {
         let target = DesktopTarget::MacBundle("/Applications/ChatGPT.app".into());
         let desktops = vec![
-            CapturedDesktop {
-                pid: 1,
-                target: target.clone(),
-            },
-            CapturedDesktop {
-                pid: 2,
-                target: target.clone(),
-            },
-            CapturedDesktop {
-                pid: 3,
-                target: DesktopTarget::MacBundle("/Other/Codex.app".into()),
-            },
+            CapturedDesktop::new(1, target.clone()),
+            CapturedDesktop::new(2, target.clone()),
+            CapturedDesktop::new(3, DesktopTarget::MacBundle("/Other/Codex.app".into())),
         ];
-        assert_eq!(closed_targets(desktops, &[1, 2]), vec![target]);
-        assert!(closed_targets(vec![], &[1]).is_empty());
+        let closed = closed_desktops(desktops, &[1, 2]);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].target, target);
+        assert!(closed_desktops(vec![], &[1]).is_empty());
     }
 
     #[test]
@@ -489,19 +560,23 @@ mod tests {
         let mut ticket = Some(ReopenTicket {
             token: "token".into(),
             created_at: Instant::now(),
-            targets: vec![DesktopTarget::WindowsAppId(
-                "OpenAI.Codex_2p2nqsd0c76g0!App".into(),
+            desktops: vec![CapturedDesktop::new(
+                1,
+                DesktopTarget::WindowsAppId("OpenAI.Codex_2p2nqsd0c76g0!App".into()),
             )],
         });
-        assert!(take_targets(&mut ticket, "wrong").is_err());
-        assert_eq!(take_targets(&mut ticket, "token").unwrap().len(), 1);
-        assert!(take_targets(&mut ticket, "token").is_err());
+        assert!(take_desktops(&mut ticket, "wrong").is_err());
+        assert_eq!(take_desktops(&mut ticket, "token").unwrap().len(), 1);
+        assert!(take_desktops(&mut ticket, "token").is_err());
         let mut expired = Some(ReopenTicket {
             token: "expired".into(),
             created_at: Instant::now() - Duration::from_secs(121),
-            targets: vec![DesktopTarget::WindowsExecutable("C:\\Codex.exe".into())],
+            desktops: vec![CapturedDesktop::new(
+                1,
+                DesktopTarget::WindowsExecutable("C:\\Codex.exe".into()),
+            )],
         });
-        assert!(take_targets(&mut expired, "expired").is_err());
+        assert!(take_desktops(&mut expired, "expired").is_err());
     }
 
     #[cfg(target_os = "macos")]
