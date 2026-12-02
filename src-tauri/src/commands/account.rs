@@ -1,10 +1,11 @@
 //! Account management Tauri commands
 
+use crate::auth::storage::acquire_auth_operation_lock;
 use crate::auth::{
     add_account, create_chatgpt_account_from_refresh_token, ensure_chatgpt_tokens_fresh_locked,
     get_active_account, import_from_auth_json, import_from_auth_json_contents, load_accounts,
     mutate_accounts, read_current_auth, remove_account, set_active_account, switch_to_account,
-    sync_active_account_tokens, touch_account, AUTH_OPERATION_LOCK,
+    sync_active_account_tokens, touch_account,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AccountsStore, AuthData, AuthDotJson,
@@ -210,7 +211,9 @@ async fn switch_account_checked(
     account_id: &str,
     expected_active_id: Option<&str>,
 ) -> Result<(), String> {
-    let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
+    let _auth_guard = acquire_auth_operation_lock()
+        .await
+        .map_err(|e| e.to_string())?;
     let mut store = load_accounts().map_err(|e| e.to_string())?;
     // Check under the same auth lock used by native tray switches.
     if expected_active_id.is_some() && store.active_account_id.as_deref() != expected_active_id {
@@ -877,8 +880,8 @@ pub async fn set_masked_account_ids(ids: Vec<String>) -> Result<(), String> {
 #[cfg(test)]
 mod active_account_repair_tests {
     use super::{
-        get_live_active_account_info, live_auth_matches_account, switch_account_by_id,
-        switch_account_if_current, AUTH_OPERATION_LOCK,
+        acquire_auth_operation_lock, get_live_active_account_info, live_auth_matches_account,
+        switch_account_by_id, switch_account_if_current,
     };
     use crate::auth::{get_codex_auth_file, load_accounts, read_current_auth, save_accounts};
     use crate::types::{AccountsStore, StoredAccount};
@@ -1082,7 +1085,7 @@ mod active_account_repair_tests {
             ..Default::default()
         };
         save_accounts(&store).unwrap();
-        let guard = AUTH_OPERATION_LOCK.lock().await;
+        let guard = acquire_auth_operation_lock().await.unwrap();
         let mut pending =
             std::pin::pin!(switch_account_if_current("target".into(), "source".into()));
         assert!(

@@ -337,7 +337,9 @@ pub async fn reopen_closed_codex_desktop(
     expected_account_id: Option<String>,
 ) -> Result<(), String> {
     // Keep the account stable during Goal reactivation and desktop startup.
-    let auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
+    let auth_guard = crate::auth::storage::acquire_auth_operation_lock()
+        .await
+        .map_err(|e| e.to_string())?;
     let desktops = take_desktops(
         &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
         &token,
@@ -487,7 +489,10 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn reopening_waits_for_an_account_switch_in_progress() {
-        let tray_switch = crate::auth::AUTH_OPERATION_LOCK.lock().await;
+        let _home = crate::auth::test_support::TestHome::new();
+        let tray_switch = crate::auth::storage::acquire_auth_operation_lock()
+            .await
+            .unwrap();
         let mut reopen = std::pin::pin!(reopen_closed_codex_desktop(
             "unknown".into(),
             Some(true),
