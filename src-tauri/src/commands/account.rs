@@ -3,7 +3,7 @@
 use crate::auth::{
     add_account, create_chatgpt_account_from_refresh_token, ensure_chatgpt_tokens_fresh_locked,
     get_active_account, import_from_auth_json, import_from_auth_json_contents, load_accounts,
-    read_current_auth, remove_account, save_accounts, set_active_account, switch_to_account,
+    mutate_accounts, read_current_auth, remove_account, set_active_account, switch_to_account,
     sync_active_account_tokens, touch_account, AUTH_OPERATION_LOCK,
 };
 use crate::types::{
@@ -169,6 +169,17 @@ fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> boo
     }
 }
 
+fn sync_matching_active_account_tokens(store: &mut AccountsStore, auth: &AuthDotJson) {
+    let can_sync = store
+        .active_account_id
+        .as_deref()
+        .and_then(|id| store.accounts.iter().find(|account| account.id == id))
+        .is_some_and(|account| live_auth_matches_account(account, auth));
+    if can_sync {
+        sync_active_account_tokens(store, auth);
+    }
+}
+
 pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
     let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
     let mut store = load_accounts().map_err(|e| e.to_string())?;
@@ -188,9 +199,11 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
         if let Some(auth) = live_auth.as_ref() {
             if live_auth_matches_account(&store.accounts[target_index], auth) {
                 // Codex may have rotated tokens for the same authenticated user.
-                if sync_active_account_tokens(&mut store, auth) {
-                    save_accounts(&store).map_err(|e| e.to_string())?;
-                }
+                mutate_accounts(|latest| {
+                    sync_matching_active_account_tokens(latest, auth);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
                 return Ok(());
             }
         }
@@ -205,15 +218,19 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
     // Never import a different user's tokens solely because of a shared team
     // workspace ID. A mismatched active account must take the repair path.
     if let Some(auth) = live_auth.as_ref() {
-        let can_sync = store
-            .active_account_id
-            .as_deref()
-            .and_then(|id| store.accounts.iter().find(|account| account.id == id))
-            .is_some_and(|account| live_auth_matches_account(account, auth));
-        if can_sync && sync_active_account_tokens(&mut store, auth) {
-            save_accounts(&store).map_err(|e| e.to_string())?;
-        }
+        mutate_accounts(|latest| {
+            sync_matching_active_account_tokens(latest, auth);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        store = load_accounts().map_err(|e| e.to_string())?;
     }
+
+    let target_index = store
+        .accounts
+        .iter()
+        .position(|account| account.id == account_id)
+        .ok_or_else(|| format!("Account not found: {account_id}"))?;
 
     let account = ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
         .await
@@ -295,8 +312,12 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
         })?;
     validate_imported_store(&imported).map_err(|e| format!("{e:#}"))?;
 
-    let (merged, summary) = merge_accounts_store(current, imported);
-    save_accounts(&merged).map_err(|e| e.to_string())?;
+    let summary = mutate_accounts(|latest| {
+        let (merged, summary) = merge_accounts_store(latest.clone(), imported);
+        *latest = merged;
+        Ok(summary)
+    })
+    .map_err(|e| e.to_string())?;
     Ok(ImportAccountsSummary {
         total_in_payload,
         imported_count: summary.imported_count,
@@ -330,10 +351,12 @@ pub async fn import_accounts_full_encrypted_file(
         .map_err(|e| e.to_string())?;
     validate_imported_store(&imported).map_err(|e| e.to_string())?;
 
-    let current = load_accounts().map_err(|e| e.to_string())?;
-    let (merged, summary) = merge_accounts_store(current, imported);
-    save_accounts(&merged).map_err(|e| e.to_string())?;
-    Ok(summary)
+    mutate_accounts(|latest| {
+        let (merged, summary) = merge_accounts_store(latest.clone(), imported);
+        *latest = merged;
+        Ok(summary)
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Import full account config from encrypted bytes uploaded through the browser UI.
@@ -344,10 +367,12 @@ pub async fn import_accounts_full_encrypted_bytes(
         decode_full_encrypted_store(&bytes, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
     validate_imported_store(&imported).map_err(|e| e.to_string())?;
 
-    let current = load_accounts().map_err(|e| e.to_string())?;
-    let (merged, summary) = merge_accounts_store(current, imported);
-    save_accounts(&merged).map_err(|e| e.to_string())?;
-    Ok(summary)
+    mutate_accounts(|latest| {
+        let (merged, summary) = merge_accounts_store(latest.clone(), imported);
+        *latest = merged;
+        Ok(summary)
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Find positively identified Antigravity codex assistant processes on Unix.
