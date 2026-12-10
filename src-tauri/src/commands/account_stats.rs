@@ -1,13 +1,10 @@
 //! Account-scoped usage statistics from the Codex profile endpoint.
 
 use chrono::{DateTime, Utc};
-use reqwest::{
-    header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT},
-    StatusCode,
-};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{ensure_chatgpt_tokens_fresh, load_accounts, refresh_chatgpt_tokens};
+use crate::auth::{account_for_passive_access, load_accounts};
 use crate::types::{AuthData, AuthMode, StoredAccount};
 
 const CHATGPT_PROFILE_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
@@ -197,9 +194,7 @@ pub async fn get_account_reset_credits(account_id: String) -> Result<AccountRese
         return Err("Reset credits are available for ChatGPT accounts only.".into());
     }
 
-    let fresh = ensure_chatgpt_tokens_fresh(account)
-        .await
-        .map_err(|e| e.to_string())?;
+    let fresh = account_for_passive_access(account).map_err(|e| e.to_string())?;
     fetch_reset_credits(&fresh).await.map_err(|e| e.to_string())
 }
 
@@ -225,16 +220,9 @@ pub async fn get_account_usage_stats(account_id: String) -> Result<AccountUsageS
 }
 
 async fn fetch_profile_usage(account: &StoredAccount) -> anyhow::Result<AccountUsageStats> {
-    let fresh_account = ensure_chatgpt_tokens_fresh(account).await?;
-    let mut response = send_profile_usage_request(&fresh_account).await?;
-
-    if response.status() == StatusCode::UNAUTHORIZED {
-        let refreshed_account = refresh_chatgpt_tokens(&fresh_account).await?;
-        response = send_profile_usage_request(&refreshed_account).await?;
-        return parse_profile_usage_with_reset_credits(&refreshed_account, response).await;
-    }
-
-    parse_profile_usage_with_reset_credits(&fresh_account, response).await
+    let current = account_for_passive_access(account)?;
+    let response = send_profile_usage_request(&current).await?;
+    parse_profile_usage_with_reset_credits(&current, response).await
 }
 
 async fn send_profile_usage_request(account: &StoredAccount) -> anyhow::Result<reqwest::Response> {

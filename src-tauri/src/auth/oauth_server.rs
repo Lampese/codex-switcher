@@ -14,8 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::types::{parse_chatgpt_id_token_claims, OAuthLoginInfo, StoredAccount};
 
-const DEFAULT_ISSUER: &str = "https://auth.openai.com";
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+use super::{CLIENT_ID, DEFAULT_ISSUER};
 const DEFAULT_PORT: u16 = 1455; // Same as official Codex
 
 /// PKCE codes for OAuth
@@ -93,7 +92,11 @@ async fn exchange_code_for_tokens(
     pkce: &PkceCodes,
     code: &str,
 ) -> Result<TokenResponse> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("Failed to create OAuth client")?;
 
     let body = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
@@ -117,8 +120,7 @@ async fn exchange_code_for_tokens(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Token exchange failed: {status} - {body}");
+        anyhow::bail!("Token exchange failed: {status}");
     }
 
     let tokens: TokenResponse = resp
@@ -292,16 +294,13 @@ async fn handle_oauth_request(
 
         // Check for error response
         if let Some(error) = params.get("error") {
-            let error_desc = params
-                .get("error_description")
-                .map(|s| s.as_str())
-                .unwrap_or("Unknown error");
-            println!("[OAuth] Error from provider: {error} - {error_desc}");
-            let _ = request.respond(
-                Response::from_string(format!("OAuth Error: {error} - {error_desc}"))
-                    .with_status_code(400),
-            );
-            return HandleResult::Error(anyhow::anyhow!("OAuth error: {error} - {error_desc}"));
+            let message = if error == "access_denied" {
+                "OpenAI sign-in was denied or cancelled"
+            } else {
+                "OpenAI could not complete sign-in"
+            };
+            let _ = request.respond(Response::from_string(message).with_status_code(400));
+            return HandleResult::Error(anyhow::anyhow!(message));
         }
 
         // Verify state
@@ -335,7 +334,7 @@ async fn handle_oauth_request(
                 let claims = parse_chatgpt_id_token_claims(&tokens.id_token);
 
                 // Create the account
-                let account = StoredAccount::new_chatgpt(
+                let mut account = StoredAccount::new_chatgpt(
                     account_name.to_string(),
                     claims.email,
                     claims.plan_type,
@@ -345,6 +344,7 @@ async fn handle_oauth_request(
                     tokens.refresh_token,
                     claims.account_id,
                 );
+                account.auth_last_refresh = Some(chrono::Utc::now());
 
                 // Send success response
                 let success_html = r#"<!DOCTYPE html>

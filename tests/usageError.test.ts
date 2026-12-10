@@ -25,6 +25,7 @@ test("429 usage limits are not authentication failures", () => {
 
 test("upstream terminal refresh failures require removing and re-adding the account", () => {
   for (const error of [
+    "Token refresh failed: refresh_token_invalidated",
     'Token refresh failed: 401 Unauthorized - {"error":{"code":"refresh_token_reused"}}',
     'Token refresh failed: 401 Unauthorized - {"error":{"code":"refresh_token_expired"}}',
     'Token refresh failed: 400 Bad Request - {"error":"invalid_grant"}',
@@ -48,4 +49,10 @@ test("bad usage format and unrelated errors keep distinct messages", () => {
   const forbidden = formatUsageError("API error: 403 Forbidden");
   assert.equal(forbidden.title, "Usage unavailable");
   assert.equal(forbidden.message, "API error: 403 Forbidden");
+});
+
+test("unknown refresh outcome pauses retries without claiming revocation", () => {
+  const error = "Refresh outcome is uncertain. Switcher paused retries for this saved login";
+  assert.equal(needsRelogin(error), false);
+  assert.equal(formatUsageError(error).title, "Switcher could not confirm renewal");
 });
