@@ -370,7 +370,7 @@ mod scheduler {
     use super::{
         due_window, load_state, now_ms, record_warmup, LedgerEntry, RetryBackoff, WindowKind,
     };
-    use crate::api::usage::{get_account_usage, warmup_account};
+    use crate::api::usage::{get_account_usage_passive, warmup_account};
     use crate::auth::load_accounts;
     use crate::types::{AuthData, UsageInfo};
 
@@ -464,7 +464,7 @@ mod scheduler {
 
             let usage = match recent_usage(&account.id) {
                 Some(usage) => usage,
-                None => match get_account_usage(&account).await {
+                None => match get_account_usage_passive(&account).await {
                     Ok(usage) => {
                         // Feeds the tray labels and RECENT_USAGE.
                         crate::tray::ingest_usage(app, vec![usage.clone()]);

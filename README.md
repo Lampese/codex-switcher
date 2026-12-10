@@ -142,9 +142,11 @@ configuration or runtime overrides. Auth files managed through symbolic links
 or containing unsupported authentication modes are also refused.
 
 The active account follows the login Codex actually has on disk. Selecting a
-saved account explicitly can restore it after signing out. Usage polling never
-refreshes credentials or signs you back in. Before replacing a login, Switcher
-preserves a newer generation it can reliably associate with a saved account.
+saved account explicitly can restore it after signing out. Desktop usage checks
+can renew an expired, independently saved login. Codex handles renewal of its
+active login. Scheduled warm-ups and LAN usage checks use existing access tokens.
+Before replacing a login, Switcher preserves a newer generation it can reliably
+associate with a saved account.
 If credentials cannot be attributed safely, sign in again and add the fresh
 login.
 

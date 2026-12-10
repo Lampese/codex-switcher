@@ -9,10 +9,11 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use crate::auth::{
-    account_for_passive_access, ensure_chatgpt_tokens_fresh, refresh_chatgpt_tokens,
+    account_for_passive_access, account_for_usage, ensure_chatgpt_tokens_fresh,
+    refresh_chatgpt_tokens,
 };
 use crate::types::{
     AuthData, CreditStatusDetails, RateLimitDetails, RateLimitStatusPayload, RateLimitWindow,
@@ -68,6 +69,17 @@ struct AccountsCheckEntitlement {
 
 /// Get usage information for an account
 pub async fn get_account_usage(account: &StoredAccount) -> Result<UsageInfo> {
+    get_account_usage_with_renewal(account, true).await
+}
+
+pub(crate) async fn get_account_usage_passive(account: &StoredAccount) -> Result<UsageInfo> {
+    get_account_usage_with_renewal(account, false).await
+}
+
+async fn get_account_usage_with_renewal(
+    account: &StoredAccount,
+    allow_renewal: bool,
+) -> Result<UsageInfo> {
     match &account.auth_data {
         AuthData::ApiKey { .. } => Ok(UsageInfo {
             account_id: account.id.clone(),
@@ -83,7 +95,7 @@ pub async fn get_account_usage(account: &StoredAccount) -> Result<UsageInfo> {
             credits_balance: None,
             error: Some("Usage info not available for API key accounts".to_string()),
         }),
-        AuthData::ChatGPT { .. } => get_usage_with_chatgpt_auth(account).await,
+        AuthData::ChatGPT { .. } => get_usage_with_chatgpt_auth(account, allow_renewal).await,
     }
 }
 
@@ -138,11 +150,27 @@ pub async fn fetch_chatgpt_account_metadata(
     })
 }
 
-async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInfo> {
-    let current = account_for_passive_access(account)?;
+async fn get_usage_with_chatgpt_auth(
+    account: &StoredAccount,
+    allow_renewal: bool,
+) -> Result<UsageInfo> {
+    let current = if allow_renewal {
+        account_for_usage(account).await?
+    } else {
+        account_for_passive_access(account)?
+    };
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&current)?;
-    let response = send_chatgpt_usage_request(access_token, chatgpt_account_id).await?;
-    parse_usage_response(&current.id, &current.name, response).await
+    let fetch_usage = async {
+        let response = send_chatgpt_usage_request(access_token, chatgpt_account_id).await?;
+        parse_usage_response(&current.id, &current.name, response).await
+    };
+    if allow_renewal {
+        tokio::time::timeout(Duration::from_secs(15), fetch_usage)
+            .await
+            .context("Quota check timed out")?
+    } else {
+        fetch_usage.await
+    }
 }
 
 async fn parse_usage_response(
@@ -521,10 +549,21 @@ fn extract_credits(credits: Option<CreditStatusDetails>) -> Option<CreditStatusD
 
 /// Refresh all account usage
 pub async fn refresh_all_usage(accounts: &[StoredAccount]) -> Vec<UsageInfo> {
+    refresh_all_usage_with_renewal(accounts, true).await
+}
+
+pub(crate) async fn refresh_all_usage_passive(accounts: &[StoredAccount]) -> Vec<UsageInfo> {
+    refresh_all_usage_with_renewal(accounts, false).await
+}
+
+async fn refresh_all_usage_with_renewal(
+    accounts: &[StoredAccount],
+    allow_renewal: bool,
+) -> Vec<UsageInfo> {
     let concurrency = accounts.len().min(10).max(1);
     let results: Vec<UsageInfo> = stream::iter(accounts.iter().cloned())
         .map(|account| async move {
-            match get_account_usage(&account).await {
+            match get_account_usage_with_renewal(&account, allow_renewal).await {
                 Ok(info) => info,
                 Err(e) => {
                     println!("[Usage] Error for {}: {}", account.name, e);
