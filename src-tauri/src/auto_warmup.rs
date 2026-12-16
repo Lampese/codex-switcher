@@ -562,6 +562,7 @@ mod tests {
             secondary_used_percent: Some(weekly_used),
             secondary_window_minutes: Some(10_080),
             secondary_resets_at: Some(NOW_S + 3 * 24 * 3600),
+            windows: None,
             has_credits: None,
             unlimited_credits: None,
             credits_balance: None,

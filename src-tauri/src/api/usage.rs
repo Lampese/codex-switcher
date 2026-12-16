@@ -76,6 +76,7 @@ pub async fn get_account_usage(account: &StoredAccount) -> Result<UsageInfo> {
             secondary_used_percent: None,
             secondary_window_minutes: None,
             secondary_resets_at: None,
+            windows: None,
             has_credits: None,
             unlimited_credits: None,
             credits_balance: None,
@@ -496,6 +497,7 @@ fn convert_payload_to_usage_info(account_id: &str, payload: RateLimitStatusPaylo
             .and_then(|w| w.limit_window_seconds)
             .map(|s| (i64::from(s) + 59) / 60),
         secondary_resets_at: secondary.as_ref().and_then(|w| w.reset_at),
+        windows: None,
         has_credits: credits.as_ref().map(|c| c.has_credits),
         unlimited_credits: credits.as_ref().map(|c| c.unlimited),
         credits_balance: credits.and_then(|c| c.balance),
