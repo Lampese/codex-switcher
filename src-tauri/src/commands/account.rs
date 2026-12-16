@@ -1,15 +1,14 @@
 //! Account management Tauri commands
 
 use crate::auth::{
-    add_account, create_chatgpt_account_from_refresh_token, ensure_chatgpt_tokens_fresh_locked,
-    get_active_account, import_from_auth_json, import_from_auth_json_contents, load_accounts,
-    read_current_auth, remove_account, save_accounts, set_active_account, switch_to_account,
-    sync_active_account_tokens, touch_account, AUTH_OPERATION_LOCK,
+    add_account, clear_current_auth, create_chatgpt_account_from_refresh_token,
+    ensure_chatgpt_tokens_fresh_locked, get_active_account, import_from_auth_json,
+    import_from_auth_json_contents, live_auth_matches_account, load_accounts, read_current_auth,
+    read_current_auth_contents, reconcile_active_account_from_live, remove_account, save_accounts,
+    set_active_account, switch_to_account, sync_active_account_tokens, touch_account,
+    AUTH_OPERATION_LOCK,
 };
-use crate::types::{
-    parse_chatgpt_id_token_claims, AccountInfo, AccountsStore, AuthData, AuthDotJson,
-    ImportAccountsSummary, StoredAccount,
-};
+use crate::types::{AccountInfo, AccountsStore, AuthData, ImportAccountsSummary, StoredAccount};
 
 use super::process::ensure_codex_not_running;
 
@@ -69,6 +68,7 @@ struct SlimAccountPayload {
 /// List all accounts with their info
 #[tauri::command]
 pub async fn list_accounts() -> Result<Vec<AccountInfo>, String> {
+    let _ = reconcile_active_account_from_live();
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
 
@@ -88,6 +88,7 @@ pub async fn list_accounts() -> Result<Vec<AccountInfo>, String> {
 /// Get the currently active account
 #[tauri::command]
 pub async fn get_active_account_info() -> Result<Option<AccountInfo>, String> {
+    let _ = reconcile_active_account_from_live();
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
 
@@ -129,44 +130,57 @@ pub async fn add_account_from_auth_json_text(
     Ok(AccountInfo::from_stored(&stored, active_id))
 }
 
+/// Add an account from the currently active ~/.codex/auth.json session.
+#[tauri::command]
+pub async fn add_account_from_current(name: String) -> Result<AccountInfo, String> {
+    let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
+    let contents = read_current_auth_contents().map_err(|e| e.to_string())?;
+    let account = import_from_auth_json_contents(&contents, name).map_err(|e| e.to_string())?;
+    let stored = add_account(account).map_err(|e| e.to_string())?;
+
+    let _ = reconcile_active_account_from_live();
+    let store = load_accounts().map_err(|e| e.to_string())?;
+    let active_id = store.active_account_id.as_deref();
+
+    Ok(AccountInfo::from_stored(&stored, active_id))
+}
+
+/// Clear local ~/.codex/auth.json without calling server sign-out / revoking saved tokens.
+#[tauri::command]
+pub async fn clear_codex_auth() -> Result<(), String> {
+    let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
+
+    // Tests must never inspect or terminate a developer's real Codex process.
+    #[cfg(not(test))]
+    ensure_codex_not_running()?;
+
+    // Reconcile first and preserve any rotated live tokens on the matching stored
+    // account before deleting ~/.codex/auth.json. Never overwrite a different user.
+    let _ = reconcile_active_account_from_live();
+    let mut store = load_accounts().map_err(|e| e.to_string())?;
+    if let Some(auth) = read_current_auth().ok().flatten() {
+        let can_sync = store
+            .active_account_id
+            .as_deref()
+            .and_then(|id| store.accounts.iter().find(|account| account.id == id))
+            .is_some_and(|account| live_auth_matches_account(account, &auth));
+        if can_sync && sync_active_account_tokens(&mut store, &auth) {
+            save_accounts(&store).map_err(|e| e.to_string())?;
+        }
+    }
+
+    clear_current_auth().map_err(|e| e.to_string())?;
+
+    store.active_account_id = None;
+    save_accounts(&store).map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 /// Switch to a different account
 #[tauri::command]
 pub async fn switch_account(account_id: String) -> Result<(), String> {
     switch_account_by_id(&account_id).await
-}
-
-/// A checked active account is a no-op only when the live auth really belongs
-/// to it. A workspace ID alone does not identify a ChatGPT user, so require
-/// matching emails when available (or exactly the same ID token otherwise).
-fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
-    match &account.auth_data {
-        AuthData::ApiKey { key } => {
-            live.tokens.is_none() && live.openai_api_key.as_deref() == Some(key.as_str())
-        }
-        AuthData::ChatGPT {
-            id_token,
-            account_id,
-            ..
-        } => {
-            let Some(tokens) = live.tokens.as_ref() else {
-                return false;
-            };
-            if live.openai_api_key.is_some() {
-                return false;
-            }
-            let stored = parse_chatgpt_id_token_claims(id_token);
-            let current = parse_chatgpt_id_token_claims(&tokens.id_token);
-            let stored_id = stored.account_id.as_ref().or(account_id.as_ref());
-            let current_id = current.account_id.as_ref().or(tokens.account_id.as_ref());
-            if stored_id.is_none() || stored_id != current_id {
-                return false;
-            }
-            match (stored.email.as_ref(), current.email.as_ref()) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                _ => id_token == &tokens.id_token,
-            }
-        }
-    }
 }
 
 pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
@@ -954,5 +968,188 @@ mod active_account_repair_tests {
 
         let live = read_current_auth().unwrap().unwrap();
         assert_eq!(live.openai_api_key.as_deref(), Some("sk-current"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_codex_auth_deletes_live_file_clears_active_and_preserves_rotated_tokens() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let _home = crate::auth::test_support::TestHome::new();
+        let jwt = |email: &str| {
+            let payload = serde_json::json!({
+                "email": email,
+                "https://api.openai.com/auth": { "chatgpt_account_id": "ws-alice" }
+            });
+            format!(
+                "header.{}.signature",
+                URL_SAFE_NO_PAD.encode(payload.to_string())
+            )
+        };
+
+        let alice = StoredAccount::new_chatgpt(
+            "Alice".into(),
+            Some("alice@example.com".into()),
+            None,
+            None,
+            jwt("alice@example.com"),
+            "access-old".into(),
+            "refresh-old".into(),
+            Some("ws-alice".into()),
+        );
+        let bob = StoredAccount::new_api_key("Bob".into(), "sk-bob".into());
+        save_accounts(&AccountsStore {
+            active_account_id: Some(alice.id.clone()),
+            accounts: vec![alice.clone(), bob.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let auth_path = get_codex_auth_file().unwrap();
+        std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth_path,
+            serde_json::json!({
+                "tokens": {
+                    "id_token": jwt("alice@example.com"),
+                    "access_token": "access-rotated",
+                    "refresh_token": "refresh-rotated",
+                    "account_id": "ws-alice"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        super::clear_codex_auth().await.unwrap();
+
+        assert!(!auth_path.exists());
+        let stored = load_accounts().unwrap();
+        assert_eq!(stored.active_account_id, None);
+        assert_eq!(stored.accounts.len(), 2);
+        let saved_alice = stored
+            .accounts
+            .iter()
+            .find(|a| a.id == alice.id)
+            .unwrap();
+        match &saved_alice.auth_data {
+            crate::types::AuthData::ChatGPT {
+                access_token,
+                refresh_token,
+                ..
+            } => {
+                assert_eq!(access_token, "access-rotated");
+                assert_eq!(refresh_token, "refresh-rotated");
+            }
+            _ => panic!("expected ChatGPT auth data"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_codex_auth_does_not_overwrite_account_with_different_user_tokens() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let _home = crate::auth::test_support::TestHome::new();
+        let jwt = |email: &str| {
+            let payload = serde_json::json!({
+                "email": email,
+                "https://api.openai.com/auth": { "chatgpt_account_id": "shared-team" }
+            });
+            format!(
+                "header.{}.signature",
+                URL_SAFE_NO_PAD.encode(payload.to_string())
+            )
+        };
+
+        let alice = StoredAccount::new_chatgpt(
+            "Alice".into(),
+            Some("alice@example.com".into()),
+            None,
+            None,
+            jwt("alice@example.com"),
+            "access-alice".into(),
+            "refresh-alice".into(),
+            Some("shared-team".into()),
+        );
+        save_accounts(&AccountsStore {
+            active_account_id: Some(alice.id.clone()),
+            accounts: vec![alice.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let auth_path = get_codex_auth_file().unwrap();
+        std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth_path,
+            serde_json::json!({
+                "tokens": {
+                    "id_token": jwt("other@example.com"),
+                    "access_token": "access-other",
+                    "refresh_token": "refresh-other",
+                    "account_id": "shared-team"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        super::clear_codex_auth().await.unwrap();
+
+        assert!(!auth_path.exists());
+        let stored = load_accounts().unwrap();
+        assert_eq!(stored.active_account_id, None);
+        match &stored.accounts[0].auth_data {
+            crate::types::AuthData::ChatGPT { refresh_token, .. } => {
+                assert_eq!(refresh_token, "refresh-alice");
+            }
+            _ => panic!("expected ChatGPT auth data"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn add_account_from_current_imports_live_auth_and_sets_active() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let _home = crate::auth::test_support::TestHome::new();
+
+        // Missing auth.json yields a clear error.
+        let missing_err = super::add_account_from_current("".into())
+            .await
+            .unwrap_err();
+        assert!(missing_err.contains("No active Codex session found"));
+
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "email": "fresh@example.com",
+                "https://api.openai.com/auth": { "chatgpt_account_id": "ws-fresh" }
+            })
+            .to_string(),
+        );
+        let auth_path = get_codex_auth_file().unwrap();
+        std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth_path,
+            serde_json::json!({
+                "tokens": {
+                    "id_token": format!("header.{payload}.sig"),
+                    "access_token": "access-fresh",
+                    "refresh_token": "refresh-fresh",
+                    "account_id": "ws-fresh"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let info = super::add_account_from_current("Fresh Account".into())
+            .await
+            .unwrap();
+        assert_eq!(info.name, "Fresh Account");
+        assert_eq!(info.email.as_deref(), Some("fresh@example.com"));
+        assert!(info.is_active);
+
+        let stored = load_accounts().unwrap();
+        assert_eq!(stored.active_account_id.as_deref(), Some(info.id.as_str()));
+        assert_eq!(stored.accounts.len(), 1);
     }
 }

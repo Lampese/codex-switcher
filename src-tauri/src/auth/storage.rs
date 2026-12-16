@@ -5,10 +5,139 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountsStore, AppSettings, AuthData, AuthDotJson, StoredAccount,
 };
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn token_checksum_matches(stored: &StoredAccount, live: &AuthDotJson) -> bool {
+    match &stored.auth_data {
+        AuthData::ApiKey { key } => {
+            live.tokens.is_none()
+                && !key.is_empty()
+                && live
+                    .openai_api_key
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|k| sha256_hex(k) == sha256_hex(key))
+        }
+        AuthData::ChatGPT {
+            id_token,
+            access_token,
+            refresh_token,
+            account_id,
+        } => {
+            let Some(tokens) = live.tokens.as_ref() else {
+                return false;
+            };
+            if live.openai_api_key.is_some() {
+                return false;
+            }
+            let stored_claims = parse_chatgpt_id_token_claims(id_token);
+            let live_claims = parse_chatgpt_id_token_claims(&tokens.id_token);
+            if let (Some(a), Some(b)) = (stored_claims.email.as_ref(), live_claims.email.as_ref()) {
+                if !a.eq_ignore_ascii_case(b) {
+                    return false;
+                }
+            }
+            let stored_ws = stored_claims.account_id.as_ref().or(account_id.as_ref());
+            let live_ws = live_claims.account_id.as_ref().or(tokens.account_id.as_ref());
+            if let (Some(a), Some(b)) = (stored_ws, live_ws) {
+                if a != b {
+                    return false;
+                }
+            }
+            let rt_match = !refresh_token.is_empty()
+                && !tokens.refresh_token.is_empty()
+                && sha256_hex(refresh_token) == sha256_hex(&tokens.refresh_token);
+            let at_match = !access_token.is_empty()
+                && !tokens.access_token.is_empty()
+                && sha256_hex(access_token) == sha256_hex(&tokens.access_token);
+            let id_match = !id_token.is_empty()
+                && !tokens.id_token.is_empty()
+                && sha256_hex(id_token) == sha256_hex(&tokens.id_token);
+            rt_match || at_match || id_match
+        }
+    }
+}
+
+/// Check whether live `~/.codex/auth.json` belongs to `account`.
+/// Uses SHA-256 token checksum first, falling back to verified workspace + email match
+/// when Codex has rotated live tokens for the same user.
+pub fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
+    match &account.auth_data {
+        AuthData::ApiKey { .. } => token_checksum_matches(account, live),
+        AuthData::ChatGPT {
+            id_token,
+            account_id,
+            ..
+        } => {
+            let Some(tokens) = live.tokens.as_ref() else {
+                return false;
+            };
+            if live.openai_api_key.is_some() {
+                return false;
+            }
+            let stored = parse_chatgpt_id_token_claims(id_token);
+            let current = parse_chatgpt_id_token_claims(&tokens.id_token);
+            let stored_id = stored.account_id.as_ref().or(account_id.as_ref());
+            let current_id = current.account_id.as_ref().or(tokens.account_id.as_ref());
+            if stored_id.is_none() || stored_id != current_id {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (stored.email.as_ref(), current.email.as_ref()) {
+                return a.eq_ignore_ascii_case(b);
+            }
+            token_checksum_matches(account, live)
+        }
+    }
+}
+
+/// Reconcile `accounts.json`'s `active_account_id` against the actual live `~/.codex/auth.json`
+/// using SHA-256 token checksums (with verified email+workspace fallback for rotated tokens).
+///
+/// Clears `active_account_id` to `None` when signed out or signed into an unsaved account.
+pub fn reconcile_active_account_from_live() -> Result<Option<String>> {
+    let mut store = load_accounts()?;
+    if store.accounts.is_empty() {
+        return Ok(store.active_account_id);
+    }
+
+    let live = super::read_current_auth()?;
+    let matched_id = live.as_ref().and_then(|auth| {
+        store
+            .accounts
+            .iter()
+            .find(|a| token_checksum_matches(a, auth))
+            .or_else(|| {
+                store
+                    .accounts
+                    .iter()
+                    .find(|a| live_auth_matches_account(a, auth))
+            })
+            .map(|a| a.id.clone())
+    });
+
+    if store.active_account_id != matched_id {
+        store.active_account_id = matched_id.clone();
+        save_accounts(&store)?;
+    }
+
+    Ok(matched_id)
+}
 
 pub fn sync_active_account_tokens(store: &mut AccountsStore, auth: &AuthDotJson) -> bool {
     let Some(active_id) = store.active_account_id.as_deref() else {
@@ -572,5 +701,39 @@ mod tests {
         };
         assert_eq!(account_id.as_deref(), Some("workspace-a"));
         assert_eq!(refresh_token(&store.accounts[0]), "refresh-a2");
+    }
+
+    #[test]
+    fn reconciles_active_account_by_live_token_checksum_and_clears_when_signed_out() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let acc_a = account("A", "workspace-a", "a1");
+        let acc_b = account("B", "workspace-b", "b1");
+        super::save_accounts(&AccountsStore {
+            accounts: vec![acc_a.clone(), acc_b.clone()],
+            active_account_id: Some(acc_a.id.clone()),
+            ..AccountsStore::default()
+        })
+        .unwrap();
+
+        // Signed out (no auth.json) -> clears stale active_account_id.
+        assert_eq!(super::reconcile_active_account_from_live().unwrap(), None);
+        assert_eq!(super::load_accounts().unwrap().active_account_id, None);
+
+        // Live auth switched externally to B -> reconciles active_account_id to B.
+        crate::auth::switch_to_account(&acc_b).unwrap();
+        assert_eq!(
+            super::reconcile_active_account_from_live().unwrap().as_deref(),
+            Some(acc_b.id.as_str())
+        );
+        assert_eq!(
+            super::load_accounts().unwrap().active_account_id.as_deref(),
+            Some(acc_b.id.as_str())
+        );
+
+        // Live auth belongs to an unsaved account C -> clears active_account_id.
+        let acc_c = account("C", "workspace-c", "c1");
+        crate::auth::switch_to_account(&acc_c).unwrap();
+        assert_eq!(super::reconcile_active_account_from_live().unwrap(), None);
+        assert_eq!(super::load_accounts().unwrap().active_account_id, None);
     }
 }

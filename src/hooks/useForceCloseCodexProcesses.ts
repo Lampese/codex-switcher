@@ -1,13 +1,6 @@
 import { useCallback, useState } from "react";
-import type { CodexProcessInfo } from "../types";
+import type { CodexProcessInfo, KillCodexProcessesResult } from "../types";
 import { invokeBackend } from "../lib/platform";
-
-interface KillCodexProcessesResult {
-  targeted_count: number;
-  killed_pids: number[];
-  failed_pids: number[];
-  reopen_token?: string | null;
-}
 
 interface UseForceCloseCodexProcessesOptions {
   processCount: number;

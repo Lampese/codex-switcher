@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { AccountInfo, CodexProcessInfo, KillCodexProcessesResult } from "../types";
 import {
   describeFileSource,
   isTauriRuntime,
@@ -10,18 +11,42 @@ import {
 interface AddAccountModalProps {
   isOpen: boolean;
   onClose: () => void;
+  processInfo: CodexProcessInfo | null;
   onImportFile: (source: FileSource, name: string) => Promise<void>;
+  onImportCurrent: (name: string) => Promise<AccountInfo>;
+  onClearCodexAuth: () => Promise<void>;
+  onCheckProcesses: () => Promise<CodexProcessInfo | null>;
+  onKillProcesses: (
+    reopenDesktop: boolean,
+    forceClose: boolean
+  ) => Promise<KillCodexProcessesResult>;
+  onReopenClosedDesktop: (token: string) => Promise<void>;
+  onOpenCodexApp: () => Promise<void>;
   onStartOAuth: (name: string) => Promise<{ auth_url: string }>;
   onCompleteOAuth: () => Promise<unknown>;
   onCancelOAuth: () => Promise<void>;
 }
 
-type Tab = "oauth" | "import";
+type Tab = "oauth" | "current" | "fresh" | "import";
+
+const TABS: Array<{ id: Tab; label: string }> = [
+  { id: "oauth", label: "ChatGPT Login" },
+  { id: "current", label: "Current Session" },
+  { id: "fresh", label: "Fresh Sign-In" },
+  { id: "import", label: "Import File" },
+];
 
 export function AddAccountModal({
   isOpen,
   onClose,
+  processInfo,
   onImportFile,
+  onImportCurrent,
+  onClearCodexAuth,
+  onCheckProcesses,
+  onKillProcesses,
+  onReopenClosedDesktop,
+  onOpenCodexApp,
   onStartOAuth,
   onCompleteOAuth,
   onCancelOAuth,
@@ -34,8 +59,21 @@ export function AddAccountModal({
   const [oauthPending, setOauthPending] = useState(false);
   const [authUrl, setAuthUrl] = useState<string>("");
   const [copied, setCopied] = useState<boolean>(false);
+  const [forceClose, setForceClose] = useState(false);
+  const [reopenAfterClear, setReopenAfterClear] = useState(true);
+  const [clearedReady, setClearedReady] = useState(false);
   const isPrimaryDisabled = loading || (activeTab === "oauth" && oauthPending);
   const tauriRuntime = isTauriRuntime();
+  const runningCount = processInfo?.count ?? 0;
+
+  useEffect(() => {
+    if (isOpen && activeTab === "fresh") {
+      void onCheckProcesses();
+    }
+  }, [activeTab, isOpen, onCheckProcesses]);
+
+  const fmtErr = (err: unknown) =>
+    err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err);
 
   const resetForm = () => {
     setName("");
@@ -44,11 +82,15 @@ export function AddAccountModal({
     setLoading(false);
     setOauthPending(false);
     setAuthUrl("");
+    setCopied(false);
+    setForceClose(false);
+    setReopenAfterClear(true);
+    setClearedReady(false);
   };
 
   const handleClose = () => {
     if (oauthPending) {
-      onCancelOAuth();
+      void onCancelOAuth();
     }
     resetForm();
     onClose();
@@ -67,9 +109,65 @@ export function AddAccountModal({
       await onCompleteOAuth();
       handleClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(fmtErr(err));
       setLoading(false);
       setOauthPending(false);
+    }
+  };
+
+  const handleImportCurrent = async () => {
+    try {
+      setLoading(true);
+      setError(null);
+      await onImportCurrent(name.trim());
+      handleClose();
+    } catch (err) {
+      setError(fmtErr(err));
+      setLoading(false);
+    }
+  };
+
+  const handleFreshClear = async () => {
+    try {
+      setLoading(true);
+      setError(null);
+
+      const shouldReopen = reopenAfterClear && tauriRuntime;
+      const latest = await onCheckProcesses();
+      let reopenToken: string | null = null;
+
+      if (latest && !latest.can_switch) {
+        const killResult = await onKillProcesses(shouldReopen, forceClose);
+        reopenToken = killResult.reopen_token ?? null;
+        const after = await onCheckProcesses();
+        if (!after || !after.can_switch) {
+          setError(
+            "Codex is still running. Enable Force close and try again."
+          );
+          return;
+        }
+      }
+
+      await onClearCodexAuth();
+      setClearedReady(true);
+
+      if (shouldReopen) {
+        try {
+          if (reopenToken) {
+            await onReopenClosedDesktop(reopenToken);
+          } else {
+            await onOpenCodexApp();
+          }
+        } catch (reopenErr) {
+          setError(
+            `Local auth was cleared, but opening Codex failed: ${fmtErr(reopenErr)}. Open Codex manually, sign in, then click Save Signed-In Account below.`
+          );
+        }
+      }
+    } catch (err) {
+      setError(fmtErr(err));
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -94,16 +192,53 @@ export function AddAccountModal({
       await onImportFile(fileSource, name.trim());
       handleClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(fmtErr(err));
       setLoading(false);
     }
   };
+
+  const handlePrimaryAction = () => {
+    if (activeTab === "oauth") {
+      void handleOAuthLogin();
+    } else if (activeTab === "current") {
+      void handleImportCurrent();
+    } else if (activeTab === "fresh") {
+      if (clearedReady) {
+        void handleImportCurrent();
+      } else {
+        void handleFreshClear();
+      }
+    } else {
+      void handleImportFile();
+    }
+  };
+
+  const primaryButtonLabel = (() => {
+    if (activeTab === "oauth") {
+      return loading ? "Adding..." : "Generate Login Link";
+    }
+    if (activeTab === "current") {
+      return loading ? "Saving..." : "Save Current Session";
+    }
+    if (activeTab === "fresh") {
+      if (clearedReady) {
+        return loading ? "Saving..." : "Save Signed-In Account";
+      }
+      if (loading) return "Clearing...";
+      const willReopen = reopenAfterClear && tauriRuntime;
+      if (runningCount > 0) {
+        return willReopen ? "Quit, Clear Auth & Reopen Codex" : "Quit & Clear Auth";
+      }
+      return willReopen ? "Clear Auth & Open Codex" : "Clear Local Auth";
+    }
+    return loading ? "Adding..." : "Import";
+  })();
 
   if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-      <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
+      <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-lg mx-4 shadow-xl">
         {/* Header */}
         <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
           <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Add Account</h2>
@@ -117,26 +252,26 @@ export function AddAccountModal({
 
         {/* Tabs */}
         <div className="flex border-b border-gray-100 dark:border-gray-800">
-          {(["oauth", "import"] as Tab[]).map((tab) => (
+          {TABS.map((tab) => (
             <button
-              key={tab}
+              key={tab.id}
               onClick={() => {
-                if (tab === "import" && oauthPending) {
+                if (tab.id !== "oauth" && oauthPending) {
                   void onCancelOAuth().catch((err) => {
                     console.error("Failed to cancel login:", err);
                   });
                   setOauthPending(false);
                   setLoading(false);
                 }
-                setActiveTab(tab);
+                setActiveTab(tab.id);
                 setError(null);
               }}
-              className={`flex-1 px-4 py-3 text-sm font-medium transition-colors ${activeTab === tab
+              className={`flex-1 px-2.5 py-3 text-xs sm:text-sm font-medium whitespace-nowrap transition-colors ${activeTab === tab.id
                   ? "text-gray-900 dark:text-gray-100 border-b-2 border-gray-900 dark:border-gray-100 -mb-px"
                   : "text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300"
                 }`}
             >
-              {tab === "oauth" ? "ChatGPT Login" : "Import File"}
+              {tab.label}
             </button>
           ))}
         </div>
@@ -219,6 +354,90 @@ export function AddAccountModal({
             </div>
           )}
 
+          {activeTab === "current" && (
+            <div className="text-sm text-gray-500 dark:text-gray-400">
+              <p>
+                Saves your currently active Codex login from <code className="text-xs px-1 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300">~/.codex/auth.json</code> into Codex Switcher.
+              </p>
+            </div>
+          )}
+
+          {activeTab === "fresh" && (
+            <div className="space-y-3 text-sm">
+              <p className="text-gray-500 dark:text-gray-400">
+                Deletes only the local <code className="text-xs px-1 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300">~/.codex/auth.json</code> without calling server sign-out, so previously saved tokens remain valid. Any rotated tokens on your active saved account are backed up first.
+              </p>
+
+              {clearedReady ? (
+                <div className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 space-y-2">
+                  <p className="font-medium text-emerald-800 dark:text-emerald-200">
+                    Local Codex auth cleared
+                  </p>
+                  <p className="text-xs text-emerald-700 dark:text-emerald-300">
+                    Sign into your new account inside Codex, then click{" "}
+                    <span className="font-semibold">Save Signed-In Account</span> below to import it.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClearedReady(false);
+                      setError(null);
+                      void onCheckProcesses();
+                    }}
+                    disabled={loading}
+                    className="text-xs font-medium text-emerald-700 dark:text-emerald-300 underline hover:text-emerald-900 dark:hover:text-emerald-100 disabled:opacity-50"
+                  >
+                    Clear Again
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div
+                    className={`p-3 rounded-lg border text-xs ${
+                      runningCount > 0
+                        ? "bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200"
+                        : "bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300"
+                    }`}
+                  >
+                    {runningCount > 0 ? (
+                      <span>
+                        {runningCount} Codex {runningCount === 1 ? "process is" : "processes are"}{" "}
+                        currently running and will be closed before clearing auth.
+                      </span>
+                    ) : (
+                      <span>0 Codex processes currently running.</span>
+                    )}
+                  </div>
+
+                  <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 p-3">
+                    {tauriRuntime && (
+                      <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                        <input
+                          type="checkbox"
+                          checked={reopenAfterClear}
+                          onChange={(e) => setReopenAfterClear(e.target.checked)}
+                          disabled={loading}
+                          className="h-4 w-4 accent-emerald-600"
+                        />
+                        Reopen Codex after clearing
+                      </label>
+                    )}
+                    <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                      <input
+                        type="checkbox"
+                        checked={forceClose}
+                        onChange={(e) => setForceClose(e.target.checked)}
+                        disabled={loading}
+                        className="h-4 w-4 accent-red-600"
+                      />
+                      Force close
+                    </label>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {activeTab === "import" && (
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
@@ -253,20 +472,17 @@ export function AddAccountModal({
         <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
           <button
             onClick={handleClose}
-            className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
+            disabled={loading && activeTab !== "oauth"}
+            className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors disabled:opacity-50"
           >
             Cancel
           </button>
           <button
-            onClick={activeTab === "oauth" ? handleOAuthLogin : handleImportFile}
+            onClick={handlePrimaryAction}
             disabled={isPrimaryDisabled}
             className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
           >
-            {loading
-              ? "Adding..."
-              : activeTab === "oauth"
-                ? "Generate Login Link"
-                : "Import"}
+            {primaryButtonLabel}
           </button>
         </div>
       </div>
