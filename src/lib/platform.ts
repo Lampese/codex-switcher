@@ -59,6 +59,21 @@ export async function pickAuthJsonFile(): Promise<FileSource | null> {
   return pickBrowserFile(".json,application/json");
 }
 
+export async function pickCredentialFile(): Promise<FileSource | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      multiple: false,
+      title: "Select credentials file",
+    });
+
+    if (!selected || Array.isArray(selected)) return null;
+    return selected;
+  }
+
+  return pickBrowserFile("*");
+}
+
 export async function exportFullBackupFile(): Promise<boolean> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");

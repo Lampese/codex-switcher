@@ -6,6 +6,7 @@ pub mod app_menu;
 pub mod auth;
 pub mod auto_warmup;
 pub mod commands;
+pub mod providers;
 #[cfg(desktop)]
 pub mod tray;
 pub mod types;
@@ -18,10 +19,14 @@ use commands::{
     get_account_usage_stats, get_active_account_info, get_dock_display_mode,
     get_masked_account_ids, get_usage, hide_tray_window, import_accounts_full_encrypted_file,
     import_accounts_slim_text, kill_codex_processes, list_accounts,
-    open_codex_recovery_conversation, open_main_window, prepare_codex_session_recovery, quit_app,
-    refresh_account_metadata, refresh_all_accounts_usage, rename_account, report_usage,
-    resume_codex_session_recovery, set_auto_warmup_config, set_dock_display_mode,
-    set_masked_account_ids, start_login, switch_account, warmup_account, warmup_all_accounts,
+    open_codex_recovery_conversation, open_main_window, prepare_codex_session_recovery,
+    provider_check_processes, provider_clear_auth, provider_delete_account, provider_get_usage,
+    provider_import_current, provider_import_file, provider_kill_processes,
+    provider_list_accounts, provider_open_app, provider_rename_account, provider_switch_account,
+    provider_warmup_account, provider_warmup_all_accounts, quit_app, refresh_account_metadata,
+    refresh_all_accounts_usage, rename_account, report_usage, resume_codex_session_recovery,
+    set_auto_warmup_config, set_dock_display_mode, set_masked_account_ids, start_login,
+    switch_account, warmup_account, warmup_all_accounts,
 };
 use tauri::Emitter;
 
@@ -112,6 +117,20 @@ pub fn run() {
             set_dock_display_mode,
             complete_close_behavior,
             ack_close_behavior_prompt,
+            // Multi-provider (Antigravity & Claude)
+            provider_list_accounts,
+            provider_import_current,
+            provider_import_file,
+            provider_switch_account,
+            provider_clear_auth,
+            provider_delete_account,
+            provider_rename_account,
+            provider_get_usage,
+            provider_warmup_account,
+            provider_warmup_all_accounts,
+            provider_check_processes,
+            provider_kill_processes,
+            provider_open_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
