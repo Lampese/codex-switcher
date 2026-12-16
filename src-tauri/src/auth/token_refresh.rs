@@ -6,8 +6,8 @@ use chrono::Utc;
 use tokio::time::{sleep, Duration};
 
 use super::{
-    load_accounts, read_current_auth, save_accounts, switch_to_account, sync_active_account_tokens,
-    update_account_chatgpt_tokens, AUTH_OPERATION_LOCK,
+    live_auth_matches_account, load_accounts, read_current_auth, save_accounts, switch_to_account,
+    sync_active_account_tokens, update_account_chatgpt_tokens, AUTH_OPERATION_LOCK,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountsStore, AuthData, AuthDotJson, StoredAccount,
@@ -133,9 +133,15 @@ async fn refresh_chatgpt_tokens_locked(account: &StoredAccount) -> Result<Stored
         return Err(error);
     }
 
-    // Re-read active state after the network request before touching auth.json.
+    // Only update live auth.json if this account is still active AND the live auth.json
+    // on disk actually belongs to this account (checksum/identity verified). Never overwrite
+    // live auth if the user signed out or switched accounts externally.
     let is_active = load_accounts()?.active_account_id.as_deref() == Some(account.id.as_str());
-    if is_active {
+    let live_matches_current = read_current_auth()
+        .ok()
+        .flatten()
+        .is_some_and(|live| live_auth_matches_account(&current, &live));
+    if is_active && live_matches_current {
         if let Err(err) = switch_to_account(&updated) {
             println!("[Auth] Failed to sync active auth.json after token refresh: {err}");
         }

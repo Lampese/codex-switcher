@@ -140,6 +140,24 @@ export function useAccounts() {
     [maxConcurrentUsageRequests, runWithConcurrency]
   );
 
+  const syncAccountsSilently = useCallback(async () => {
+    try {
+      const accountList = await invokeBackend<AccountInfo[]>("list_accounts");
+      setAccounts((prev) => {
+        const usageMap = new Map(
+          prev.map((a) => [a.id, { usage: a.usage, usageLoading: a.usageLoading }])
+        );
+        return accountList.map((a) => ({
+          ...a,
+          usage: usageMap.get(a.id)?.usage,
+          usageLoading: usageMap.get(a.id)?.usageLoading,
+        }));
+      });
+    } catch {
+      // Best-effort active checksum sync during refresh
+    }
+  }, []);
+
   const refreshUsage = useCallback(
     async (
       accountList?: AccountInfo[] | AccountWithUsage[],
@@ -202,7 +220,7 @@ export function useAccounts() {
         );
 
         reportUsageToTray(Array.from(usageResults.values()));
-        await metadataPromise;
+        await Promise.all([metadataPromise, syncAccountsSilently()]);
       } catch (err) {
         console.error("Failed to refresh usage:", err);
         throw err;
@@ -214,6 +232,7 @@ export function useAccounts() {
       refreshMetadata,
       reportUsageToTray,
       runWithConcurrency,
+      syncAccountsSilently,
     ]
   );
 
@@ -239,7 +258,7 @@ export function useAccounts() {
         )
       );
       reportUsageToTray([usage]);
-      await metadataPromise;
+      await Promise.all([metadataPromise, syncAccountsSilently()]);
       return usage;
     } catch (err) {
       console.error("Failed to refresh single usage:", err);
@@ -255,9 +274,10 @@ export function useAccounts() {
             : a
         )
       );
+      void syncAccountsSilently();
       throw err;
     }
-  }, [buildUsageError, refreshMetadata, reportUsageToTray]);
+  }, [buildUsageError, refreshMetadata, reportUsageToTray, syncAccountsSilently]);
 
   const warmupAccount = useCallback(async (accountId: string) => {
     try {
@@ -335,6 +355,21 @@ export function useAccounts() {
     },
     [loadAccounts, refreshUsage]
   );
+
+  const importCurrentAccount = useCallback(
+    async (name: string) => {
+      const account = await invokeBackend<AccountInfo>("add_account_from_current", { name });
+      await loadAccounts(true);
+      void refreshSingleUsage(account.id, { refreshMetadata: true }).catch(() => {});
+      return account;
+    },
+    [loadAccounts, refreshSingleUsage]
+  );
+
+  const clearCodexAuth = useCallback(async () => {
+    await invokeBackend("clear_codex_auth");
+    await loadAccounts(true);
+  }, [loadAccounts]);
 
   const startOAuthLogin = useCallback(async (accountName: string) => {
     try {
@@ -488,6 +523,8 @@ export function useAccounts() {
     deleteAccount,
     renameAccount,
     importFromFile,
+    importCurrentAccount,
+    clearCodexAuth,
     exportAccountsSlimText,
     importAccountsSlimText,
     exportAccountsFullEncryptedFile,

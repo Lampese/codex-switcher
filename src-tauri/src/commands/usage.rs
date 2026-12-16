@@ -5,7 +5,8 @@ use crate::api::usage::{
     warmup_account as send_warmup, ChatGptAccountMetadata,
 };
 use crate::auth::{
-    ensure_chatgpt_tokens_fresh, get_account, load_accounts, update_account_metadata,
+    ensure_chatgpt_tokens_fresh, get_account, load_accounts, reconcile_active_account_from_live,
+    update_account_metadata,
 };
 use crate::types::{AccountInfo, AuthData, UsageInfo, WarmupSummary};
 use futures::{stream, StreamExt};
@@ -33,6 +34,7 @@ pub(crate) fn apply_cached_account_metadata(account: &mut AccountInfo) {
 
 /// Fetch usage info for a specific account (shared by the Tauri command and web mode).
 pub async fn fetch_usage(account_id: &str) -> Result<UsageInfo, String> {
+    let _ = reconcile_active_account_from_live();
     let account = get_account(account_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Account not found: {account_id}"))?;
@@ -106,6 +108,7 @@ pub async fn refresh_account_metadata(account_id: String) -> Result<AccountInfo,
 /// Refresh usage info for all accounts
 #[tauri::command]
 pub async fn refresh_all_accounts_usage() -> Result<Vec<UsageInfo>, String> {
+    let _ = reconcile_active_account_from_live();
     let store = load_accounts().map_err(|e| e.to_string())?;
     Ok(refresh_all_usage(&store.accounts).await)
 }

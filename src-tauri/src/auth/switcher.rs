@@ -127,6 +127,31 @@ pub fn import_from_auth_json_contents(
     }
 }
 
+/// Read the raw contents of the current auth.json file, returning a clear error if missing.
+pub fn read_current_auth_contents() -> Result<String> {
+    let path = get_codex_auth_file()?;
+    if !path.exists() {
+        anyhow::bail!(
+            "No active Codex session found ({} does not exist). Sign in to Codex first.",
+            path.display()
+        );
+    }
+
+    fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read auth.json: {}", path.display()))
+}
+
+/// Delete the local ~/.codex/auth.json file if it exists without contacting any server.
+pub fn clear_current_auth() -> Result<()> {
+    let path = get_codex_auth_file()?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err)
+            .with_context(|| format!("Failed to remove auth.json: {}", path.display())),
+    }
+}
+
 /// Read the current auth.json file if it exists
 pub fn read_current_auth() -> Result<Option<AuthDotJson>> {
     let path = get_codex_auth_file()?;

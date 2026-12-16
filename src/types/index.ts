@@ -111,6 +111,13 @@ export interface CodexProcessInfo {
   pids: number[];
 }
 
+export interface KillCodexProcessesResult {
+  targeted_count: number;
+  killed_pids: number[];
+  failed_pids: number[];
+  reopen_token?: string | null;
+}
+
 export interface WarmupSummary {
   total_accounts: number;
   warmed_accounts: number;

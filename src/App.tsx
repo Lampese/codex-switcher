@@ -8,7 +8,7 @@ import { finishForceClose, type DesktopReopenPreference } from "./lib/desktopReo
 import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
-import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
+import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, KillCodexProcessesResult, UsageInfo } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -194,6 +194,8 @@ function App() {
     deleteAccount,
     renameAccount,
     importFromFile,
+    importCurrentAccount,
+    clearCodexAuth,
     exportAccountsSlimText,
     importAccountsSlimText,
     startOAuthLogin,
@@ -1366,6 +1368,33 @@ function App() {
     }
   };
 
+  const handleKillCodexForFresh = useCallback(
+    async (reopenDesktop: boolean, forceClose: boolean) => {
+      return invokeBackend<KillCodexProcessesResult>("kill_codex_processes", {
+        reopenDesktop,
+        forceClose,
+      });
+    },
+    []
+  );
+
+  const handleReopenClosedCodexDesktop = useCallback(
+    async (token: string) => {
+      await invokeBackend("reopen_closed_codex_desktop", { token });
+      setTimeout(() => {
+        void checkProcesses();
+      }, 1500);
+    },
+    [checkProcesses]
+  );
+
+  const handleOpenCodexForFresh = useCallback(async () => {
+    await invokeBackend("open_codex_app");
+    setTimeout(() => {
+      void checkProcesses();
+    }, 1500);
+  }, [checkProcesses]);
+
   const activeAccount = accounts.find((a) => a.is_active);
   const otherAccounts = accounts.filter((a) => !a.is_active);
   const hasRunningProcesses = processInfo && processInfo.count > 0;
@@ -2316,7 +2345,14 @@ function App() {
       <AddAccountModal
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
+        processInfo={processInfo}
         onImportFile={importFromFile}
+        onImportCurrent={importCurrentAccount}
+        onClearCodexAuth={clearCodexAuth}
+        onCheckProcesses={checkProcesses}
+        onKillProcesses={handleKillCodexForFresh}
+        onReopenClosedDesktop={handleReopenClosedCodexDesktop}
+        onOpenCodexApp={handleOpenCodexForFresh}
         onStartOAuth={startOAuthLogin}
         onCompleteOAuth={completeOAuthLogin}
         onCancelOAuth={cancelOAuthLogin}
