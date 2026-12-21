@@ -23,6 +23,27 @@ pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
     desktops.iter().map(|desktop| desktop.pid).collect()
 }
 
+pub(super) fn ensure_all_roots_supported(
+    pids: &[u32],
+    desktops: &[CapturedDesktop],
+) -> Result<(), String> {
+    let supported: std::collections::HashSet<u32> =
+        desktops.iter().map(|desktop| desktop.pid).collect();
+    if pids.iter().all(|pid| supported.contains(pid)) {
+        Ok(())
+    } else {
+        Err("Running Codex processes include sessions that cannot be reopened automatically".into())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_captured_desktop(pid: u32) -> CapturedDesktop {
+    CapturedDesktop {
+        pid,
+        target: DesktopTarget::MacBundle(format!("/Applications/Codex-{pid}.app")),
+    }
+}
+
 struct ReopenTicket {
     token: String,
     created_at: Instant,
@@ -35,16 +56,18 @@ static PENDING_REOPEN: Mutex<Option<ReopenTicket>> = Mutex::new(None);
 pub struct CodexReopenInfo {
     supported: bool,
     desktop_count: usize,
+    active_count: usize,
 }
 
 #[tauri::command]
 pub async fn get_codex_reopen_info() -> Result<CodexReopenInfo, String> {
     tokio::task::spawn_blocking(|| {
-        let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+        let pids = super::find_codex_sessions()?;
         let desktops = capture_desktops(&pids)?;
         Ok(CodexReopenInfo {
             supported: cfg!(any(target_os = "macos", windows)),
             desktop_count: desktops.len(),
+            active_count: pids.len(),
         })
     })
     .await
@@ -91,11 +114,7 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
                     windows_app_id(process.process_id, &path).map(DesktopTarget::WindowsAppId)
                 } else {
                     let executable = std::path::Path::new(&path);
-                    let has_desktop_resources = executable.parent().is_some_and(|parent| {
-                        parent.join("resources/app.asar").is_file()
-                            || parent.join("resources/app").is_dir()
-                    });
-                    (executable.is_file() && has_desktop_resources)
+                    (executable.is_file() && has_desktop_resources(executable))
                         .then_some(DesktopTarget::WindowsExecutable(path))
                 };
                 if let Some(target) = target {
@@ -111,6 +130,13 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (pids, &mut desktops);
     Ok(desktops)
+}
+
+#[cfg(windows)]
+pub(super) fn has_desktop_resources(executable: &std::path::Path) -> bool {
+    executable.parent().is_some_and(|parent| {
+        parent.join("resources/app.asar").is_file() || parent.join("resources/app").is_dir()
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -262,6 +288,9 @@ fn take_targets(
 
 #[tauri::command]
 pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
+    // A tray switch may still be refreshing tokens. Let it finish first, or make
+    // it see the running desktop, so auth never changes while Codex starts.
+    let _auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
     tokio::task::spawn_blocking(move || {
         let targets = take_targets(
             &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
@@ -350,6 +379,18 @@ fn launch_desktop(target: &DesktopTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reopening_waits_for_an_account_switch_in_progress() {
+        let tray_switch = crate::auth::AUTH_OPERATION_LOCK.lock().await;
+        let mut reopen = std::pin::pin!(reopen_closed_codex_desktop("unknown".into()));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut reopen)
+            .await
+            .is_err());
+        drop(tray_switch);
+        // The unknown token is refused, so no real desktop is ever launched.
+        assert!(reopen.await.unwrap_err().contains("expired"));
+    }
 
     #[test]
     fn launch_confirmation_requires_the_exact_desktop_and_handles_detection_failure() {
