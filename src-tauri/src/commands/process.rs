@@ -361,16 +361,21 @@ pub(crate) fn recovery_process_targets() -> Result<Vec<u32>, String> {
 #[cfg(windows)]
 pub(super) fn recovery_process_targets() -> Result<HashSet<u32>, String> {
     let processes = read_windows_codex_processes().map_err(|error| error.to_string())?;
-    let (roots, _) = classify_windows_codex_processes(&processes);
+    Ok(select_windows_recovery_targets(&processes))
+}
+
+#[cfg(any(windows, test))]
+fn select_windows_recovery_targets(processes: &[WindowsCodexProcess]) -> HashSet<u32> {
+    let (roots, _) = classify_windows_codex_processes(processes);
     let mut targets: HashSet<_> = roots.iter().copied().collect();
     for root_pid in roots {
         // Closing the Desktop root also stops its app-server descendants.
-        windows_has_descendant_matching(root_pid, &processes, |child| {
+        windows_has_descendant_matching(root_pid, processes, |child| {
             targets.insert(child.process_id);
             false
         });
     }
-    Ok(targets)
+    targets
 }
 
 #[cfg(windows)]
@@ -1357,6 +1362,27 @@ mod tests {
         ];
 
         assert_eq!(classify_windows_codex_processes(&processes), (vec![], 2));
+    }
+
+    #[test]
+    fn windows_recovery_targets_only_the_desktop_tree() {
+        let app = r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0_x64__2p2nqsd0c76g0\app";
+        let desktop_path = format!(r"{app}\ChatGPT.exe");
+        let server_path = format!(r"{app}\resources\codex.exe");
+        let server_command = format!(r#""{server_path}" app-server"#);
+        let cli_path = r"C:\npm\codex.exe";
+        let ide_path = r"C:\Users\test\.vscode\extensions\openai.chatgpt-1\bin\codex.exe";
+        let ide_command = format!(r#""{ide_path}" app-server"#);
+        let processes = [
+            windows_process("ChatGPT.exe", 100, 1, &desktop_path, &desktop_path, "Codex"),
+            windows_process("codex.exe", 101, 100, &server_path, &server_command, ""),
+            windows_process("codex.exe", 200, 2, cli_path, "codex.exe resume", ""),
+            windows_process("codex.exe", 300, 3, ide_path, &ide_command, ""),
+        ];
+        assert_eq!(
+            super::select_windows_recovery_targets(&processes),
+            std::collections::HashSet::from([100, 101])
+        );
     }
 
     #[test]

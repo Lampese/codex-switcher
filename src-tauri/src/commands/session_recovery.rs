@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -569,7 +569,29 @@ fn recent_modified(path: &Path, now: &SystemTime) -> Option<SystemTime> {
     let modified = fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .ok()?;
-    (now.duration_since(modified).ok()?.as_secs() <= ACTIVE_WINDOW_SECS).then_some(modified)
+    let recent = |time: &SystemTime| matches!(now.duration_since(*time), Ok(age) if age.as_secs() <= ACTIVE_WINDOW_SECS);
+    if recent(&modified) {
+        return Some(modified);
+    }
+    // Windows may keep the old modified time until Codex closes a resumed chat's log.
+    last_event_time(path)
+        .map(|time| time.min(*now))
+        .filter(recent)
+}
+
+fn last_event_time(path: &Path) -> Option<SystemTime> {
+    // shortcut: a final record over 64 KB is not seen; read further back if that matters.
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    tail.rsplit(|byte| *byte == b'\n').find_map(|line| {
+        let value: Value = serde_json::from_slice(line).ok()?;
+        let time = chrono::DateTime::parse_from_rfc3339(value["timestamp"].as_str()?).ok()?;
+        Some(time.into())
+    })
 }
 
 fn session_id(path: &Path) -> Option<String> {
@@ -689,6 +711,44 @@ mod tests {
         });
         assert!(candidates.is_empty());
         assert_eq!(checked, ["newest", "middle", "older"]);
+    }
+
+    #[test]
+    fn resumed_chats_with_an_old_modified_time_are_still_checked() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let root = crate::auth::get_codex_home().unwrap().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+        for (name, last_event) in [
+            ("resumed", std::time::SystemTime::now()),
+            ("finished", two_days_ago),
+        ] {
+            let path = root.join(format!("{name}.jsonl"));
+            let metadata = json!({"type":"session_meta", "payload":{"id":uuid::Uuid::new_v4()}});
+            let time = chrono::DateTime::<chrono::Utc>::from(last_event).to_rfc3339();
+            let started =
+                json!({"timestamp":time, "type":"event_msg", "payload":{"type":"task_started"}});
+            let padding = "x".repeat(70 * 1024);
+            // The last record is still being written.
+            std::fs::write(
+                &path,
+                format!("{metadata}\n{padding}\n{started}\n{{\"timestamp\":"),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(two_days_ago)
+                .unwrap();
+        }
+        let mut checked = Vec::new();
+        super::scan_session_dir(&root, |path| {
+            checked.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
+            None
+        });
+        assert_eq!(checked, ["resumed"]);
     }
 
     #[cfg(windows)]
