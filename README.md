@@ -195,12 +195,21 @@ confirmation dialog, even when manual reopening is disabled, and preserves
 conversation recovery when **Auto-resume interrupted conversations after switching**
 is enabled. Closing is graceful unless **Force close** was explicitly selected in
 Settings. Unsaved work may be lost. If Codex is already closed, only the account
-changes. If any non-desktop session (such as a terminal CLI session) is also
-running, automatic switching pauses and leaves all running processes alone.
+changes. If a terminal CLI session is also running, automatic switching pauses and
+leaves all running processes alone. If switching fails after Codex closes,
+Switcher tries to reopen the desktop and shows the error.
+
+Automatic switching also waits while Codex is signed in to a different account than
+the active one in Switcher, so a login made elsewhere is never overwritten.
+
+Codex extensions in VS Code and Antigravity do not pause automatic switching. As
+with a manual switch, their background Codex process is stopped after the switch so
+it does not keep using the old account; a response in progress there is interrupted.
 
 The main window shows monitoring, no-capacity, success, and failure status, with a
 **Turn off auto-switch** button. A five-minute cooldown follows each switch or
-error; overlapping checks and manual main-window switches are suppressed. Turning
+error. Manual switching stays available during quota checks and is blocked only while
+an automatic switch is in progress. Turning
 off cancels checks before closing starts; an already-started close/switch/reopen
 sequence finishes. Quota requests time out after 15 seconds. Keep Switcher running;
 quitting stops monitoring. On macOS 14+, background suspension is disabled for the

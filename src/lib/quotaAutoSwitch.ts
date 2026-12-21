@@ -32,8 +32,8 @@ interface AutoSwitchDependencies {
 
 export async function checkQuotaAutoSwitch({ invoke, cancelled, switchAccount }: AutoSwitchDependencies): Promise<{ message: string; switched: boolean }> {
   const result = (message: string, switched = false) => ({ message, switched });
-  const active = await invoke<AccountInfo | null>("get_active_account_info");
-  if (!active || active.auth_mode === "api_key") return result("Waiting for an active ChatGPT account.");
+  const active = await invoke<AccountInfo | null>("get_live_active_account_info");
+  if (!active || active.auth_mode === "api_key") return result("Waiting for Codex to be signed in to the active ChatGPT account.");
   const usage = await invoke<UsageInfo>("get_usage", { accountId: active.id });
   const state = quotaState(usage);
   if (state !== "exhausted") return result(state === "available" ? "Monitoring quota. The active account still has capacity." : "Could not confirm the active account’s quota. No switch made.");
@@ -49,26 +49,13 @@ export async function checkQuotaAutoSwitch({ invoke, cancelled, switchAccount }:
     catch { continue; }
     if (quotaState(candidateUsage) !== "available") continue;
     // Recheck the source after candidate requests, which can take several seconds.
-    const current = await invoke<AccountInfo | null>("get_active_account_info");
+    const current = await invoke<AccountInfo | null>("get_live_active_account_info");
     if (current?.id !== active.id) return result("The active account changed. No automatic switch made.");
     if (quotaState(await invoke<UsageInfo>("get_usage", { accountId: active.id })) !== "exhausted") return result("The active account’s quota changed. No switch needed.");
-    const processes = await invoke<CodexProcessInfo>("check_codex_processes");
-    let reopen = !processes.can_switch;
-    if (reopen) {
-      const desktop = await invoke<{ supported: boolean; desktop_count: number; active_count?: number }>("get_codex_reopen_info");
-      if (desktop.active_count === 0) {
-        reopen = false;
-      } else {
-        const activeRoots = desktop.active_count ?? processes.count;
-        if (
-          !desktop.supported ||
-          desktop.desktop_count < 1 ||
-          typeof activeRoots !== "number" ||
-          desktop.desktop_count !== activeRoots
-        ) {
-          return result("Auto-switch paused: running Codex processes cannot be reopened automatically.");
-        }
-      }
+    const desktop = await invoke<{ supported: boolean; desktop_count: number; active_count: number }>("get_codex_reopen_info");
+    const reopen = desktop.active_count !== 0;
+    if (reopen && (!desktop.supported || desktop.desktop_count !== desktop.active_count)) {
+      return result("Auto-switch paused: running Codex processes cannot be reopened automatically.");
     }
     if (cancelled()) return result("Auto-switch check cancelled.");
     await switchAccount(candidate, active.id, reopen);
@@ -111,16 +98,20 @@ export async function runAutomaticDesktopSwitch(options: {
   } = options;
   let preparedRecoveryCount = 0;
   let reopened = false;
+  // Set while Codex is closed and nothing has tried to reopen it yet.
+  let pendingReopenToken: string | null = null;
   try {
-    const current = await invoke<AccountInfo | null>("get_active_account_info");
+    const current = await invoke<AccountInfo | null>("get_live_active_account_info");
     if (current?.id !== sourceId) throw new Error("The active account changed before closing Codex");
     if (!isAutoSwitchEnabled()) throw new Error("Auto-switch was turned off before closing Codex");
     if (autoResumeSessions) {
       preparedRecoveryCount = await invoke<number>("prepare_codex_session_recovery");
+      if (!isAutoSwitchEnabled()) throw new Error("Auto-switch was turned off before closing Codex");
     }
     const result = await closeProcesses(true, forceClose, true);
+    pendingReopenToken = result?.reopenToken ?? null;
     if (!result?.processInfo?.can_switch) {
-      throw new Error("Could not close Codex; no account switch was made");
+      throw new Error("Could not confirm that Codex closed; no account switch was made");
     }
     if (!result.reopenToken) {
       throw new Error("Codex closed, but no desktop reopen token was captured; no account switch was made");
@@ -128,12 +119,13 @@ export async function runAutomaticDesktopSwitch(options: {
     await finishForceClose(
       { canSwitch: true, reopenToken: result.reopenToken },
       async () => {
-        const activeBeforeSwitch = await invoke<AccountInfo | null>("get_active_account_info");
+        const activeBeforeSwitch = await invoke<AccountInfo | null>("get_live_active_account_info");
         if (activeBeforeSwitch?.id !== sourceId) throw new Error("The active account changed before switching");
         await switchAccount(accountId, sourceId);
         showToast(`Switched account after ${forceClose ? "force closing" : "closing"} Codex.`);
       },
       async (token) => {
+        pendingReopenToken = null;
         try {
           await invoke("reopen_closed_codex_desktop", { token });
           reopened = true;
@@ -143,6 +135,12 @@ export async function runAutomaticDesktopSwitch(options: {
         }
       },
     );
+    // A tray switch can land before the desktop is back: keep that choice, but
+    // do not continue conversations on an account whose quota was not checked.
+    if (preparedRecoveryCount > 0 && reopened) {
+      const current = await invoke<AccountInfo | null>("get_live_active_account_info");
+      if (current?.id !== accountId) throw new Error("The active account changed; interrupted conversations were not resumed");
+    }
     const recoveryCount = preparedRecoveryCount;
     preparedRecoveryCount = 0;
     await finishSessionRecovery({
@@ -160,7 +158,15 @@ export async function runAutomaticDesktopSwitch(options: {
     if (preparedRecoveryCount > 0) {
       await invoke("cancel_codex_session_recovery").catch(() => undefined);
     }
-    showToast(`Switch failed after closing Codex: ${formatError(err)}`, true);
-    throw err;
+    let message = formatError(err);
+    // Nobody may be at the computer, so do not leave Codex closed.
+    if (pendingReopenToken) {
+      message += await invoke("reopen_closed_codex_desktop", { token: pendingReopenToken }).then(
+        () => ". Codex desktop was reopened",
+        (reopenErr) => `. Codex desktop could not be reopened: ${formatError(reopenErr)}`,
+      );
+    }
+    showToast(`Auto-switch paused: ${message}`, true);
+    throw new Error(message);
   }
 }

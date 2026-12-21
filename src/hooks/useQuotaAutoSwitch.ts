@@ -11,9 +11,18 @@ export function useQuotaAutoSwitch(options: {
   const latest = useRef(options);
   latest.current = options;
   const inFlight = useRef(false);
+  // Manual switching stays available during quota checks; only the switch itself blocks it.
+  const switching = useRef(false);
+  const cancelRequested = useRef(false);
   const nextAttempt = useRef(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Monitoring quota while Codex Switcher is running.");
+
+  // Synchronous: a manual choice must win before React re-renders `blocked`.
+  const cancelCheck = () => {
+    cancelRequested.current = true;
+    nextAttempt.current = Math.max(nextAttempt.current, Date.now() + AUTO_SWITCH_INTERVAL_MS);
+  };
 
   useEffect(() => {
     if (!options.enabled || !isTauriRuntime()) return;
@@ -21,7 +30,7 @@ export function useQuotaAutoSwitch(options: {
     const check = async () => {
       if (disposed || !latest.current.enabled || inFlight.current || latest.current.blocked() || Date.now() < nextAttempt.current) return;
       inFlight.current = true;
-      setBusy(true);
+      cancelRequested.current = false;
       setStatus("Checking account quota…");
       try {
         const result = await checkQuotaAutoSwitch({
@@ -35,8 +44,10 @@ export function useQuotaAutoSwitch(options: {
               ]);
             } finally { if (timer) clearTimeout(timer); }
           },
-          cancelled: () => disposed || !latest.current.enabled || latest.current.blocked(),
+          cancelled: () => cancelRequested.current || disposed || !latest.current.enabled || latest.current.blocked(),
           switchAccount: async (...args) => {
+            switching.current = true;
+            setBusy(true);
             setStatus("Quota exhausted. Switching accounts…");
             await latest.current.switchAccount(...args);
           },
@@ -48,6 +59,7 @@ export function useQuotaAutoSwitch(options: {
         nextAttempt.current = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
       } finally {
         inFlight.current = false;
+        switching.current = false;
         setBusy(false);
       }
     };
@@ -56,5 +68,5 @@ export function useQuotaAutoSwitch(options: {
     return () => { disposed = true; window.clearInterval(timer); };
   }, [options.enabled]);
 
-  return { busy, inFlight, status };
+  return { busy, switching, cancelCheck, status };
 }

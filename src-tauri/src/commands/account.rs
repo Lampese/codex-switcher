@@ -100,6 +100,20 @@ pub async fn get_active_account_info() -> Result<Option<AccountInfo>, String> {
     }
 }
 
+/// The active account, only while Codex is really signed in to it. Automatic
+/// switching must not act on a saved account that is not the live login.
+#[tauri::command]
+pub async fn get_live_active_account_info() -> Result<Option<AccountInfo>, String> {
+    let live = read_current_auth().map_err(|e| e.to_string())?;
+    let active = get_active_account().map_err(|e| e.to_string())?;
+    match (active, live) {
+        (Some(active), Some(live)) if live_auth_matches_account(&active, &live) => {
+            Ok(Some(AccountInfo::from_stored(&active, Some(&active.id))))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Add an account from an auth.json file
 #[tauri::command]
 pub async fn add_account_from_file(path: String, name: String) -> Result<AccountInfo, String> {
@@ -203,6 +217,22 @@ async fn switch_account_checked(
     // token refresh or last-used update is needed when it already matches.
     let already_active = store.active_account_id.as_deref() == Some(account_id);
     let live_auth = read_current_auth().map_err(|e| e.to_string())?;
+    if let Some(source_id) = expected_active_id {
+        let source = store
+            .accounts
+            .iter()
+            .find(|account| account.id == source_id);
+        let signed_in = source
+            .zip(live_auth.as_ref())
+            .is_some_and(|(source, live)| live_auth_matches_account(source, live));
+        if !signed_in {
+            return Err(
+                "Codex is signed in to a different account; automatic switch cancelled".into(),
+            );
+        }
+        #[cfg(not(test))]
+        super::process::ensure_no_codex_sessions()?;
+    }
     if already_active {
         if let Some(auth) = live_auth.as_ref() {
             if live_auth_matches_account(&store.accounts[target_index], auth) {
@@ -822,8 +852,8 @@ pub async fn set_masked_account_ids(ids: Vec<String>) -> Result<(), String> {
 #[cfg(test)]
 mod active_account_repair_tests {
     use super::{
-        live_auth_matches_account, switch_account_by_id, switch_account_if_current,
-        AUTH_OPERATION_LOCK,
+        get_live_active_account_info, live_auth_matches_account, switch_account_by_id,
+        switch_account_if_current, AUTH_OPERATION_LOCK,
     };
     use crate::auth::{get_codex_auth_file, load_accounts, read_current_auth, save_accounts};
     use crate::types::{AccountsStore, StoredAccount};
@@ -976,6 +1006,47 @@ mod active_account_repair_tests {
 
         let live = read_current_auth().unwrap().unwrap();
         assert_eq!(live.openai_api_key.as_deref(), Some("sk-current"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn automatic_switch_requires_the_source_to_be_the_live_login() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let source = StoredAccount::new_api_key("Source".into(), "sk-source".into());
+        let target = StoredAccount::new_api_key("Target".into(), "sk-target".into());
+        save_accounts(&AccountsStore {
+            active_account_id: Some(source.id.clone()),
+            accounts: vec![source.clone(), target.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        let path = get_codex_auth_file().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Missing auth, then a login made outside Switcher: never overwritten.
+        assert!(get_live_active_account_info().await.unwrap().is_none());
+        assert!(
+            switch_account_if_current(target.id.clone(), source.id.clone())
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        let other = r#"{"OPENAI_API_KEY":"sk-other"}"#;
+        std::fs::write(&path, other).unwrap();
+        assert!(get_live_active_account_info().await.unwrap().is_none());
+        assert!(
+            switch_account_if_current(target.id.clone(), source.id.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+
+        std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-source"}"#).unwrap();
+        let live = get_live_active_account_info().await.unwrap().unwrap();
+        assert_eq!(live.id, source.id);
+        switch_account_if_current(target.id.clone(), source.id)
+            .await
+            .unwrap();
+        assert_eq!(load_accounts().unwrap().active_account_id, Some(target.id));
     }
 
     #[tokio::test(flavor = "current_thread")]

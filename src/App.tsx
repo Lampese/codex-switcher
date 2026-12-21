@@ -589,7 +589,8 @@ function App() {
   }, []);
 
   const handleSwitch = async (accountId: string) => {
-    if (autoSwitcher.inFlight.current || forceCloseInFlightRef.current) return;
+    if (autoSwitcher.switching.current || forceCloseInFlightRef.current) return;
+    autoSwitcher.cancelCheck();
     try {
       setSwitchingId(accountId);
       const latestProcessInfo = await checkProcesses();
@@ -722,7 +723,11 @@ function App() {
       unlisten = await listen<SwitchAccountBlockedPayload>(
         SWITCH_ACCOUNT_BLOCKED_EVENT,
         async (event) => {
-          if (forceCloseInFlightRef.current || autoSwitcher.inFlight.current) return;
+          if (forceCloseInFlightRef.current || autoSwitcher.switching.current) {
+            showWarmupToast("An account switch is already in progress. Try again when it finishes.", true);
+            return;
+          }
+          autoSwitcher.cancelCheck();
           const latestProcessInfo = await checkProcesses();
           const accountId = event.payload?.accountId;
 
@@ -919,7 +924,7 @@ function App() {
       } else {
         setSwitchingId(target.id);
         try {
-          const current = await invokeBackend<AccountInfo | null>("get_active_account_info");
+          const current = await invokeBackend<AccountInfo | null>("get_live_active_account_info");
           if (current?.id !== sourceId) throw new Error("The active account changed before switching");
           if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
           await switchAccount(target.id, sourceId);
