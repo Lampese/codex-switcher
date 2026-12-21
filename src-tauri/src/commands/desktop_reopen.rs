@@ -23,6 +23,27 @@ pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
     desktops.iter().map(|desktop| desktop.pid).collect()
 }
 
+pub(super) fn ensure_all_roots_supported(
+    pids: &[u32],
+    desktops: &[CapturedDesktop],
+) -> Result<(), String> {
+    let supported: std::collections::HashSet<u32> =
+        desktops.iter().map(|desktop| desktop.pid).collect();
+    if pids.iter().all(|pid| supported.contains(pid)) {
+        Ok(())
+    } else {
+        Err("Running Codex processes include sessions that cannot be reopened automatically".into())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_captured_desktop(pid: u32) -> CapturedDesktop {
+    CapturedDesktop {
+        pid,
+        target: DesktopTarget::MacBundle(format!("/Applications/Codex-{pid}.app")),
+    }
+}
+
 struct ReopenTicket {
     token: String,
     created_at: Instant,
@@ -35,16 +56,18 @@ static PENDING_REOPEN: Mutex<Option<ReopenTicket>> = Mutex::new(None);
 pub struct CodexReopenInfo {
     supported: bool,
     desktop_count: usize,
+    active_count: usize,
 }
 
 #[tauri::command]
 pub async fn get_codex_reopen_info() -> Result<CodexReopenInfo, String> {
     tokio::task::spawn_blocking(|| {
-        let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+        let pids = super::find_codex_sessions()?;
         let desktops = capture_desktops(&pids)?;
         Ok(CodexReopenInfo {
             supported: cfg!(any(target_os = "macos", windows)),
             desktop_count: desktops.len(),
+            active_count: pids.len(),
         })
     })
     .await
@@ -88,14 +111,10 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
                 let target = if path.to_ascii_lowercase().contains("\\windowsapps\\") {
                     // Packaged apps require their exact registered identity, not
                     // whichever Codex happens to be first in the Start menu.
-                    windows_app_id(&path).map(DesktopTarget::WindowsAppId)
+                    windows_app_id(process.process_id, &path).map(DesktopTarget::WindowsAppId)
                 } else {
                     let executable = std::path::Path::new(&path);
-                    let has_desktop_resources = executable.parent().is_some_and(|parent| {
-                        parent.join("resources/app.asar").is_file()
-                            || parent.join("resources/app").is_dir()
-                    });
-                    (executable.is_file() && has_desktop_resources)
+                    (executable.is_file() && has_desktop_resources(executable))
                         .then_some(DesktopTarget::WindowsExecutable(path))
                 };
                 if let Some(target) = target {
@@ -111,6 +130,13 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (pids, &mut desktops);
     Ok(desktops)
+}
+
+#[cfg(windows)]
+pub(super) fn has_desktop_resources(executable: &std::path::Path) -> bool {
+    executable.parent().is_some_and(|parent| {
+        parent.join("resources/app.asar").is_file() || parent.join("resources/app").is_dir()
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -170,7 +196,14 @@ fn windows_desktop_executable(process: &super::WindowsCodexProcess) -> Option<St
 }
 
 #[cfg(windows)]
-fn windows_app_id(executable: &str) -> Option<String> {
+fn windows_app_id(process_id: u32, executable: &str) -> Option<String> {
+    super::super::windows_native::process_app_user_model_id(process_id, executable)
+        .filter(|id| valid_windows_app_id(id))
+        .or_else(|| windows_app_id_with_powershell(executable))
+}
+
+#[cfg(windows)]
+fn windows_app_id_with_powershell(executable: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     // Resolve the manifest application whose executable matches this process.
     // Passing the path via the environment avoids interpreting it as PowerShell.
@@ -255,6 +288,9 @@ fn take_targets(
 
 #[tauri::command]
 pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
+    // A tray switch may still be refreshing tokens. Let it finish first, or make
+    // it see the running desktop, so auth never changes while Codex starts.
+    let _auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
     tokio::task::spawn_blocking(move || {
         let targets = take_targets(
             &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
@@ -316,14 +352,24 @@ fn launch_desktop(target: &DesktopTarget) -> bool {
         }
         #[cfg(windows)]
         DesktopTarget::WindowsAppId(id) => {
+            use super::super::windows_native::{shell_open, ShellOpen};
             use std::os::windows::process::CommandExt;
-            valid_windows_app_id(id) && super::command_succeeds(
-                super::Command::new("powershell.exe")
-                    .creation_flags(super::CREATE_NO_WINDOW)
-                    .args(["-NoProfile", "-NonInteractive", "-Command",
-                        "$ErrorActionPreference = 'Stop'; Start-Process ('shell:AppsFolder\\' + $env:CODEX_SWITCHER_REOPEN_APP_ID)"])
-                    .env("CODEX_SWITCHER_REOPEN_APP_ID", id),
-            )
+            if !valid_windows_app_id(id) {
+                return false;
+            }
+            match shell_open(&format!("shell:AppsFolder\\{id}")) {
+                ShellOpen::Opened => true,
+                // A late activation may still open Codex, so never start a second
+                // one; the wait for the desktop process decides the outcome.
+                ShellOpen::TimedOut => true,
+                ShellOpen::Failed => super::command_succeeds(
+                    super::Command::new("powershell.exe")
+                        .creation_flags(super::CREATE_NO_WINDOW)
+                        .args(["-NoProfile", "-NonInteractive", "-Command",
+                            "$ErrorActionPreference = 'Stop'; Start-Process ('shell:AppsFolder\\' + $env:CODEX_SWITCHER_REOPEN_APP_ID)"])
+                        .env("CODEX_SWITCHER_REOPEN_APP_ID", id),
+                ),
+            }
         }
         #[allow(unreachable_patterns)]
         _ => false,
@@ -333,6 +379,18 @@ fn launch_desktop(target: &DesktopTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reopening_waits_for_an_account_switch_in_progress() {
+        let tray_switch = crate::auth::AUTH_OPERATION_LOCK.lock().await;
+        let mut reopen = std::pin::pin!(reopen_closed_codex_desktop("unknown".into()));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut reopen)
+            .await
+            .is_err());
+        drop(tray_switch);
+        // The unknown token is refused, so no real desktop is ever launched.
+        assert!(reopen.await.unwrap_err().contains("expired"));
+    }
 
     #[test]
     fn launch_confirmation_requires_the_exact_desktop_and_handles_detection_failure() {

@@ -98,6 +98,37 @@ pub(crate) fn ensure_codex_not_running() -> Result<(), String> {
     ))
 }
 
+/// Every session an automatic switch must not disturb. Windows does not count
+/// terminal CLI sessions as active, so they are added here.
+fn find_codex_sessions() -> Result<Vec<u32>, String> {
+    #[cfg(windows)]
+    {
+        let processes = read_windows_codex_processes().map_err(|e| e.to_string())?;
+        let (mut pids, _) = classify_windows_codex_processes(&processes);
+        pids.extend(select_windows_cli_pids(
+            &processes,
+            desktop_reopen::has_desktop_resources,
+        ));
+        pids.sort_unstable();
+        pids.dedup();
+        return Ok(pids);
+    }
+
+    #[allow(unreachable_code)]
+    find_codex_processes()
+        .map(|(pids, _)| pids)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn ensure_no_codex_sessions() -> Result<(), String> {
+    if find_codex_sessions()?.is_empty() {
+        Ok(())
+    } else {
+        Err("A Codex session is still running; automatic switch cancelled".into())
+    }
+}
+
 pub(crate) fn is_codex_running_switch_block(error: &str) -> bool {
     error.starts_with(CODEX_RUNNING_SWITCH_BLOCKED_PREFIX)
 }
@@ -108,11 +139,13 @@ pub(crate) fn is_codex_running_switch_block(error: &str) -> bool {
 pub async fn kill_codex_processes(
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
+    require_all_desktops: Option<bool>,
 ) -> Result<KillCodexProcessesResult, String> {
     tokio::task::spawn_blocking(move || {
         close_codex_processes_blocking(
             reopen_desktop.unwrap_or(false),
             force_close.unwrap_or(false),
+            require_all_desktops.unwrap_or(false),
         )
     })
     .await
@@ -122,15 +155,61 @@ pub async fn kill_codex_processes(
 fn close_codex_processes_blocking(
     reopen_desktop: bool,
     force_close: bool,
+    require_all_desktops: bool,
 ) -> Result<KillCodexProcessesResult, String> {
-    let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
-    // Capture exact desktop identities before termination. Detection failure must
-    // never prevent the existing close-only flow.
-    let desktops = if reopen_desktop || (cfg!(target_os = "macos") && !force_close) {
-        desktop_reopen::capture_desktops(&pids).unwrap_or_default()
+    close_codex_processes_with(
+        reopen_desktop,
+        force_close,
+        require_all_desktops,
+        || {
+            if require_all_desktops {
+                return find_codex_sessions();
+            }
+            find_codex_processes()
+                .map(|(pids, _)| pids)
+                .map_err(|e| e.to_string())
+        },
+        desktop_reopen::capture_desktops,
+        terminate_codex_processes,
+    )
+}
+
+fn close_codex_processes_with(
+    reopen_desktop: bool,
+    force_close: bool,
+    require_all_desktops: bool,
+    find_roots: impl FnOnce() -> Result<Vec<u32>, String>,
+    capture_desktops: impl FnOnce(&[u32]) -> Result<Vec<desktop_reopen::CapturedDesktop>, String>,
+    terminate: impl FnOnce(
+        &[u32],
+        Vec<desktop_reopen::CapturedDesktop>,
+        bool,
+    ) -> KillCodexProcessesResult,
+) -> Result<KillCodexProcessesResult, String> {
+    let pids = find_roots()?;
+    let desktops = if require_all_desktops {
+        if pids.is_empty() {
+            Vec::new()
+        } else {
+            let captured = capture_desktops(&pids)?;
+            desktop_reopen::ensure_all_roots_supported(&pids, &captured)?;
+            captured
+        }
+    } else if reopen_desktop || (cfg!(target_os = "macos") && !force_close) {
+        // Capture exact desktop identities before termination. Detection failure must
+        // never prevent the existing manual close-only flow.
+        capture_desktops(&pids).unwrap_or_default()
     } else {
         Vec::new()
     };
+    Ok(terminate(&pids, desktops, force_close))
+}
+
+fn terminate_codex_processes(
+    pids: &[u32],
+    desktops: Vec<desktop_reopen::CapturedDesktop>,
+    force_close: bool,
+) -> KillCodexProcessesResult {
     let targeted_count = pids.len();
     let mut killed_pids = Vec::new();
     let mut failed_pids = Vec::new();
@@ -142,10 +221,10 @@ fn close_codex_processes_blocking(
     let snapshot = read_unix_process_snapshot();
 
     #[cfg(unix)]
-    let targets = expand_process_targets(&pids, snapshot.as_ref());
+    let targets = expand_process_targets(pids, snapshot.as_ref());
 
     #[cfg(windows)]
-    let targets = expand_process_targets(&pids);
+    let targets = expand_process_targets(pids);
 
     #[cfg(target_os = "macos")]
     let current_uid = current_unix_uid();
@@ -230,12 +309,12 @@ fn close_codex_processes_blocking(
     }
 
     let reopen_token = desktop_reopen::remember_closed_desktops(desktops, &killed_pids);
-    Ok(KillCodexProcessesResult {
+    KillCodexProcessesResult {
         targeted_count,
         killed_pids,
         failed_pids,
         reopen_token,
-    })
+    }
 }
 
 #[cfg(unix)]
@@ -667,9 +746,39 @@ fn select_windows_ide_codex_helper_pids(processes: &[WindowsCodexProcess]) -> Ve
 
 #[cfg(windows)]
 fn read_windows_codex_processes() -> anyhow::Result<Vec<WindowsCodexProcess>> {
+    match read_windows_codex_processes_native() {
+        Some(processes) => Ok(processes),
+        None => read_windows_codex_processes_with_powershell(),
+    }
+}
+
+// The badge polls this every few seconds, so avoid starting hidden PowerShell for it.
+// `None` (an unreadable process or an incomplete walk) leaves the decision to WMI,
+// so the native query never returns a partial list.
+#[cfg(windows)]
+fn read_windows_codex_processes_native() -> Option<Vec<WindowsCodexProcess>> {
+    let processes = super::windows_native::processes_named(&["Codex.exe", "ChatGPT.exe"]).ok()?;
+    Some(
+        processes
+            .into_iter()
+            .map(|process| WindowsCodexProcess {
+                name: process.name,
+                process_id: process.process_id,
+                parent_process_id: process.parent_process_id,
+                command_line: process.command_line,
+                executable_path: process.executable_path,
+                main_window_title: process.main_window_title,
+            })
+            .collect(),
+    )
+}
+
+// Fallback for read_windows_codex_processes_native.
+#[cfg(windows)]
+fn read_windows_codex_processes_with_powershell() -> anyhow::Result<Vec<WindowsCodexProcess>> {
     // tasklist counts every Electron helper (`--type=gpu-process`, crashpad, renderer, etc.),
-    // which inflates the badge and incorrectly blocks switching. Use PowerShell so we can inspect
-    // the command line and only count live top-level app instances.
+    // which inflates the badge and incorrectly blocks switching. Both queries read the command
+    // line so only live top-level app instances are counted.
     const POWERSHELL_SCRIPT: &str = r#"
 $windowTitles = @{}
 Get-Process -Name Codex,ChatGPT -ErrorAction SilentlyContinue | ForEach-Object {
@@ -772,6 +881,45 @@ fn classify_windows_codex_processes(processes: &[WindowsCodexProcess]) -> (Vec<u
     active_pids.dedup();
 
     (active_pids, ignored_count)
+}
+
+// A CLI has no window to tell it from a stale desktop root, so anything that is
+// not a desktop install, an IDE helper or a background server counts as a CLI.
+// Judge by executable path: the command line can hold prompt text and folders.
+#[cfg(any(windows, test))]
+fn select_windows_cli_pids(
+    processes: &[WindowsCodexProcess],
+    has_desktop_resources: impl Fn(&std::path::Path) -> bool,
+) -> Vec<u32> {
+    processes
+        .iter()
+        .filter(|process| process.name.eq_ignore_ascii_case("codex.exe"))
+        .filter(|process| {
+            let executable = match process.executable_path.trim() {
+                "" => windows_command_executable_path(&process.command_line).unwrap_or(""),
+                path => path,
+            };
+            let path = normalize_windows_path(executable);
+            !is_ide_plugin_process(&path)
+                && !path.contains("resources\\codex.exe")
+                && !path.contains("\\windowsapps\\openai.codex_")
+                && !has_desktop_resources(std::path::Path::new(executable))
+                && !is_windows_codex_server_command(&process.command_line)
+        })
+        .map(|process| process.process_id)
+        .collect()
+}
+
+// Prompts with spaces are quoted, so only look at the text outside quotes.
+// shortcut: `-C app-server` still reads as a server; parse options if that matters.
+#[cfg(any(windows, test))]
+fn is_windows_codex_server_command(command: &str) -> bool {
+    command
+        .replace("\\\"", "")
+        .split('"')
+        .step_by(2)
+        .flat_map(str::split_whitespace)
+        .any(|arg| matches!(arg, "app-server" | "exec-server"))
 }
 
 #[cfg(any(windows, test))]
@@ -1198,12 +1346,131 @@ mod tests {
     }
 
     #[test]
+    fn automatic_switch_counts_windows_terminal_cli_sessions() {
+        let desktop_path = r"C:\Users\test\AppData\Local\Programs\Codex\Codex.exe";
+        let desktop = windows_process("Codex.exe", 100, 1, desktop_path, desktop_path, "Codex");
+        let stale = windows_process("Codex.exe", 101, 1, desktop_path, desktop_path, "");
+        let packaged_path =
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0_x64__2p2nqsd0c76g0\app\Codex.exe";
+        let packaged = windows_process("Codex.exe", 102, 1, packaged_path, packaged_path, "");
+        let cli_path = r"C:\npm\node_modules\@openai\codex\vendor\codex\codex.exe";
+        let cli = windows_process("codex.exe", 200, 2, cli_path, "codex.exe resume", "");
+        let server = windows_process("codex.exe", 201, 2, cli_path, "codex.exe app-server", "");
+        let ide_path = r"C:\Users\test\.vscode\extensions\openai.chatgpt-1\bin\codex.exe";
+        let ide = windows_process("codex.exe", 202, 2, ide_path, ide_path, "");
+        let is_desktop = |path: &std::path::Path| path == std::path::Path::new(desktop_path);
+
+        // The CLI alone does not block a manual switch, but must block an automatic one.
+        assert_eq!(
+            classify_windows_codex_processes(&[cli.clone()]),
+            (vec![], 1)
+        );
+        assert_eq!(
+            super::select_windows_cli_pids(&[cli.clone()], is_desktop),
+            vec![200]
+        );
+        assert_eq!(
+            super::select_windows_cli_pids(
+                &[desktop, stale, packaged, cli, server, ide],
+                is_desktop
+            ),
+            vec![200]
+        );
+
+        // Prompt text and folder names never hide a CLI.
+        for command in [
+            r#""C:\npm\codex.exe" "debug app-server startup""#,
+            r#""C:\npm\codex.exe" "explain \" app-server \" here""#,
+            r#"codex.exe -C C:\git\codex-switcher "fix .vscode settings""#,
+        ] {
+            let cli = windows_process("codex.exe", 300, 2, cli_path, command, "");
+            assert_eq!(
+                super::select_windows_cli_pids(&[cli], is_desktop),
+                vec![300],
+                "{command}"
+            );
+        }
+        let server_command = r#""C:\npm\codex.exe" -c "a = 1" app-server --analytics"#;
+        let server = windows_process("codex.exe", 301, 2, cli_path, server_command, "");
+        assert!(super::select_windows_cli_pids(&[server], is_desktop).is_empty());
+    }
+
+    #[test]
     fn windows_codex_shortcut_filter_excludes_switcher() {
         assert!(super::is_windows_codex_shortcut_name("Codex.lnk"));
         assert!(super::is_windows_codex_shortcut_name("OpenAI Codex.lnk"));
         assert!(!super::is_windows_codex_shortcut_name("Codex Switcher.lnk"));
         assert!(!super::is_windows_codex_shortcut_name("codex-switcher.lnk"));
         assert!(!super::is_windows_codex_shortcut_name("Codex.txt"));
+    }
+
+    #[test]
+    fn automatic_close_rejects_mixed_desktop_and_terminal_sessions_before_termination() {
+        let mut terminated = false;
+        let err = super::close_codex_processes_with(
+            true,
+            false,
+            true,
+            || Ok(vec![101, 202]),
+            |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
+            |_, _, _| {
+                terminated = true;
+                panic!("mixed sessions must not terminate any process")
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot be reopened automatically"));
+        assert!(!terminated);
+
+        let err = super::close_codex_processes_with(
+            true,
+            false,
+            true,
+            || Ok(vec![101]),
+            |_| Err("desktop inspection failed".into()),
+            |_, _, _| panic!("capture failure must abort automatic close"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "desktop inspection failed");
+
+        let closed = super::close_codex_processes_with(
+            true,
+            false,
+            true,
+            || Ok(vec![101, 102]),
+            |_| {
+                Ok(vec![
+                    super::desktop_reopen::test_captured_desktop(101),
+                    super::desktop_reopen::test_captured_desktop(102),
+                ])
+            },
+            |pids, desktops, force| super::KillCodexProcessesResult {
+                targeted_count: pids.len(),
+                killed_pids: pids.to_vec(),
+                failed_pids: if force { vec![1] } else { vec![] },
+                reopen_token: (desktops.len() == 2).then(|| "token".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(closed.killed_pids, vec![101, 102]);
+        assert_eq!(closed.reopen_token.as_deref(), Some("token"));
+
+        let manual = super::close_codex_processes_with(
+            true,
+            false,
+            false,
+            || Ok(vec![101, 202]),
+            |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
+            |pids, desktops, _| super::KillCodexProcessesResult {
+                targeted_count: pids.len(),
+                killed_pids: pids.to_vec(),
+                failed_pids: vec![],
+                reopen_token: (desktops.len() == 1).then(|| "manual-token".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(manual.killed_pids, vec![101, 202]);
+        assert_eq!(manual.reopen_token.as_deref(), Some("manual-token"));
     }
 }
 
@@ -1562,4 +1829,63 @@ fn is_windows_codex_shortcut_name(file_name: &str) -> bool {
         || shortcut_name.starts_with("codex ")
         || shortcut_name.contains("openai codex")
         || (shortcut_name.contains("openai") && shortcut_name.contains("codex"))
+}
+
+#[cfg(all(test, windows))]
+mod native_parity_tests {
+    use super::{
+        classify_windows_codex_processes, read_windows_codex_processes_native,
+        read_windows_codex_processes_with_powershell, select_windows_ide_codex_helper_pids,
+        WindowsCodexProcess,
+    };
+
+    fn fields(
+        processes: &[WindowsCodexProcess],
+    ) -> Vec<(u32, u32, String, String, String, String)> {
+        let mut fields: Vec<_> = processes
+            .iter()
+            .map(|process| {
+                (
+                    process.process_id,
+                    process.parent_process_id,
+                    process.name.to_ascii_lowercase(),
+                    process.command_line.clone(),
+                    process.executable_path.to_ascii_lowercase(),
+                    process.main_window_title.clone(),
+                )
+            })
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    // Run with the Codex desktop app open and idle:
+    // cargo test native_process_query_matches_powershell -- --ignored
+    #[test]
+    #[ignore = "reads the live process list; run manually on Windows"]
+    fn native_process_query_matches_powershell() {
+        // Helpers and window titles can change between the two queries, so retry
+        // a few times before calling a difference real.
+        let mut last = None;
+        for _ in 0..3 {
+            let native = read_windows_codex_processes_native().expect("native query fell back");
+            let powershell = read_windows_codex_processes_with_powershell().unwrap();
+            let same = fields(&native) == fields(&powershell)
+                && classify_windows_codex_processes(&native)
+                    == classify_windows_codex_processes(&powershell)
+                && select_windows_ide_codex_helper_pids(&native)
+                    == select_windows_ide_codex_helper_pids(&powershell);
+            if same {
+                let (active, _) = classify_windows_codex_processes(&native);
+                assert!(
+                    !active.is_empty(),
+                    "no active Codex window found; open the Codex desktop app first"
+                );
+                return;
+            }
+            last = Some((fields(&native), fields(&powershell)));
+        }
+        let (native, powershell) = last.unwrap();
+        assert_eq!(native, powershell, "native and PowerShell queries differ");
+    }
 }
