@@ -206,6 +206,7 @@ function App() {
   } = useAccounts();
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [reloginAccount, setReloginAccount] = useState<AccountInfo | null>(null);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
     "slim_export"
@@ -892,7 +893,7 @@ function App() {
 
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
-    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
+    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || reloginAccount !== null || loading,
     switchAccount: async (target, sourceId, reopen) => {
       if (reopen) {
         if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
@@ -2024,6 +2025,7 @@ function App() {
                   </h2>
                   <AccountCard
                     account={activeAccount}
+                    onRelogin={() => setReloginAccount(activeAccount)}
                     onSwitch={() => { }}
                     onWarmup={() =>
                       handleWarmupAccount(activeAccount.id, activeAccount.name)
@@ -2123,6 +2125,7 @@ function App() {
                     <AccountCard
                       key={account.id}
                       account={account}
+                      onRelogin={() => setReloginAccount(account)}
                       onSwitch={() => handleSwitch(account.id)}
                       onWarmup={() => handleWarmupAccount(account.id, account.name)}
                       onDelete={() => handleDelete(account.id)}
@@ -2380,8 +2383,11 @@ function App() {
 
       {/* Add Account Modal */}
       <AddAccountModal
-        isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
+        key={reloginAccount?.id ?? (isAddModalOpen ? "add-open" : "closed")}
+        isOpen={isAddModalOpen || reloginAccount !== null}
+        reloginAccount={accounts.find((account) => account.id === reloginAccount?.id) ?? reloginAccount}
+        masked={reloginAccount !== null && maskedAccounts.has(reloginAccount.id)}
+        onClose={() => { setIsAddModalOpen(false); setReloginAccount(null); }}
         onImportFile={importFromFile}
         onStartOAuth={startOAuthLogin}
         onCompleteOAuth={completeOAuthLogin}

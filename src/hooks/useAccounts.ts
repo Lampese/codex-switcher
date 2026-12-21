@@ -14,6 +14,9 @@ export function useAccounts() {
   const [error, setError] = useState<string | null>(null);
   const accountsRef = useRef<AccountWithUsage[]>([]);
   const metadataRefreshInFlightRef = useRef(new Set<string>());
+  // Orders login starts and cancels, so a late cancel never stops a newer login.
+  // Kept here because the login dialog is remounted each time it closes.
+  const oauthOrderRef = useRef<Promise<unknown>>(Promise.resolve());
   const maxConcurrentUsageRequests = 10;
 
   useEffect(() => {
@@ -336,13 +339,16 @@ export function useAccounts() {
     [loadAccounts, refreshUsage]
   );
 
-  const startOAuthLogin = useCallback(async (accountName: string) => {
+  const startOAuthLogin = useCallback(async (accountName: string, reauthAccountId?: string) => {
     try {
-      const info = await invokeBackend<{ auth_url: string; callback_port: number }>(
-        "start_login",
-        { accountName }
+      const start = oauthOrderRef.current.then(() =>
+        invokeBackend<{ auth_url: string; callback_port: number }>("start_login", {
+          accountName,
+          reauthAccountId,
+        })
       );
-      return info;
+      oauthOrderRef.current = start.catch(() => {});
+      return await start;
     } catch (err) {
       throw err;
     }
@@ -351,8 +357,8 @@ export function useAccounts() {
   const completeOAuthLogin = useCallback(async () => {
     try {
       const account = await invokeBackend<AccountInfo>("complete_login");
-      const accountList = await loadAccounts();
-      await refreshUsage(accountList);
+      // The login is saved: let the dialog close instead of still offering Cancel.
+      void loadAccounts().then(refreshUsage).catch(() => {});
       return account;
     } catch (err) {
       throw err;
@@ -412,11 +418,11 @@ export function useAccounts() {
   );
 
   const cancelOAuthLogin = useCallback(async () => {
-    try {
-      await invokeBackend("cancel_login");
-    } catch (err) {
-      console.error("Failed to cancel login:", err);
-    }
+    const cancel = oauthOrderRef.current
+      .then(() => invokeBackend("cancel_login"))
+      .catch((err) => console.error("Failed to cancel login:", err));
+    oauthOrderRef.current = cancel;
+    await cancel;
   }, []);
 
   const loadMaskedAccountIds = useCallback(async () => {
