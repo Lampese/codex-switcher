@@ -366,3 +366,118 @@ fn inactive_relogin_never_requires_closing_codex() {
     .unwrap();
     assert!(!get_codex_auth_file().unwrap().exists());
 }
+
+#[test]
+fn active_relogin_never_replaces_another_live_login() {
+    use base64::Engine;
+    let user = |subject: &str, email: &str, workspace: &str| {
+        let mut a = account("active");
+        a.email = Some(email.into());
+        if let AuthData::ChatGPT {
+            id_token,
+            account_id,
+            ..
+        } = &mut a.auth_data
+        {
+            let payload = serde_json::json!({"sub": subject, "email": email});
+            *id_token = format!(
+                "e30.{}.signature",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string())
+            );
+            *account_id = Some(workspace.into());
+        }
+        a
+    };
+    let _home = TestHome::new();
+    let old = user("me", "me@example.test", "team");
+    save_accounts(&AccountsStore {
+        accounts: vec![old.clone()],
+        active_account_id: Some(old.id.clone()),
+        ..AccountsStore::default()
+    })
+    .unwrap();
+    let store_before = fs::read(get_accounts_file().unwrap()).unwrap();
+    for live in [
+        user("me", "me@example.test", "other-workspace"),
+        user("teammate", "teammate@example.test", "team"),
+        user("new-owner", "me@example.test", "team"),
+        StoredAccount::new_api_key("key".into(), "sk-live".into()),
+    ] {
+        switch_to_account(&live).unwrap();
+        let auth_before = fs::read(get_codex_auth_file().unwrap()).unwrap();
+        assert!(save_relogin_with_check(&old.id, old.clone(), || Ok(()))
+            .unwrap_err()
+            .contains("signed in to a different account"));
+        assert_eq!(
+            fs::read(get_codex_auth_file().unwrap()).unwrap(),
+            auth_before
+        );
+        assert_eq!(
+            fs::read(get_accounts_file().unwrap()).unwrap(),
+            store_before
+        );
+    }
+    // A missing login is repaired, not treated as a conflict.
+    fs::remove_file(get_codex_auth_file().unwrap()).unwrap();
+    save_relogin_with_check(&old.id, old.clone(), || Ok(())).unwrap();
+    assert!(get_codex_auth_file().unwrap().exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn web_cancel_skips_the_queue_but_saving_a_login_waits_for_it() {
+    use std::time::Duration;
+    let _lock = OAUTH_TEST_LOCK.lock().await;
+    let (tx, rx) = oneshot::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    *PENDING_OAUTH.lock().unwrap() = Some(PendingOAuth {
+        rx: Some(rx),
+        reauth_account_id: None,
+        cancelled: cancelled.clone(),
+    });
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let base = format!("http://{}/api/invoke", server.server_addr());
+    let serving = std::thread::spawn({
+        let server = server.clone();
+        move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            crate::web::serve(&server, &runtime, std::path::Path::new("."));
+        }
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let post = |command: &str| client.post(format!("{base}/{command}")).body("{}").send();
+
+    // Another command, such as a slow usage request or an import, is running.
+    let running_command = crate::web::COMMAND_QUEUE.lock().await;
+    let mut login = tokio::spawn(post("complete_login"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while PENDING_OAUTH.lock().unwrap().as_ref().unwrap().rx.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("complete_login must start while another command runs");
+    assert!(tx
+        .send(Ok(OAuthLoginResult {
+            account: account("late")
+        }))
+        .is_ok());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut login)
+            .await
+            .is_err(),
+        "saving must wait for the running command"
+    );
+    assert!(post("cancel_login").await.unwrap().status().is_success());
+    assert!(cancelled.load(Ordering::Relaxed));
+    drop(running_command);
+
+    let response = login.await.unwrap().unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(response.text().await.unwrap().contains("cancelled"));
+    server.unblock();
+    serving.join().unwrap();
+}

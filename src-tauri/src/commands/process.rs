@@ -120,7 +120,6 @@ fn find_codex_sessions() -> Result<Vec<u32>, String> {
         .map_err(|e| e.to_string())
 }
 
-#[cfg_attr(test, allow(dead_code))]
 pub(super) fn ensure_no_codex_sessions() -> Result<(), String> {
     if find_codex_sessions()?.is_empty() {
         Ok(())

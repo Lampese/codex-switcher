@@ -893,7 +893,7 @@ function App() {
 
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
-    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || loading,
+    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || reloginAccount !== null || loading,
     switchAccount: async (target, sourceId, reopen) => {
       if (reopen) {
         if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
@@ -2385,7 +2385,8 @@ function App() {
       <AddAccountModal
         key={reloginAccount?.id ?? (isAddModalOpen ? "add-open" : "closed")}
         isOpen={isAddModalOpen || reloginAccount !== null}
-        reloginAccount={reloginAccount}
+        reloginAccount={accounts.find((account) => account.id === reloginAccount?.id) ?? reloginAccount}
+        masked={reloginAccount !== null && maskedAccounts.has(reloginAccount.id)}
         onClose={() => { setIsAddModalOpen(false); setReloginAccount(null); }}
         onImportFile={importFromFile}
         onStartOAuth={startOAuthLogin}

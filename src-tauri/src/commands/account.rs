@@ -152,7 +152,7 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
 /// A checked active account is a no-op only when the live auth really belongs
 /// to it. A workspace ID alone does not identify a ChatGPT user, so require
 /// matching emails when available (or exactly the same ID token otherwise).
-fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
+pub(super) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
     match &account.auth_data {
         AuthData::ApiKey { key } => {
             live.tokens.is_none() && live.openai_api_key.as_deref() == Some(key.as_str())

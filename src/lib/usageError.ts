@@ -1,7 +1,7 @@
 /** An access-token or usage error does not by itself prove a revoked saved login. */
 export function needsRelogin(error: string | null | undefined): boolean {
   if (!error) return false;
-  return /refresh_token_(?:reused|expired)|\binvalid_grant\b|missing refresh token/i.test(error);
+  return /refresh_token_(?:reused|expired|invalidated)|\binvalid_grant\b|missing refresh token/i.test(error);
 }
 
 /** Use only messages emitted by the upstream token refresh and usage backends. */

@@ -27,6 +27,7 @@ test("upstream terminal refresh failures direct users to Re-login in place", () 
   for (const error of [
     'Token refresh failed: 401 Unauthorized - {"error":{"code":"refresh_token_reused"}}',
     'Token refresh failed: 401 Unauthorized - {"error":{"code":"refresh_token_expired"}}',
+    'Token refresh failed: 401 Unauthorized - {"error":{"code":"refresh_token_invalidated"}}',
     'Token refresh failed: 400 Bad Request - {"error":"invalid_grant"}',
     "Missing refresh token for account",
   ]) {

@@ -11,6 +11,7 @@ import type { AccountInfo } from "../types";
 
 interface AddAccountModalProps {
   reloginAccount?: AccountInfo | null;
+  masked?: boolean;
   isOpen: boolean;
   onClose: () => void;
   onImportFile: (source: FileSource, name: string) => Promise<void>;
@@ -24,6 +25,7 @@ type Tab = "oauth" | "import";
 export function AddAccountModal({
   isOpen,
   reloginAccount,
+  masked = false,
   onClose,
   onImportFile,
   onStartOAuth,
@@ -41,6 +43,7 @@ export function AddAccountModal({
   const isPrimaryDisabled = loading || (activeTab === "oauth" && oauthPending);
   const tauriRuntime = isTauriRuntime();
   const requestId = useRef(0);
+  const oauthActive = useRef(false);
   useEffect(() => () => { requestId.current += 1; }, []);
 
   const resetForm = () => {
@@ -52,19 +55,11 @@ export function AddAccountModal({
     setAuthUrl("");
   };
 
-  const handleClose = async () => {
-    if (loading) return;
+  // Never wait here: a stalled request must not keep the dialog open.
+  const handleClose = () => {
     requestId.current += 1;
-    if (oauthPending) {
-      setLoading(true);
-      try {
-        await onCancelOAuth();
-      } catch (err) {
-        setError(String(err));
-        setLoading(false);
-        return;
-      }
-    }
+    if (oauthActive.current) void onCancelOAuth();
+    oauthActive.current = false;
     resetForm();
     onClose();
   };
@@ -74,6 +69,7 @@ export function AddAccountModal({
     try {
       setLoading(true);
       setError(null);
+      oauthActive.current = true;
       const info = await onStartOAuth(name.trim(), reloginAccount?.id);
       if (currentRequest !== requestId.current) return;
       setAuthUrl(info.auth_url);
@@ -81,11 +77,13 @@ export function AddAccountModal({
       setLoading(false);
       await onCompleteOAuth();
       if (currentRequest !== requestId.current) return;
+      oauthActive.current = false;
       resetForm();
       onClose();
     } catch (err) {
       if (currentRequest !== requestId.current) return;
       setError(err instanceof Error ? err.message : String(err));
+      oauthActive.current = false;
       setLoading(false);
       setOauthPending(false);
     }
@@ -106,13 +104,16 @@ export function AddAccountModal({
       return;
     }
 
+    const currentRequest = ++requestId.current;
     try {
       setLoading(true);
       setError(null);
       await onImportFile(fileSource, name.trim());
+      if (currentRequest !== requestId.current) return;
       resetForm();
       onClose();
     } catch (err) {
+      if (currentRequest !== requestId.current) return;
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
     }
@@ -127,8 +128,7 @@ export function AddAccountModal({
         <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
           <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? "Re-login to account" : "Add Account"}</h2>
           <button
-            onClick={() => { void handleClose(); }}
-            disabled={loading}
+            onClick={handleClose}
             className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
           >
             ✕
@@ -160,7 +160,7 @@ export function AddAccountModal({
         <div className="p-5 space-y-4">
           {reloginAccount && (
             <div className="space-y-2 text-sm text-gray-600 dark:text-gray-300">
-              <p>Sign in as <strong>{reloginAccount.email ?? reloginAccount.name}</strong> and select the same workspace.</p>
+              <p>Sign in as {masked ? "this card's account" : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} and select the same workspace.</p>
               <p>Your saved account name and settings will be kept.</p>
               {reloginAccount.is_active && <p>Close Codex or switch to another account first so Codex cannot overwrite the renewed login.</p>}
             </div>
@@ -274,8 +274,7 @@ export function AddAccountModal({
         {/* Footer */}
         <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
           <button
-            onClick={() => { void handleClose(); }}
-            disabled={loading}
+            onClick={handleClose}
             className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
           >
             Cancel
