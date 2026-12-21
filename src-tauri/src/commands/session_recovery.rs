@@ -478,20 +478,24 @@ fn find_windows_recoverable_sessions() -> Result<Vec<StoppedSession>, String> {
 fn find_windows_recoverable_sessions_for(
     owners: &std::collections::HashSet<u32>,
 ) -> Result<Vec<StoppedSession>, String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut query_budget = std::time::Duration::from_secs(5);
     let mut inventory_error = None;
     let sessions = scan_recoverable_sessions(|path| {
         if owners.is_empty() {
             return None;
         }
-        if std::time::Instant::now() >= deadline {
+        // Check the log first so idle conversations do not require a Win32 query.
+        let running = super::running_recovery::capture(path)?;
+        // Only ownership queries count: reading large finished logs must not block a switch.
+        if query_budget.is_zero() {
             inventory_error
                 .get_or_insert_with(|| "Inspecting running Windows Codex chats timed out".into());
             return None;
         }
-        // Check the log first so idle conversations do not require a Win32 query.
-        let running = super::running_recovery::capture(path)?;
-        match super::running_recovery::windows_rollout_owners(path) {
+        let started = std::time::Instant::now();
+        let owned_by = super::running_recovery::windows_rollout_owners(path);
+        query_budget = query_budget.saturating_sub(started.elapsed());
+        match owned_by {
             Ok(pids) => pids
                 .iter()
                 .any(|pid| owners.contains(pid))
@@ -551,14 +555,9 @@ fn collect_recent_rollouts(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
+        if path.is_dir() {
             collect_recent_rollouts(&path, now, rollouts);
-        } else if kind.is_file()
-            && path.extension().and_then(|value| value.to_str()) == Some("jsonl")
-        {
+        } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
             if let Some(modified) = recent_modified(&path, now) {
                 rollouts.push((modified, path));
             }

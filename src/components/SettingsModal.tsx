@@ -203,7 +203,7 @@ export function SettingsModal({
             Auto-resume interrupted conversations after switching
           </label>
           <p className="text-sm text-gray-500 dark:text-gray-400">
-            With desktop reopening enabled, continue recent quota-stopped conversations after switching. On macOS, also continue running chats interrupted by the restart. Finished chats and chats waiting for input are left alone. Switcher checks that each continuation starts.
+            With desktop reopening enabled, continue recent quota-stopped conversations after switching. On macOS and Windows, also continue running chats interrupted by the restart. Finished chats and chats waiting for input are left alone. Switcher checks that each continuation starts.
           </p>
           <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
             <input type="checkbox" checked={autoSwitchEnabled} onChange={(event) => onAutoSwitchEnabledChange(event.target.checked)} disabled={!desktop} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />

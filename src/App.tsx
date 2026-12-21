@@ -2294,7 +2294,7 @@ function App() {
                         ? "Requires a supported Codex desktop app to reopen."
                         : !desktopReopen.reopen
                           ? "Enable desktop reopening to auto-resume conversations. You can change this in Settings."
-                          : "Continue quota-stopped chats and, on macOS, running chats interrupted by the restart. This preference is saved in Settings."}
+                          : "Continue quota-stopped chats and, on macOS and Windows, running chats interrupted by the restart. This preference is saved in Settings."}
                   </p>
                 </div>
               )}
