@@ -574,7 +574,13 @@ fn recent_modified(path: &Path, now: &SystemTime) -> Option<SystemTime> {
         return Some(modified);
     }
     // Windows may keep the old modified time until Codex closes a resumed chat's log.
+    // Elsewhere the modified time is reliable, so old logs are not opened.
+    if !cfg!(any(windows, test)) {
+        return None;
+    }
+    // Events can be written while scanning, but a far-future time is a wrong clock.
     last_event_time(path)
+        .filter(|time| *time <= *now + std::time::Duration::from_secs(60))
         .map(|time| time.min(*now))
         .filter(recent)
 }
@@ -723,6 +729,10 @@ mod tests {
         for (name, last_event) in [
             ("resumed", std::time::SystemTime::now()),
             ("finished", two_days_ago),
+            (
+                "wrong-clock",
+                std::time::SystemTime::now() + std::time::Duration::from_secs(60 * 60),
+            ),
         ] {
             let path = root.join(format!("{name}.jsonl"));
             let metadata = json!({"type":"session_meta", "payload":{"id":uuid::Uuid::new_v4()}});
