@@ -330,7 +330,10 @@ fn take_desktops(
 }
 
 #[tauri::command]
-pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
+pub async fn reopen_closed_codex_desktop(
+    token: String,
+    keep_minimized: Option<bool>,
+) -> Result<(), String> {
     // A tray switch may still be refreshing tokens. Let it finish first, or make
     // it see the running desktop, so auth never changes while Codex starts.
     let auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
@@ -358,9 +361,9 @@ pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
         };
         drop(auth_guard);
         #[cfg(windows)]
-        restore_window_placements(&desktops, &running);
+        restore_window_placements(&desktops, &running, keep_minimized.unwrap_or(false));
         #[cfg(not(windows))]
-        let _ = running;
+        let _ = (running, keep_minimized);
         Ok(())
     })
     .await
@@ -368,14 +371,18 @@ pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn restore_window_placements(desktops: &[CapturedDesktop], running: &[CapturedDesktop]) {
+fn restore_window_placements(
+    desktops: &[CapturedDesktop],
+    running: &[CapturedDesktop],
+    keep_minimized: bool,
+) {
     let placements = desktops.iter().filter_map(|desktop| {
         let placement = desktop.window_placement?;
         let reopened = running
             .iter()
             .find(|reopened| reopened.target == desktop.target)?;
         match WindowProcess::open(reopened.pid, &reopened.windows_executable) {
-            Ok(process) => Some((process, placement)),
+            Ok(process) => Some((process, placement.for_reopen(keep_minimized))),
             Err(error) => {
                 eprintln!("Could not identify the reopened Codex window process: {error}");
                 None
@@ -458,7 +465,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn reopening_waits_for_an_account_switch_in_progress() {
         let tray_switch = crate::auth::AUTH_OPERATION_LOCK.lock().await;
-        let mut reopen = std::pin::pin!(reopen_closed_codex_desktop("unknown".into()));
+        let mut reopen = std::pin::pin!(reopen_closed_codex_desktop("unknown".into(), None));
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut reopen)
             .await
             .is_err());

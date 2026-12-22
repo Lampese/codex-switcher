@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DesktopReopenPreference } from "../lib/desktopReopen";
+import { KEEP_MINIMIZED_STORAGE_KEY, readKeepMinimized, type DesktopReopenPreference } from "../lib/desktopReopen";
 import type { CodexClosePreference } from "../lib/codexClosePreference";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
@@ -38,6 +38,8 @@ export function SettingsModal({
   const [saving, setSaving] = useState(false);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [keepMinimized, setKeepMinimized] = useState(readKeepMinimized);
+  const [minimizedError, setMinimizedError] = useState(false);
   const requestId = useRef(0);
   const desktop = isTauriRuntime();
 
@@ -50,6 +52,16 @@ export function SettingsModal({
       .catch((err) => console.error("Failed to read app version:", err));
     return () => { active = false; };
   }, [desktop]);
+
+  const saveKeepMinimized = (enabled: boolean) => {
+    try {
+      window.localStorage.setItem(KEEP_MINIMIZED_STORAGE_KEY, String(enabled));
+      setKeepMinimized(enabled);
+      setMinimizedError(false);
+    } catch {
+      setMinimizedError(true);
+    }
+  };
 
   const handleCheckForUpdates = () => {
     window.dispatchEvent(new Event(CHECK_FOR_UPDATES_EVENT));
@@ -193,6 +205,18 @@ export function SettingsModal({
           <p className="text-sm text-gray-500 dark:text-gray-400">
             Applies to detected Codex desktop apps on macOS and Windows. When switching accounts, the app reopens after the switch succeeds.
           </p>
+          {desktop && /Windows/i.test(navigator.userAgent) && (
+            <>
+              <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                <input type="checkbox" checked={keepMinimized} onChange={(event) => saveKeepMinimized(event.target.checked)} className="h-4 w-4 accent-orange-600" />
+                Keep Codex minimized on restart
+              </label>
+              <p className="text-sm text-gray-500 dark:text-gray-400">
+                If Codex was minimized before a force close, reopen it in the taskbar. Otherwise, restore its previous window size and position.
+              </p>
+              {minimizedError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the minimized window preference.</p>}
+            </>
+          )}
           <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
             <input
               type="checkbox"

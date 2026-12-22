@@ -154,6 +154,8 @@ ChatGPT account cards show **Re-login** for terminal refresh-token failures (`in
 
 For the active account, close Codex (including terminal sessions) or switch to another account first. If Codex is signed in to a different account than the active one in Switcher, re-login is refused so that login is not overwritten. Switcher checks this again before saving so a running Codex process cannot overwrite the renewed credentials. Inactive accounts can be renewed while Codex stays open. Cancelling before the login finishes leaves the saved credentials unchanged. API-key accounts do not use this OAuth flow.
 
+On Windows, when Switcher force-closes and reopens Codex, it tries to restore the window’s position and size. Minimized windows reopen normally or maximized by default. Enable **Keep Codex minimized on restart** in Settings to keep them in the taskbar during manual and automatic switches.
+
 When a switch needs to close Codex, enable **Auto-resume interrupted conversations after switching** in Settings or the close-and-switch confirmation dialog. Recovery scans local session logs modified in
 the last 24 hours, excludes internal subagent sessions, and queues `Continue the previous task.` for up to 32
 conversations whose latest failure has the `usage_limit_exceeded` error code

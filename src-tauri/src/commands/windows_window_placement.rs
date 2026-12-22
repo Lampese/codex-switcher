@@ -51,8 +51,8 @@ impl WindowProcess {
 }
 
 impl WindowPlacement {
-    fn for_reopen(mut self) -> Self {
-        if self.0.showCmd == SW_SHOWMINIMIZED as u32 {
+    pub(super) fn for_reopen(mut self, keep_minimized: bool) -> Self {
+        if !keep_minimized && self.0.showCmd == SW_SHOWMINIMIZED as u32 {
             self.0.showCmd = if self.0.flags & WPF_RESTORETOMAXIMIZED != 0 {
                 SW_SHOWMAXIMIZED as u32
             } else {
@@ -126,7 +126,7 @@ pub(super) fn restore_windows(
         .into_iter()
         .map(|(process, desired)| PlacementRestore {
             process,
-            desired: desired.for_reopen(),
+            desired,
             observation: None,
             submitted: None,
         })
@@ -304,7 +304,8 @@ mod tests {
                 flags,
                 ..Default::default()
             });
-            let restored = saved.for_reopen();
+            assert!(saved.matches(saved.for_reopen(true)));
+            let restored = saved.for_reopen(false);
             assert_eq!(restored.0.showCmd, show as u32);
             assert_eq!(restored.0.flags & WPF_RESTORETOMAXIMIZED, 0);
         }
@@ -324,7 +325,12 @@ mod tests {
         assert!(window_process().capture().is_none());
         assert!(WindowProcess::open(u32::MAX, &executable).is_err());
 
-        for show in [SW_SHOWNORMAL, SW_SHOWMAXIMIZED, SW_MINIMIZE] {
+        for (show, keep_minimized) in [
+            (SW_SHOWNORMAL, true),
+            (SW_SHOWMAXIMIZED, true),
+            (SW_MINIMIZE, false),
+            (SW_MINIMIZE, true),
+        ] {
             let original = TestWindow::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, [40, 50, 520, 360]);
             if show == SW_MINIMIZE {
                 unsafe { ShowWindow(original.0, SW_SHOWMAXIMIZED) };
@@ -368,12 +374,12 @@ mod tests {
                 DesktopTarget::WindowsExecutable(r"C:\different\Codex.exe".into()),
             );
             reopened.windows_executable = executable.clone();
-            restore_window_placements(&desktops, std::slice::from_ref(&reopened));
+            restore_window_placements(&desktops, std::slice::from_ref(&reopened), keep_minimized);
             assert_eq!(replacement.placement(), startup);
 
             reopened.target = DesktopTarget::WindowsExecutable(executable.clone());
-            restore_window_placements(&desktops, &[reopened]);
-            if show == SW_MINIMIZE {
+            restore_window_placements(&desktops, &[reopened], keep_minimized);
+            if show == SW_MINIMIZE && !keep_minimized {
                 expected.0 = if saved.0.flags & WPF_RESTORETOMAXIMIZED != 0 {
                     SW_SHOWMAXIMIZED as u32
                 } else {
@@ -381,6 +387,9 @@ mod tests {
                 };
             }
             assert_eq!(replacement.placement(), expected);
+            if keep_minimized {
+                assert!(saved.matches(read_placement(replacement.0).unwrap()));
+            }
         }
 
         assert_eq!(splash.placement().0, SW_SHOWNORMAL as u32);

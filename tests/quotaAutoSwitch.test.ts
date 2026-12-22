@@ -146,6 +146,7 @@ async function failingRun(options: {
       }
       if (command === "reopen_closed_codex_desktop") {
         assert.equal(args?.token, "reopen-1");
+        assert.equal(args?.keepMinimized, false);
         if (options.reopenFails) throw new Error("launch failed");
         if (options.trayChoice) active = "tray-choice";
       }
@@ -200,7 +201,16 @@ test("a tray switch before the desktop is back is kept and stops conversation re
   assert.equal(events.filter((event) => event === "switch").length, 1);
 });
 
-test("automatic desktop switch preserves conversation recovery when enabled and cancels on close rejection", async () => {
+test("automatic desktop switch preserves conversation recovery when enabled and cancels on close rejection", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: { getItem: (key: string) => key === "desktop-reopen-keep-minimized" ? "true" : null } },
+  });
   const events: string[] = [];
   const states: RecoveryState[] = [];
   let active = "source";
@@ -216,6 +226,7 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
       if (command === "prepare_codex_session_recovery") return 2 as T;
       if (command === "reopen_closed_codex_desktop") {
         assert.equal(args?.token, "reopen-1");
+        assert.equal(args?.keepMinimized, true);
         return undefined as T;
       }
       if (command === "resume_codex_session_recovery") {
