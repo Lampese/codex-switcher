@@ -822,6 +822,7 @@ function App() {
     const shouldReopen = desktopReopen.available && desktopReopen.reopen;
     let preparedRecoveryCount = 0;
     let reopened = false;
+    let closeStarted = false;
     setIsCompletingForceClose(true);
     try {
       if (accountId && autoResumeSessions && shouldReopen) {
@@ -837,6 +838,7 @@ function App() {
       } catch (err) {
         showWarmupToast(`Could not save close preference: ${formatWarmupError(err)}`, true);
       }
+      closeStarted = true;
       const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
       if (!result?.processInfo?.can_switch) {
         if (preparedRecoveryCount > 0) {
@@ -880,8 +882,12 @@ function App() {
       if (preparedRecoveryCount > 0) {
         await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
       }
-      console.error("Failed to switch account after closing Codex:", err);
-      showWarmupToast(`Switch failed after closing Codex: ${formatWarmupError(err)}`, true);
+      // The target is cleared below, so an open dialog would only close Codex.
+      setForceCloseConfirmOpen(false);
+      console.error("Failed to close Codex and switch account:", err);
+      showWarmupToast(closeStarted
+        ? `Switch failed after closing Codex: ${formatWarmupError(err)}`
+        : `Could not check running conversations, so Codex was left open and the account was not switched: ${formatWarmupError(err)}`, true);
     } finally {
       setPendingSwitchAccountId(null);
       setSwitchingId(null);
@@ -2294,7 +2300,7 @@ function App() {
                         ? "Requires a supported Codex desktop app to reopen."
                         : !desktopReopen.reopen
                           ? "Enable desktop reopening to auto-resume conversations. You can change this in Settings."
-                          : "Continue quota-stopped chats and, on macOS, running chats interrupted by the restart. This preference is saved in Settings."}
+                          : "Continue quota-stopped chats and, on macOS and Windows, running chats interrupted by the restart. This preference is saved in Settings."}
                   </p>
                 </div>
               )}
