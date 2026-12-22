@@ -201,6 +201,12 @@ fn close_codex_processes_with(
     } else {
         Vec::new()
     };
+    #[cfg(windows)]
+    let desktops = if reopen_desktop && force_close {
+        desktop_reopen::with_window_placements(desktops)
+    } else {
+        desktops
+    };
     Ok(terminate(&pids, desktops, force_close))
 }
 

@@ -180,7 +180,7 @@ fn has_exited(handle: HANDLE) -> bool {
     unsafe { GetExitCodeProcess(handle, &mut code) != 0 && code != STILL_ACTIVE }
 }
 
-fn image_path(handle: HANDLE) -> Option<String> {
+pub(super) fn image_path(handle: HANDLE) -> Option<String> {
     use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
 
     let mut buffer = vec![0_u16; 32_768];
