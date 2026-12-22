@@ -6,9 +6,9 @@ use tokio::sync::oneshot;
 
 use crate::auth::oauth_server::{start_oauth_login, wait_for_oauth_login, OAuthLoginResult};
 use crate::auth::{
-    add_account, finish_pending_auth_write, get_codex_auth_file, live_auth_generation,
-    live_auth_owner, load_accounts, lock_account_store, read_current_auth, save_accounts,
-    stage_auth_write,
+    add_account, check_live_auth_replaceable, finish_pending_auth_write, get_codex_auth_file,
+    live_auth_generation, live_auth_owner, load_accounts, lock_account_store, read_current_auth,
+    save_accounts, stage_auth_write,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AuthData, AuthDotJson, OAuthLoginInfo,
@@ -143,15 +143,16 @@ fn relogin_is_active(
     live: Option<&AuthDotJson>,
 ) -> Result<bool, String> {
     let selected = store.active_account_id.as_deref() == Some(id);
-    let owner = live
-        .map(|auth| live_auth_owner(store, auth))
-        .transpose()
+    let Some(auth) = live else {
+        return Ok(selected);
+    };
+    let owns_login = live_auth_owner(store, auth)
         .map_err(|_| "Codex is signed in to a different account or the login is ambiguous")?
-        .flatten();
-    if selected && owner.is_some_and(|a| a.id != id) {
+        .is_some_and(|a| a.id == id);
+    if selected && !owns_login {
         return Err("Codex is signed in to a different account".into());
     }
-    Ok(selected || owner.is_some_and(|a| a.id == id))
+    Ok(owns_login)
 }
 
 fn save_relogin(id: &str, new: StoredAccount) -> Result<StoredAccount, String> {
@@ -190,6 +191,7 @@ fn save_relogin_with_check(
     let updated = account.clone();
     if active {
         let path = get_codex_auth_file().map_err(|e| e.to_string())?;
+        check_live_auth_replaceable(&path, live.as_ref()).map_err(|e| format!("{e:#}"))?;
         let generation = live_auth_generation(live.as_ref()).map_err(|e| e.to_string())?;
         stage_auth_write(&mut store, id, &path, generation, true).map_err(|e| e.to_string())?;
         finish_pending_auth_write(&mut store).map_err(|e| format!("{e:#}"))?;
