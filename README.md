@@ -32,7 +32,7 @@
 - **macOS Dock Control** – Keep Codex Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
 - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
-- **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS chats interrupted by account switching
+- **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS and Windows chats interrupted by account switching
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
 
 ## Installation
@@ -144,20 +144,27 @@ cannot finish late and overwrite the account you just selected. Codex Switcher
 also avoids refreshing the active account while Codex or ChatGPT is running;
 close the running app before switching accounts.
 
-If an older Codex Switcher version already saved an invalid refresh token, sign
-in to that account again or remove and re-add it once. An invalidated token
-cannot be recovered locally.
+If an older Codex Switcher version already saved an invalid refresh token, use
+**Re-login** on that card to renew it in place, or remove and re-add it once. An
+invalidated token cannot be recovered locally.
+
+### Re-login after an authentication error
+
+ChatGPT account cards show **Re-login** for terminal refresh-token failures (`invalid_grant`, `refresh_token_reused`, `refresh_token_expired`, `refresh_token_invalidated`, or a missing refresh token); transient 401 and network errors ask you to retry first. Open **Re-login**, select **Start re-login**, and open the login link in your browser. Sign in with the original account and choose the same workspace. Switcher updates that saved account and refreshes usage while keeping its name, ID, and preferences. A different account or workspace is rejected.
+
+For the active account, close Codex (including terminal sessions) or switch to another account first. If Codex is signed in to a different account than the active one in Switcher, re-login is refused so that login is not overwritten. Switcher checks this again before saving so a running Codex process cannot overwrite the renewed credentials. Inactive accounts can be renewed while Codex stays open. Cancelling before the login finishes leaves the saved credentials unchanged. API-key accounts do not use this OAuth flow.
 
 When a switch needs to close Codex, enable **Auto-resume interrupted conversations after switching** in Settings or the close-and-switch confirmation dialog. Recovery scans local session logs modified in
 the last 24 hours, excludes internal subagent sessions, and queues `Continue the previous task.` for up to 32
 conversations whose latest failure has the `usage_limit_exceeded` error code
 or a message beginning with “You've hit your usage limit.” It skips conversations
 already continued, completed, or cancelled, and ignores error text quoted in
-chat messages or tool output. On macOS, it also captures unfinished chats whose logs
+chat messages or tool output. On macOS and Windows, it also captures unfinished chats whose logs
 are open in the Codex process tree before closing. Chats waiting for input or approval
 are excluded, and log changes are rechecked before delivery. Explicit aborts are
-never resumed, even if emitted during shutdown. Other platforms retain quota-error
-recovery. It is off by default and requires a Codex CLI
+never resumed, even if emitted during shutdown. If Windows file ownership cannot
+be verified, Switcher reports the error before closing Codex. Platforms without
+file ownership detection retain quota-error recovery. It is off by default and requires a Codex CLI
 supporting `codex queue` and a desktop app registered for `codex://` links.
 Enable desktop reopening as well. After a successful reopen, Switcher opens each
 queued conversation and waits up to 60 seconds for its recovery message in a new turn;
@@ -174,6 +181,47 @@ restarts, so retrying opens the pending chat without adding another continuation
 Recovery receipts retain safe CLI exit-status or 10-second timeout details across retries. CLI output is not stored. Older receipts remain readable but may lack those details. User-created forks remain eligible for recovery.
 This flow applies to switches through the main window that close and reopen Codex;
 tray-only switches and switches made while Codex is already closed do not run it.
+
+## Automatic account switching
+
+Enable **Auto-switch when the active account runs out of quota** in Settings.
+It is off by default. While the desktop Switcher is running, it checks once a
+minute and confirms exhaustion at 100% of either reported usage window. Accounts
+with credits available are still usable. Unknown quota and failed usage requests
+never trigger switching.
+
+Switcher checks other saved ChatGPT accounts in order, starting after the current
+account and wrapping around. It verifies available quota before switching, skips
+API-key accounts, and leaves the current account alone when none is available.
+It rechecks the active account before acting so a manual switch or quota reset
+cancels the automatic decision.
+
+When every active Codex session is a supported desktop app, enabling this setting
+permits automatically closing, switching, and reopening without the manual
+confirmation dialog, even when manual reopening is disabled, and preserves
+conversation recovery when **Auto-resume interrupted conversations after switching**
+is enabled. Closing is graceful unless **Force close** was explicitly selected in
+Settings. Unsaved work may be lost. If Codex is already closed, only the account
+changes. If a terminal CLI session is also running, automatic switching pauses and
+leaves all running processes alone. If switching fails after Codex closes,
+Switcher tries to reopen the desktop and shows the error.
+
+Automatic switching also waits while Codex is signed in to a different account than
+the active one in Switcher, so a login made elsewhere is never overwritten.
+
+Codex extensions in VS Code and Antigravity do not pause automatic switching. As
+with a manual switch, their background Codex process is stopped after the switch so
+it does not keep using the old account; a response in progress there is interrupted.
+
+The main window shows monitoring, no-capacity, success, and failure status, with a
+**Turn off auto-switch** button. A five-minute cooldown follows each switch or
+error. Manual switching stays available during quota checks and is blocked only while
+an automatic switch is in progress. Turning
+off cancels checks before closing starts; an already-started close/switch/reopen
+sequence finishes. Quota requests time out after 15 seconds. Keep Switcher running;
+quitting stops monitoring. On macOS 14+, background suspension is disabled for the
+main window so tray mode can keep monitoring. Hidden-window timing on older macOS
+and Windows is platform-dependent and has not been runtime-verified.
 
 ## macOS Dock and Menu Bar Mode
 

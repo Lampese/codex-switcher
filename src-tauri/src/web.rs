@@ -11,7 +11,7 @@ use tokio::runtime::Runtime;
 
 use crate::commands::{
     add_account_from_auth_json_text, add_account_from_file, cancel_login, check_codex_processes,
-    complete_login, delete_account, export_accounts_full_encrypted_bytes,
+    complete_login_queued, delete_account, export_accounts_full_encrypted_bytes,
     export_accounts_slim_text, fetch_usage, get_account_usage_stats, get_active_account_info,
     get_masked_account_ids, import_accounts_full_encrypted_bytes, import_accounts_slim_text,
     kill_codex_processes, list_accounts, refresh_account_metadata, refresh_all_accounts_usage,
@@ -40,6 +40,8 @@ struct RenameAccountArgs {
 struct LoginArgs {
     #[serde(alias = "account_name")]
     account_name: String,
+    #[serde(default, alias = "reauth_account_id")]
+    reauth_account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +59,8 @@ struct MaskedIdsArgs {
 struct CloseCodexArgs {
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
+    #[serde(default, alias = "require_all_desktops")]
+    require_all_desktops: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,13 +94,24 @@ pub fn run_lan_server(host: &str, port: u16) -> anyhow::Result<()> {
     println!("Codex Switcher web server listening on http://{address}");
     println!("Serving static files from {}", dist_dir.display());
 
-    for request in server.incoming_requests() {
-        if let Err(error) = handle_request(request, &runtime, &dist_dir) {
-            eprintln!("[web] request failed: {error:#}");
-        }
-    }
-
+    serve(&server, &runtime, &dist_dir);
     Ok(())
+}
+
+/// Commands run one at a time, because their account-file updates rely on it.
+/// Only cancelling a login and waiting for its browser step skip the queue.
+pub(crate) static COMMAND_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) fn serve(server: &Server, runtime: &Runtime, dist_dir: &Path) {
+    std::thread::scope(|scope| {
+        for request in server.incoming_requests() {
+            scope.spawn(move || {
+                if let Err(error) = handle_request(request, runtime, dist_dir) {
+                    eprintln!("[web] request failed: {error:#}");
+                }
+            });
+        }
+    });
 }
 
 fn handle_request(mut request: Request, runtime: &Runtime, dist_dir: &Path) -> anyhow::Result<()> {
@@ -111,7 +126,13 @@ fn handle_request(mut request: Request, runtime: &Runtime, dist_dir: &Path) -> a
     if method == Method::Post && url.starts_with("/api/invoke/") {
         let command = url.trim_start_matches("/api/invoke/");
         let payload = parse_request_json(&mut request)?;
-        let result = runtime.block_on(invoke_web_command(command, payload));
+        let result = runtime.block_on(async {
+            let _queued = match command {
+                "cancel_login" | "complete_login" => None,
+                _ => Some(COMMAND_QUEUE.lock().await),
+            };
+            invoke_web_command(command, payload).await
+        });
         match result {
             Ok(value) => respond_json(request, StatusCode(200), &value)?,
             Err(error) => respond_json(request, StatusCode(400), &json!({ "error": error }))?,
@@ -177,9 +198,9 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
         }
         "start_login" => {
             let args: LoginArgs = parse_args(payload)?;
-            to_json(start_login(args.account_name).await?)
+            to_json(start_login(args.account_name, args.reauth_account_id).await?)
         }
-        "complete_login" => to_json(complete_login().await?),
+        "complete_login" => to_json(complete_login_queued(&COMMAND_QUEUE).await?),
         "cancel_login" => to_json(cancel_login().await?),
         "export_accounts_slim_text" => to_json(export_accounts_slim_text().await?),
         "import_accounts_slim_text" => {
@@ -205,7 +226,14 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
         "check_codex_processes" => to_json(check_codex_processes().await?),
         "kill_codex_processes" => {
             let args: CloseCodexArgs = parse_args(payload)?;
-            to_json(kill_codex_processes(args.reopen_desktop, args.force_close).await?)
+            to_json(
+                kill_codex_processes(
+                    args.reopen_desktop,
+                    args.force_close,
+                    args.require_all_desktops,
+                )
+                .await?,
+            )
         }
         _ => Err(format!("Unsupported web command: {command}")),
     }

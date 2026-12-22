@@ -1,6 +1,6 @@
 [package]
 name = "codex-switcher"
-version = "0.2.25"
+version = "0.2.26"
 description = "A multi-account manager for Codex CLI"
 authors = ["lampese"]
 edition = "2021"
@@ -55,6 +55,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Kernel",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
