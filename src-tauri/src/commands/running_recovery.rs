@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub(super) struct RunningTurn {
     offset: u64,
+    pub(super) goal: bool,
 }
 
 #[cfg(not(windows))]
@@ -130,6 +131,7 @@ pub(super) fn capture(path: &Path) -> Option<RunningTurn> {
     let offset = file.metadata().ok()?.len();
     let lines = BufReader::new(file.take(offset)).lines();
     let mut active = false;
+    let mut goal = false;
     let mut waiting = HashSet::new();
     for line in lines {
         let value: Value = serde_json::from_str(&line.ok()?).ok()?;
@@ -138,6 +140,7 @@ pub(super) fn capture(path: &Path) -> Option<RunningTurn> {
             match payload["type"].as_str() {
                 Some("task_started" | "turn_started") => {
                     active = true;
+                    goal = payload["turn_attribution"]["turn_trigger"] == "goal";
                     waiting.clear();
                 }
                 Some("task_complete" | "turn_failed" | "turn_aborted" | "error") => active = false,
@@ -178,7 +181,7 @@ pub(super) fn capture(path: &Path) -> Option<RunningTurn> {
             }
         }
     }
-    (active && waiting.is_empty()).then_some(RunningTurn { offset })
+    (active && waiting.is_empty()).then_some(RunningTurn { offset, goal })
 }
 
 pub(super) fn still_interrupted(path: &Path, snapshot: &RunningTurn) -> bool {

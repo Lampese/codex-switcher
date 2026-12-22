@@ -333,15 +333,26 @@ fn take_desktops(
 pub async fn reopen_closed_codex_desktop(
     token: String,
     keep_minimized: Option<bool>,
+    recover_goals: Option<bool>,
+    expected_account_id: Option<String>,
 ) -> Result<(), String> {
-    // A tray switch may still be refreshing tokens. Let it finish first, or make
-    // it see the running desktop, so auth never changes while Codex starts.
+    // Keep the account stable during Goal reactivation and desktop startup.
     let auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
+    let desktops = take_desktops(
+        &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
+        &token,
+    )?;
+    if recover_goals == Some(true) {
+        tokio::task::spawn_blocking(super::ensure_codex_not_running)
+            .await
+            .map_err(|e| e.to_string())??;
+        // Automatic switching normally verifies the account after launch. Goals
+        // can start earlier, and a tray switch may have acquired the lock first.
+        if goal_account_matches(expected_account_id.as_deref()).await {
+            crate::commands::session_recovery::reactivate_pending_goals().await;
+        }
+    }
     tokio::task::spawn_blocking(move || {
-        let desktops = take_desktops(
-            &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
-            &token,
-        )?;
         super::ensure_codex_not_running()?;
         for desktop in &desktops {
             if !launch_desktop(&desktop.target) {
@@ -395,6 +406,19 @@ fn restore_window_placements(
     );
     for pid in pending {
         eprintln!("Could not confirm restored Codex window placement for PID {pid}");
+    }
+}
+
+async fn goal_account_matches(expected: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    match crate::commands::get_live_active_account_info().await {
+        Ok(active) => active.is_some_and(|account| account.id == expected),
+        Err(_) => {
+            eprintln!("Could not verify the active account for automatic Goal recovery");
+            false
+        }
     }
 }
 
@@ -465,13 +489,25 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn reopening_waits_for_an_account_switch_in_progress() {
         let tray_switch = crate::auth::AUTH_OPERATION_LOCK.lock().await;
-        let mut reopen = std::pin::pin!(reopen_closed_codex_desktop("unknown".into(), None));
+        let mut reopen = std::pin::pin!(reopen_closed_codex_desktop(
+            "unknown".into(),
+            Some(true),
+            None,
+            None
+        ));
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut reopen)
             .await
             .is_err());
         drop(tray_switch);
         // The unknown token is refused, so no real desktop is ever launched.
         assert!(reopen.await.unwrap_err().contains("expired"));
+    }
+
+    #[tokio::test]
+    async fn automatic_goal_recovery_requires_a_verified_live_account() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        assert!(!goal_account_matches(Some("next")).await);
+        assert!(goal_account_matches(None).await);
     }
 
     #[test]
