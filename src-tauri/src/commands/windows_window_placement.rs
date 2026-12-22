@@ -45,8 +45,12 @@ impl WindowProcess {
         Ok(Self { pid, handle })
     }
 
+    fn main_window(&self) -> Option<MainWindow> {
+        main_window(self.pid, unsafe { GetForegroundWindow() })
+    }
+
     pub(super) fn capture(&self) -> Option<WindowPlacement> {
-        main_window(self.pid, unsafe { GetForegroundWindow() }).map(|window| window.placement)
+        self.main_window().map(|window| window.placement)
     }
 }
 
@@ -94,26 +98,29 @@ impl PlacementRestore {
             return Ok(window_pid(window) == self.process.pid
                 && read_placement(window).is_some_and(|actual| self.desired.matches(actual)));
         }
-        let current = main_window(self.process.pid, std::ptr::null_mut());
-        let stable = current.as_ref().filter(|current| {
-            self.observation.as_ref().is_some_and(|last| {
-                last.handle == current.handle && last.placement.matches(current.placement)
-            })
-        });
-        if let Some(window) = stable {
-            if self.desired.matches(window.placement) {
-                return Ok(true);
-            }
-            let mut placement = self.desired.0;
-            placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-            if window_pid(window.handle) == self.process.pid {
-                if unsafe { SetWindowPlacement(window.handle, &placement) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                self.submitted = Some(window.handle);
-            }
+        let Some(window) = self.process.main_window() else {
+            return Ok(self.observation.is_some());
+        };
+        let Some(first) = &self.observation else {
+            self.observation = Some(window);
+            return Ok(false);
+        };
+        // A different window or placement may reflect a user action. Stop rather
+        // than treating the new position as another startup sample.
+        if first.handle != window.handle
+            || !first.placement.matches(window.placement)
+            || self.desired.matches(window.placement)
+            || window_pid(window.handle) != self.process.pid
+            || !read_placement(window.handle).is_some_and(|latest| first.placement.matches(latest))
+        {
+            return Ok(true);
         }
-        self.observation = current;
+        let mut placement = self.desired.0;
+        placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+        if unsafe { SetWindowPlacement(window.handle, &placement) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.submitted = Some(window.handle);
         Ok(false)
     }
 }
@@ -237,6 +244,7 @@ mod tests {
     };
     use super::*;
     use std::ptr::null_mut;
+    use std::sync::Mutex;
     use std::time::Duration;
     use windows_sys::Win32::{
         Foundation::HWND,
@@ -245,6 +253,9 @@ mod tests {
             WS_CAPTION, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         },
     };
+
+    // Window enumeration sees every test window in this process.
+    static WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestWindow(HWND);
 
@@ -312,7 +323,46 @@ mod tests {
     }
 
     #[test]
+    fn skips_restore_when_a_window_moves_or_minimizes_before_submission() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap();
+        let pid = std::process::id();
+        let executable = std::env::current_exe().unwrap();
+        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        let large = TestWindow::new(style, [40, 50, 520, 360]);
+        let small = TestWindow::new(style, [90, 85, 280, 200]);
+        assert_eq!(main_window(pid, small.0).unwrap().handle, small.0);
+        assert_eq!(main_window(pid, null_mut()).unwrap().handle, large.0);
+        let desired = read_placement(large.0).unwrap();
+        drop(large);
+
+        for minimize in [false, true] {
+            let mut restore = PlacementRestore {
+                process: WindowProcess::open(pid, &executable.to_string_lossy()).unwrap(),
+                desired,
+                observation: None,
+                submitted: None,
+            };
+            assert!(!restore.poll().unwrap());
+            let initial = small.placement();
+            if minimize {
+                unsafe { ShowWindow(small.0, SW_MINIMIZE) };
+            } else {
+                let mut moved = read_placement(small.0).unwrap().0;
+                moved.rcNormalPosition.left += 25;
+                moved.rcNormalPosition.right += 25;
+                assert_ne!(unsafe { SetWindowPlacement(small.0, &moved) }, 0);
+            }
+            let changed = small.placement();
+            assert_ne!(changed, initial);
+            assert!(restore.poll().unwrap());
+            assert!(restore.submitted.is_none());
+            assert_eq!(small.placement(), changed);
+        }
+    }
+
+    #[test]
     fn restores_normal_bounds_and_maximized_state_to_replacement_window() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap();
         let pid = std::process::id();
         let executable = std::env::current_exe()
             .unwrap()
