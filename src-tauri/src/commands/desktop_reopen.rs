@@ -346,11 +346,10 @@ pub async fn reopen_closed_codex_desktop(
         tokio::task::spawn_blocking(super::ensure_codex_not_running)
             .await
             .map_err(|e| e.to_string())??;
-        // Automatic switching normally verifies the account after launch. Goals
-        // can start earlier, and a tray switch may have acquired the lock first.
-        if goal_account_matches(expected_account_id.as_deref()).await {
-            crate::commands::session_recovery::reactivate_pending_goals().await;
-        }
+        // A tray switch can win the lock before either kind of reopen. In that
+        // case launch Desktop normally but discard both Goals and queued recovery.
+        let verified = goal_account_matches(expected_account_id.as_deref()).await;
+        crate::commands::session_recovery::prepare_reopen_recovery(verified).await?;
     }
     tokio::task::spawn_blocking(move || {
         super::ensure_codex_not_running()?;
@@ -411,12 +410,12 @@ fn restore_window_placements(
 
 async fn goal_account_matches(expected: Option<&str>) -> bool {
     let Some(expected) = expected else {
-        return true;
+        return false;
     };
     match crate::commands::get_live_active_account_info().await {
         Ok(active) => active.is_some_and(|account| account.id == expected),
         Err(_) => {
-            eprintln!("Could not verify the active account for automatic Goal recovery");
+            eprintln!("Could not verify the active account for conversation recovery");
             false
         }
     }
@@ -507,7 +506,7 @@ mod tests {
     async fn automatic_goal_recovery_requires_a_verified_live_account() {
         let _fixture = crate::auth::test_support::TestHome::new();
         assert!(!goal_account_matches(Some("next")).await);
-        assert!(goal_account_matches(None).await);
+        assert!(!goal_account_matches(None).await);
     }
 
     #[test]

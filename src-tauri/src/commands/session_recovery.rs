@@ -344,49 +344,39 @@ fn codex_binary() -> PathBuf {
 }
 
 // Run while Desktop is closed so it can acquire the rollout writer on launch.
-pub(super) async fn reactivate_pending_goals() {
+pub(super) async fn prepare_reopen_recovery(verified_account: bool) -> Result<(), String> {
+    if !verified_account {
+        return cancel_codex_session_recovery().await;
+    }
     let _guard = RECOVERY_LOCK.lock().await;
-    let mut candidates = match PENDING_RECOVERY.lock() {
-        Ok(pending) => pending.sessions.clone(),
-        Err(_) => return,
-    };
-    candidates.retain(StoppedSession::should_check_goal);
-    if candidates.is_empty() {
-        return;
-    }
-
-    let home = match crate::auth::get_codex_home() {
-        Ok(home) => home,
-        Err(error) => {
-            eprintln!("Could not locate Codex home for Goal recovery: {error}");
-            return;
-        }
-    };
-    let mut goals = running_goal_fallbacks(&candidates, &home);
-    // A read failure leaves ordinary chats on the queue path and known Goals on the
-    // open-only path. A possibly committed mutation has its own outcome.
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        reactivate_goals(&candidates, &home, &mut goals),
-    )
+    let mut candidates = PENDING_RECOVERY
+        .lock()
+        .map_err(|e| e.to_string())?
+        .sessions
+        .clone();
+    // Recheck the last turn after close, off the async worker: a rollout can
+    // change after preparation and may contain a whole conversation.
+    let (candidates, home, mut goals) = tokio::task::spawn_blocking(move || {
+        candidates.retain(StoppedSession::should_check_goal);
+        let home = crate::auth::get_codex_home().map_err(|e| e.to_string())?;
+        let goals = goal_fallbacks(&candidates, &home);
+        Ok::<_, String>((candidates, home, goals))
+    })
     .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(reason)) => eprintln!("Goal recovery helper stopped: {reason}"),
-        Err(_) => eprintln!("Goal recovery helper timed out"),
+    .map_err(|e| e.to_string())??;
+    if candidates.is_empty() {
+        return Ok(());
     }
-    if let Ok(mut pending) = PENDING_RECOVERY.lock() {
-        pending.goals = goals;
-    }
+    reactivate_goals(&candidates, &home, &mut goals).await?;
+    PENDING_RECOVERY.lock().map_err(|e| e.to_string())?.goals = goals;
+    Ok(())
 }
 
-fn running_goal_fallbacks(
-    candidates: &[StoppedSession],
-    home: &Path,
-) -> HashMap<String, GoalRecovery> {
+// Every candidate is Goal-attributed, even quota interruptions without a
+// running snapshot. A lookup failure must never route one to codex queue.
+fn goal_fallbacks(candidates: &[StoppedSession], home: &Path) -> HashMap<String, GoalRecovery> {
     candidates
         .iter()
-        .filter(|session| session.running.as_ref().is_some_and(|running| running.goal))
         .map(|session| {
             let outcome = goal_reopen_offset(session, home)
                 .map(|offset| {
@@ -420,7 +410,7 @@ async fn reactivate_goals(
     let mut command = tokio::process::Command::new(codex_binary());
     #[cfg(windows)]
     command.creation_flags(0x08000000);
-    let mut child = command
+    let Ok(mut child) = command
         .arg("app-server")
         .env("CODEX_HOME", home)
         .kill_on_drop(true)
@@ -428,20 +418,61 @@ async fn reactivate_goals(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|_| "Could not start Codex app server for Goal recovery".to_string())?;
-    let mut stdin = child.stdin.take().ok_or("Codex app server has no stdin")?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("Codex app server has no stdout")?;
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
-    reactivate_goals_on_server(candidates, home, outcomes, &mut stdin, &mut lines).await?;
-    drop(stdin);
-    while lines.next_line().await.is_ok_and(|line| line.is_some()) {}
-    child
-        .wait()
+    else {
+        eprintln!("Could not start Codex app server for Goal recovery");
+        return Ok(());
+    };
+    run_goal_helper(
+        &mut child,
+        candidates,
+        home,
+        outcomes,
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn run_goal_helper(
+    child: &mut tokio::process::Child,
+    candidates: &[StoppedSession],
+    home: &Path,
+    outcomes: &mut HashMap<String, GoalRecovery>,
+    budget: std::time::Duration,
+) -> Result<(), String> {
+    // Keep ownership outside the deadline so cancellation cannot leave a
+    // rollout writer racing Desktop startup.
+    let result = tokio::time::timeout(budget, async {
+        let mut stdin = child.stdin.take().ok_or("Codex app server has no stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("Codex app server has no stdout")?;
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        reactivate_goals_on_server(candidates, home, outcomes, &mut stdin, &mut lines).await?;
+        drop(stdin);
+        while lines.next_line().await.is_ok_and(|line| line.is_some()) {}
+        child
+            .wait()
+            .await
+            .map_err(|_| "Could not wait for Codex app server")?;
+        Ok::<_, String>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(reason)) => eprintln!("Goal recovery helper stopped: {reason}"),
+        Err(_) => eprintln!("Goal recovery helper timed out"),
+    }
+    // The helper may have exited on its own between the error and the
+    // termination request. Only a confirmed exit permits Desktop startup.
+    let _ = child.start_kill();
+    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
         .await
-        .map_err(|_| "Could not close Codex app server after Goal recovery")?;
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(
+            "Could not confirm Codex app server exit. Check the process before reopening Desktop.",
+        )?;
     Ok(())
 }
 
@@ -1327,7 +1358,7 @@ mod tests {
             running: Some(running),
         };
         assert!(session.should_check_goal());
-        let unresolved = super::running_goal_fallbacks(std::slice::from_ref(&session), &home);
+        let unresolved = super::goal_fallbacks(std::slice::from_ref(&session), &home);
         assert!(matches!(
             unresolved.get(&session.id),
             Some(super::GoalRecovery::Open(goal)) if !goal.active_confirmed
@@ -1343,7 +1374,7 @@ mod tests {
             },
         )
         .unwrap();
-        let unresolved = super::running_goal_fallbacks(std::slice::from_ref(&session), &home);
+        let unresolved = super::goal_fallbacks(std::slice::from_ref(&session), &home);
         assert!(matches!(
             unresolved.get(&session.id),
             Some(super::GoalRecovery::Failed(reason)) if reason.contains("still be queued")
@@ -1432,6 +1463,115 @@ mod tests {
         let error = quota_failure();
         std::fs::write(&path, format!("{old}\n{user}\n{goal}\n{error}\n")).unwrap();
         assert!(read_goal_turn(&path, offset).is_err());
+    }
+
+    #[tokio::test]
+    async fn mismatched_account_discards_pending_sessions_without_blocking_reopen() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        let session = super::StoppedSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            path: home.join("session.jsonl"),
+            running: None,
+        };
+        assert_eq!(super::store_pending_sessions(vec![session]).unwrap(), 1);
+        super::prepare_reopen_recovery(false).await.unwrap();
+        assert!(super::PENDING_RECOVERY.lock().unwrap().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_goals_with_unavailable_or_unreached_lookups_never_queue() {
+        use tokio::io::AsyncBufReadExt;
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let started =
+            event(json!({"type":"task_started", "turn_attribution":{"turn_trigger":"goal"}}));
+        let sessions = ["unavailable", "unsupported", "unreached"].map(|id| {
+            let session = super::StoppedSession {
+                id: id.into(),
+                path: home.join(format!("{id}.jsonl")),
+                running: None,
+            };
+            std::fs::write(&session.path, format!("{started}\n{}", quota_failure())).unwrap();
+            assert!(session.should_check_goal());
+            session
+        });
+        let mut outcomes = super::goal_fallbacks(&sessions, &home);
+        let replies = br#"{"id":0,"result":{}}
+{"id":1,"error":{"code":-32600}}
+{"id":3,"error":{"code":-32601}}
+"#;
+        super::reactivate_goals_on_server(
+            &sessions,
+            &home,
+            &mut outcomes,
+            &mut tokio::io::sink(),
+            &mut replies.as_slice().lines(),
+        )
+        .await
+        .unwrap();
+        let opened = std::cell::RefCell::new(Vec::new());
+        let report = super::recover_sessions(
+            sessions.to_vec(),
+            outcomes,
+            &home,
+            &home.join("missing-cli"),
+            |id| {
+                opened.borrow_mut().push(id);
+                async { Ok(()) }
+            },
+            |_| {},
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(opened.into_inner(), ["unavailable"]);
+        assert_eq!(
+            report
+                .unconfirmed
+                .iter()
+                .map(|notice| notice.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["unavailable", "unsupported", "unreached"]
+        );
+        assert!(report.failed.is_empty());
+        assert!(!home.join("switcher-recovery").exists());
+    }
+
+    #[test]
+    fn stalled_goal_helper() {
+        if std::env::var_os("SWITCHER_TEST_STALLED_HELPER").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_is_reaped_after_error_and_timeout() {
+        use std::process::Stdio;
+        for pipe_stdin in [false, true] {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .arg("stalled_goal_helper")
+                .env("SWITCHER_TEST_STALLED_HELPER", "1")
+                .stdin(if pipe_stdin {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            super::run_goal_helper(
+                &mut child,
+                &[],
+                std::path::Path::new("."),
+                &mut Default::default(),
+                std::time::Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+            assert!(child.try_wait().unwrap().is_some());
+        }
     }
 
     #[tokio::test]

@@ -856,7 +856,11 @@ function App() {
         } : null,
         async (token) => {
           try {
-            await invokeBackend("reopen_closed_codex_desktop", { ...desktopReopenArgs(token), recoverGoals: preparedRecoveryCount > 0 });
+            await invokeBackend("reopen_closed_codex_desktop", {
+              ...desktopReopenArgs(token),
+              recoverGoals: preparedRecoveryCount > 0,
+              expectedAccountId: accountId,
+            });
             reopened = true;
             showWarmupToast(accountId ? "Account switched. Codex desktop reopened." : "Codex desktop reopened.");
           } catch (err) {
