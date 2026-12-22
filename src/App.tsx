@@ -49,6 +49,7 @@ import { finishSessionRecovery, readAutoResumeSessions, writeAutoResumeSessions,
 import "./App.css";
 
 const AUTO_WARMUP_CHECK_INTERVAL_MS = 30 * 1000;
+const AUTO_SWITCH_EXCLUSIONS_STORAGE_KEY = "codex-switcher-auto-switch-excluded-accounts";
 const AUTO_WARMUP_RETRY_BACKOFF_MS = 60 * 1000;
 const LIMIT_FULL_THRESHOLD = 99.5;
 const ACCOUNT_SEARCH_THRESHOLD = 8;
@@ -269,6 +270,9 @@ function App() {
   const [autoResumeSessions, setAutoResumeSessions] = useState(() => readAutoResumeSessions());
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
+  const [autoSwitchExcludedIds, setAutoSwitchExcludedIds] = useState(
+    () => new Set(readStoredStringArray(AUTO_SWITCH_EXCLUSIONS_STORAGE_KEY))
+  );
   const autoSwitchEnabledRef = useRef(autoSwitchEnabled);
   autoSwitchEnabledRef.current = autoSwitchEnabled;
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
@@ -899,6 +903,7 @@ function App() {
 
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
+    excludedAccountIds: autoSwitchExcludedIds,
     blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || reloginAccount !== null || loading,
     switchAccount: async (target, sourceId, reopen) => {
       if (reopen) {
@@ -945,6 +950,20 @@ function App() {
       window.localStorage.setItem(AUTO_SWITCH_STORAGE_KEY, String(enabled));
       autoSwitchEnabledRef.current = enabled;
       setAutoSwitchEnabled(enabled);
+    } catch (error) {
+      showWarmupToast(`Could not save auto-switch preference: ${formatWarmupError(error)}`, true);
+    }
+  };
+
+  const toggleAutoSwitchAccount = (accountId: string) => {
+    if (autoSwitcher.switching.current) return;
+    autoSwitcher.cancelCheck();
+    const next = new Set(autoSwitchExcludedIds);
+    if (next.has(accountId)) next.delete(accountId);
+    else next.add(accountId);
+    try {
+      window.localStorage.setItem(AUTO_SWITCH_EXCLUSIONS_STORAGE_KEY, JSON.stringify([...next]));
+      setAutoSwitchExcludedIds(next);
     } catch (error) {
       showWarmupToast(`Could not save auto-switch preference: ${formatWarmupError(error)}`, true);
     }
@@ -2061,6 +2080,8 @@ function App() {
                       autoWarmupRunningIds.has(activeAccount.id)
                     )}
                     onToggleAutoWarmup={() => toggleAutoWarmupAccount(activeAccount.id)}
+                    autoSwitchIncluded={!autoSwitchExcludedIds.has(activeAccount.id)}
+                    onToggleAutoSwitch={autoSwitchEnabled ? toggleAutoSwitchAccount : undefined}
                   />
                 </section>
               )}
@@ -2159,6 +2180,8 @@ function App() {
                         autoWarmupRunningIds.has(account.id)
                       )}
                       onToggleAutoWarmup={() => toggleAutoWarmupAccount(account.id)}
+                      autoSwitchIncluded={!autoSwitchExcludedIds.has(account.id)}
+                      onToggleAutoSwitch={autoSwitchEnabled ? toggleAutoSwitchAccount : undefined}
                     />
                   ))}
                 </div>

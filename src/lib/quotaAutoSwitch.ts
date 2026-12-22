@@ -25,12 +25,13 @@ export function quotaState(usage: UsageInfo): "available" | "exhausted" | "unkno
 }
 
 interface AutoSwitchDependencies {
+  excludedAccountIds?: ReadonlySet<string>;
   invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
   cancelled: () => boolean;
   switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean) => Promise<void>;
 }
 
-export async function checkQuotaAutoSwitch({ invoke, cancelled, switchAccount }: AutoSwitchDependencies): Promise<{ message: string; switched: boolean }> {
+export async function checkQuotaAutoSwitch({ excludedAccountIds, invoke, cancelled, switchAccount }: AutoSwitchDependencies): Promise<{ message: string; switched: boolean }> {
   const result = (message: string, switched = false) => ({ message, switched });
   const active = await invoke<AccountInfo | null>("get_live_active_account_info");
   if (!active || active.auth_mode === "api_key") return result("Waiting for Codex to be signed in to the active ChatGPT account.");
@@ -43,7 +44,7 @@ export async function checkQuotaAutoSwitch({ invoke, cancelled, switchAccount }:
   const candidates = [...accounts.slice(index + 1), ...accounts.slice(0, index)];
   for (const candidate of candidates) {
     if (cancelled()) return result("Auto-switch check cancelled.");
-    if (candidate.auth_mode === "api_key") continue;
+    if (candidate.auth_mode === "api_key" || excludedAccountIds?.has(candidate.id)) continue;
     let candidateUsage: UsageInfo;
     try { candidateUsage = await invoke<UsageInfo>("get_usage", { accountId: candidate.id }); }
     catch { continue; }
@@ -61,7 +62,7 @@ export async function checkQuotaAutoSwitch({ invoke, cancelled, switchAccount }:
     await switchAccount(candidate, active.id, reopen);
     return result("Account switched automatically. Monitoring resumes in five minutes.", true);
   }
-  return result("No other account has confirmed available quota. Checking again next minute.");
+  return result("No other eligible account has confirmed available quota. Checking again next minute.");
 }
 
 export async function runAutomaticDesktopSwitch(options: {
