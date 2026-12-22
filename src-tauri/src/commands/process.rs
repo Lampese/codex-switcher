@@ -868,10 +868,61 @@ fn windows_bundled_backend(root: &WindowsCodexProcess, child: &WindowsCodexProce
         return false;
     };
     windows_process_path(child).strip_prefix(directory) == Some("\\resources\\codex.exe")
-        && matches!(
-            windows_first_argument(&child.command_line),
-            Some("app-server" | "exec-server")
-        )
+        && windows_backend_command(&child.command_line)
+}
+
+// Desktop passes configuration and feature overrides before the subcommand.
+// Never search later arguments: a CLI prompt or option value can name a server.
+#[cfg(any(windows, test))]
+fn windows_backend_command(command: &str) -> bool {
+    let Some(mut args) = windows_command_arguments(command) else {
+        return false;
+    };
+    loop {
+        match take_windows_argument(&mut args) {
+            Some("app-server" | "exec-server") => return true,
+            Some("-c" | "--config" | "--enable" | "--disable") => {
+                if !take_windows_argument(&mut args)
+                    .is_some_and(|value| !value.is_empty() && !value.starts_with('-'))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+// Only argument boundaries matter here. An odd run of backslashes escapes
+// the following quote, so spaces inside a quoted config stay part of its value.
+#[cfg(any(windows, test))]
+fn take_windows_argument<'a>(args: &mut &'a str) -> Option<&'a str> {
+    let input = args.trim_start_matches([' ', '\t']);
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut end = input.len();
+    for (i, ch) in input.char_indices() {
+        match ch {
+            ' ' | '\t' if !quoted => {
+                end = i;
+                break;
+            }
+            '"' if !escaped => quoted = !quoted,
+            _ => {}
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    if quoted || end == 0 {
+        return None;
+    }
+    *args = &input[end..];
+    let token = &input[..end];
+    Some(
+        token
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(token),
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -886,13 +937,19 @@ fn windows_process_path(process: &WindowsCodexProcess) -> String {
 
 #[cfg(any(windows, test))]
 fn windows_first_argument(command: &str) -> Option<&str> {
+    windows_command_arguments(command)?
+        .split_whitespace()
+        .next()
+}
+
+#[cfg(any(windows, test))]
+fn windows_command_arguments(command: &str) -> Option<&str> {
     let command = command.trim_start();
-    let args = if let Some(quoted) = command.strip_prefix('"') {
-        quoted.split_once('"')?.1
+    if let Some(quoted) = command.strip_prefix('"') {
+        Some(quoted.split_once('"')?.1)
     } else {
-        command.split_once(char::is_whitespace)?.1
-    };
-    args.split_whitespace().next()
+        Some(command.split_once(char::is_whitespace)?.1)
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1630,6 +1687,71 @@ mod tests {
         ];
 
         assert_eq!(classify_windows_codex_processes(&processes), (vec![], 2));
+    }
+
+    #[test]
+    fn windows_desktop_servers_accept_global_options_but_not_cli_arguments() {
+        let app = r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0_x64__2p2nqsd0c76g0\app";
+        let desktop = format!(r"{app}\ChatGPT.exe");
+        let backend = format!(r"{app}\resources\codex.exe");
+        let child = |pid, parent, args: &str| {
+            windows_process(
+                "codex.exe",
+                pid,
+                parent,
+                &backend,
+                &format!(r#""{backend}" {args}"#),
+                "",
+            )
+        };
+        let mut tree = vec![
+            windows_process(
+                "ChatGPT.exe",
+                100,
+                1,
+                &desktop,
+                &format!(r#""{desktop}""#),
+                "Codex",
+            ),
+            windows_process(
+                "ChatGPT.exe",
+                101,
+                100,
+                &desktop,
+                &format!(r#""{desktop}" --type=utility"#),
+                "",
+            ),
+            child(
+                102,
+                101,
+                r#"-c "setting=\"two words\"" app-server --analytics"#,
+            ),
+            child(
+                103,
+                100,
+                r#"-c a=1 --enable feature -c "b = 2" exec-server"#,
+            ),
+        ];
+        assert!(!super::windows_auth_process_running(&tree));
+        assert_eq!(
+            super::select_windows_recovery_targets(&tree),
+            std::collections::HashSet::from([100, 101, 102, 103])
+        );
+        for args in [
+            r#"exec "explain app-server""#,
+            r#"-c "name=foo app-server bar" resume"#,
+            "-c a=1 exec app-server",
+            "--enable exec-server",
+            "-C app-server",
+            "-- app-server",
+            "-c --enable app-server",
+            r#"-c "unterminated app-server"#,
+        ] {
+            tree.push(child(104, 100, args));
+            assert!(super::windows_auth_process_running(&tree), "{args}");
+            assert!(!super::select_windows_recovery_targets(&tree).contains(&104));
+            tree.pop();
+        }
     }
 
     #[test]
