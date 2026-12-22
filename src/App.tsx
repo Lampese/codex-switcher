@@ -3,6 +3,7 @@ import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
 import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useProviderAccounts } from "./hooks/useProviderAccounts";
+import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
@@ -12,7 +13,8 @@ import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
 import { ProviderTabView } from "./components/ProviderTabView";
-import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, ProviderTab, UsageInfo } from "./types";
+import { WarmupActions } from "./components/WarmupActions";
+import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, ExternalProvider, ProviderTab, UsageInfo, WarmupSummary } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -31,7 +33,6 @@ import {
   AUTO_WARMUP_ALL_CHANGED_EVENT,
   AUTO_WARMUP_LEDGER_STORAGE_KEY,
   TIMED_WARMUP_LEDGER_STORAGE_KEY,
-  normalizeTimedWarmupTimes,
   readAutoWarmupAllEnabled,
   readTimedWarmupEnabled,
   readTimedWarmupTimes,
@@ -260,9 +261,7 @@ function App() {
   const [timedWarmupTimes, setTimedWarmupTimes] = useState<string[]>(() =>
     readTimedWarmupTimes()
   );
-  const [isTimedWarmupOpen, setIsTimedWarmupOpen] = useState(false);
   const [timedWarmupRunning, setTimedWarmupRunning] = useState(false);
-  const [timedWarmupDraft, setTimedWarmupDraft] = useState("");
   const [maskedAccounts, setMaskedAccounts] = useState<Set<string>>(new Set());
   const [accountSearchQuery, setAccountSearchQuery] = useState("");
   const [isAccountSearchOpen, setIsAccountSearchOpen] = useState(false);
@@ -537,20 +536,6 @@ function App() {
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [isNavMenuOpen]);
-
-  useEffect(() => {
-    if (!isTimedWarmupOpen) return;
-
-    const handleClickOutside = (event: MouseEvent) => {
-      if (!navMenuRef.current) return;
-      if (!navMenuRef.current.contains(event.target as Node)) {
-        setIsTimedWarmupOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isTimedWarmupOpen]);
 
   useEffect(() => {
     applyTheme(themeMode);
@@ -979,6 +964,48 @@ function App() {
     }
   };
 
+  const handleProviderWarmupAll = async () => {
+    setProviderWarmingAll(true);
+    try {
+      const summary = await providerState.warmupAllAccounts();
+      if (summary.total_accounts === 0) {
+        showWarmupToast("No accounts available for warm-up", true);
+      } else if (summary.failed_account_ids.length === 0) {
+        showWarmupToast(
+          `Warm-up sent for all ${summary.warmed_accounts} account${summary.warmed_accounts === 1 ? "" : "s"}`
+        );
+      } else {
+        showWarmupToast(
+          `Warmed ${summary.warmed_accounts}/${summary.total_accounts}. Failed: ${summary.failed_account_ids.length}`,
+          true
+        );
+      }
+    } catch (err) {
+      showWarmupToast(`Warm-up all failed: ${formatWarmupError(err)}`, true);
+    } finally {
+      setProviderWarmingAll(false);
+    }
+  };
+
+  const handleProviderTimedWarmup = useCallback(
+    (provider: ExternalProvider, summary: WarmupSummary | null) => {
+      const label = provider === "antigravity" ? "Antigravity" : "Claude";
+      if (!summary) {
+        showWarmupToast(`Timed ${label} warm-up failed`, true);
+      } else if (summary.total_accounts > 0) {
+        const failed = summary.failed_account_ids.length;
+        showWarmupToast(
+          `Timed ${label} warm-up: ${summary.warmed_accounts} ok${failed ? `, ${failed} failed` : ""}`,
+          failed > 0
+        );
+      }
+    },
+    [showWarmupToast]
+  );
+  const claudeTimer = useProviderTimedWarmup("claude", handleProviderTimedWarmup);
+  const antigravityTimer = useProviderTimedWarmup("antigravity", handleProviderTimedWarmup);
+  const providerTimers = { claude: claudeTimer, antigravity: antigravityTimer };
+
   const handleWarmupAll = async () => {
     try {
       setIsWarmingAll(true);
@@ -1308,32 +1335,6 @@ function App() {
     timedWarmupTargetCount,
     runTimedWarmup,
   ]);
-
-  const handleAddTimedWarmupTime = useCallback(() => {
-    const normalized = normalizeTimedWarmupTimes([timedWarmupDraft]);
-    if (normalized.length === 0) return;
-    setTimedWarmupTimes((prev) =>
-      normalizeTimedWarmupTimes([...prev, normalized[0]])
-    );
-    setTimedWarmupDraft("");
-  }, [timedWarmupDraft]);
-
-  const handleRemoveTimedWarmupTime = useCallback((time: string) => {
-    setTimedWarmupTimes((prev) => prev.filter((entry) => entry !== time));
-  }, []);
-
-  const timedWarmupLabel = useMemo(() => {
-    if (timedWarmupRunning) return "Timed warming...";
-    if (!timedWarmupEnabled || timedWarmupTimes.length === 0) return "Timed: off";
-
-    const now = new Date();
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
-    const upcoming = timedWarmupTimes.find((time) => {
-      const [hours, minutes] = time.split(":").map(Number);
-      return hours * 60 + minutes > nowMinutes;
-    });
-    return `Timed: ${upcoming ?? timedWarmupTimes[0]}`;
-  }, [timedWarmupEnabled, timedWarmupRunning, timedWarmupTimes]);
 
   const handleExportSlimText = async () => {
     setConfigModalMode("slim_export");
@@ -1754,18 +1755,6 @@ function App() {
               >
                 <span className={isRefreshing ? "animate-spin inline-block" : ""}>↻</span>
               </button>
-              <button
-                onClick={() => void handleWarmupAll()}
-                disabled={isWarmingAll || accounts.length === 0}
-                className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors disabled:opacity-50 shrink-0 ${
-                  isWarmingAll
-                    ? "bg-amber-100 text-amber-500 dark:bg-amber-900/30 dark:text-amber-300"
-                    : "bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40"
-                }`}
-                title={isWarmingAll ? "Warming up all accounts" : "Warm up all accounts"}
-              >
-                <span className={isWarmingAll ? "animate-pulse" : ""}>⚡</span>
-              </button>
               {isAccountSearchEnabled && (
                 <button
                   onClick={() => {
@@ -1835,34 +1824,6 @@ function App() {
                     >
                       <span className={providerRefreshing ? "animate-spin inline-block" : ""}>↻</span>
                     </button>
-                    <button
-                      onClick={async () => {
-                        setProviderWarmingAll(true);
-                        try {
-                          const summary = await providerState.warmupAllAccounts();
-                          if (summary.total_accounts === 0) {
-                            showWarmupToast("No accounts available for warm-up", true);
-                          } else if (summary.failed_account_ids.length === 0) {
-                            showWarmupToast(`Warm-up sent for all ${summary.warmed_accounts} account${summary.warmed_accounts === 1 ? "" : "s"}`);
-                          } else {
-                            showWarmupToast(`Warmed ${summary.warmed_accounts}/${summary.total_accounts}. Failed: ${summary.failed_account_ids.length}`, true);
-                          }
-                        } catch (err) {
-                          showWarmupToast(`Warm-up all failed: ${formatWarmupError(err)}`, true);
-                        } finally {
-                          setProviderWarmingAll(false);
-                        }
-                      }}
-                      disabled={providerWarmingAll || providerState.accounts.length === 0}
-                      className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors disabled:opacity-50 shrink-0 ${
-                        providerWarmingAll
-                          ? "bg-amber-100 text-amber-500 dark:bg-amber-900/30 dark:text-amber-300"
-                          : "bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40"
-                      }`}
-                      title={providerWarmingAll ? "Warming up all accounts" : "Warm up all accounts"}
-                    >
-                      <span className={providerWarmingAll ? "animate-pulse" : ""}>⚡</span>
-                    </button>
                   </>
                 );
               })()}
@@ -1870,7 +1831,6 @@ function App() {
               <div className="relative" ref={navMenuRef}>
                 <button
                   onClick={() => {
-                    setIsTimedWarmupOpen(false);
                     setIsNavMenuOpen((prev) => !prev);
                   }}
                   className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
@@ -1900,43 +1860,6 @@ function App() {
                     <button
                       onClick={() => {
                         setIsNavMenuOpen(false);
-                        setAutoWarmupAllEnabled((prev) => !prev);
-                      }}
-                      disabled={accounts.length === 0}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      <span>Auto Warm Up</span>
-                      <span
-                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                          autoWarmupAllEnabled
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
-                            : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
-                        }`}
-                      >
-                        {headerAutoWarmupLabel}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsNavMenuOpen(false);
-                        setIsTimedWarmupOpen((prev) => !prev);
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      <span>Timer</span>
-                      <span
-                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                          timedWarmupEnabled
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
-                            : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
-                        }`}
-                      >
-                        {timedWarmupLabel}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsNavMenuOpen(false);
                         setThemeMode((prev) => (prev === "dark" ? "light" : "dark"));
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
@@ -1948,69 +1871,78 @@ function App() {
                     </button>
                   </div>
                 )}
-                {isTimedWarmupOpen && (
-                  <div className="absolute right-0 z-20 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
-                    <label className="flex items-center justify-between text-sm font-medium text-gray-800 dark:text-gray-100">
-                      <span>Timed warm-up</span>
-                      <input
-                        type="checkbox"
-                        checked={timedWarmupEnabled}
-                        onChange={(e) => setTimedWarmupEnabled(e.target.checked)}
-                        className="h-4 w-4 accent-emerald-600"
-                      />
-                    </label>
-                    <div className="mt-3 space-y-1">
-                      {timedWarmupTimes.length === 0 ? (
-                        <p className="text-xs italic text-gray-400 dark:text-gray-500">
-                          No times added yet.
-                        </p>
-                      ) : (
-                        timedWarmupTimes.map((time) => (
-                          <div
-                            key={time}
-                            className="flex items-center justify-between rounded-md bg-gray-50 px-2 py-1 text-sm dark:bg-gray-800"
-                          >
-                            <span className="font-mono text-gray-800 dark:text-gray-100">
-                              {time}
-                            </span>
-                            <button
-                              onClick={() => handleRemoveTimedWarmupTime(time)}
-                              className="text-gray-400 transition-colors hover:text-red-500"
-                              title={`Remove ${time}`}
-                            >
-                              ✕
-                            </button>
-                          </div>
-                        ))
-                      )}
-                    </div>
-
-                    <div className="mt-3 flex items-center gap-2">
-                      <input
-                        type="time"
-                        value={timedWarmupDraft}
-                        onChange={(e) => setTimedWarmupDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") handleAddTimedWarmupTime();
-                        }}
-                        className="h-8 flex-1 rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-800 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"
-                      />
-                      <button
-                        onClick={handleAddTimedWarmupTime}
-                        disabled={!timedWarmupDraft}
-                        className="h-8 rounded-md bg-gray-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-black dark:hover:bg-neutral-900"
-                      >
-                        Add
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
+            </div>
+          </div>
+
+          {/* Provider Switcher Tabs */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
+            <div className="flex items-center gap-1.5">
+            {(
+              [
+                { id: "codex", label: "Codex" },
+                { id: "antigravity", label: "Antigravity" },
+                { id: "claude", label: "Claude" },
+              ] as const
+            ).map((tab) => {
+              const isSelected = activeProvider === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveProvider(tab.id)}
+                  className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
+                    isSelected
+                      ? "bg-gray-900 text-white shadow-sm dark:bg-gray-100 dark:text-gray-900"
+                      : "text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeExternalProvider ? (
+                <WarmupActions
+                  key={activeExternalProvider}
+                  warmingAll={providerWarmingAll}
+                  warmupDisabled={providerState.accounts.length === 0}
+                  onWarmupAll={() => void handleProviderWarmupAll()}
+                  autoLabel="Auto: off"
+                  autoEnabled={false}
+                  autoDisabled
+                  autoTitle="Auto warm-up is not available for this provider yet"
+                  onToggleAuto={() => {}}
+                  timerEnabled={providerTimers[activeExternalProvider].enabled}
+                  timerRunning={providerTimers[activeExternalProvider].running}
+                  timerTimes={providerTimers[activeExternalProvider].times}
+                  onTimerEnabledChange={providerTimers[activeExternalProvider].setEnabled}
+                  onTimerTimesChange={providerTimers[activeExternalProvider].setTimes}
+                />
+              ) : (
+                <WarmupActions
+                  key="codex"
+                  warmingAll={isWarmingAll}
+                  warmupDisabled={accounts.length === 0}
+                  onWarmupAll={() => void handleWarmupAll()}
+                  autoLabel={headerAutoWarmupLabel}
+                  autoEnabled={autoWarmupAllEnabled}
+                  autoDisabled={accounts.length === 0}
+                  autoTitle="Warm up every account when a new limit window opens"
+                  onToggleAuto={() => setAutoWarmupAllEnabled((prev) => !prev)}
+                  timerEnabled={timedWarmupEnabled}
+                  timerRunning={timedWarmupRunning}
+                  timerTimes={timedWarmupTimes}
+                  onTimerEnabledChange={setTimedWarmupEnabled}
+                  onTimerTimesChange={setTimedWarmupTimes}
+                />
+              )}
               {activeProvider === "codex" && (
               <div className="relative" ref={actionsMenuRef}>
                 <button
                   onClick={() => setIsActionsMenuOpen((prev) => !prev)}
-                  className="h-10 px-4 py-2 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
+                  className="h-9 px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
                 >
                   Account ▾
                 </button>
@@ -2072,39 +2004,12 @@ function App() {
               {activeExternalProvider && (
                 <button
                   onClick={() => setProviderAddOpen(true)}
-                  className="h-10 px-4 py-2 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
+                  className="h-9 px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
                 >
                   + Account
                 </button>
               )}
             </div>
-          </div>
-
-          {/* Provider Switcher Tabs */}
-          <div className="mt-3 flex items-center gap-1.5 border-t border-gray-100 pt-3 dark:border-gray-800">
-            {(
-              [
-                { id: "codex", label: "Codex" },
-                { id: "antigravity", label: "Antigravity" },
-                { id: "claude", label: "Claude" },
-              ] as const
-            ).map((tab) => {
-              const isSelected = activeProvider === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveProvider(tab.id)}
-                  className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
-                    isSelected
-                      ? "bg-gray-900 text-white shadow-sm dark:bg-gray-100 dark:text-gray-900"
-                      : "text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
           </div>
         </div>
       </header>

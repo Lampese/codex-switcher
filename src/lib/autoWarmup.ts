@@ -1,3 +1,5 @@
+import type { ExternalProvider } from "../types";
+
 export const AUTO_WARMUP_ALL_STORAGE_KEY = "codex-switcher-auto-warmup-all";
 export const AUTO_WARMUP_ACCOUNTS_STORAGE_KEY = "codex-switcher-auto-warmup-accounts";
 export const AUTO_WARMUP_LEDGER_STORAGE_KEY = "codex-switcher-auto-warmup-last-success";
@@ -6,6 +8,11 @@ export const AUTO_WARMUP_ALL_CHANGED_EVENT = "auto-warmup-all-changed";
 export const TIMED_WARMUP_ENABLED_STORAGE_KEY = "codex-switcher-timed-warmup-enabled";
 export const TIMED_WARMUP_TIMES_STORAGE_KEY = "codex-switcher-timed-warmup-times";
 export const TIMED_WARMUP_LEDGER_STORAGE_KEY = "codex-switcher-timed-warmup-last-fire";
+
+// Codex keeps the original keys, so existing settings survive the update.
+function timedKey(key: string, provider?: ExternalProvider): string {
+  return provider ? `${key}-${provider}` : key;
+}
 
 export function readAutoWarmupAllEnabled(): boolean {
   if (typeof window === "undefined") return false;
@@ -37,27 +44,27 @@ export function normalizeTimedWarmupTimes(times: readonly string[]): string[] {
   return Array.from(valid).sort();
 }
 
-export function readTimedWarmupEnabled(): boolean {
+export function readTimedWarmupEnabled(provider?: ExternalProvider): boolean {
   if (typeof window === "undefined") return false;
   try {
     return (
-      window.localStorage.getItem(TIMED_WARMUP_ENABLED_STORAGE_KEY) === "true"
+      window.localStorage.getItem(timedKey(TIMED_WARMUP_ENABLED_STORAGE_KEY, provider)) === "true"
     );
   } catch {
     return false;
   }
 }
 
-export function writeTimedWarmupEnabled(enabled: boolean): void {
+export function writeTimedWarmupEnabled(enabled: boolean, provider?: ExternalProvider): void {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(TIMED_WARMUP_ENABLED_STORAGE_KEY, String(enabled));
+  window.localStorage.setItem(timedKey(TIMED_WARMUP_ENABLED_STORAGE_KEY, provider), String(enabled));
 }
 
-export function readTimedWarmupTimes(): string[] {
+export function readTimedWarmupTimes(provider?: ExternalProvider): string[] {
   if (typeof window === "undefined") return [];
   try {
     const parsed = JSON.parse(
-      window.localStorage.getItem(TIMED_WARMUP_TIMES_STORAGE_KEY) ?? "[]"
+      window.localStorage.getItem(timedKey(TIMED_WARMUP_TIMES_STORAGE_KEY, provider)) ?? "[]"
     );
     return Array.isArray(parsed) ? normalizeTimedWarmupTimes(parsed) : [];
   } catch {
@@ -65,10 +72,48 @@ export function readTimedWarmupTimes(): string[] {
   }
 }
 
-export function writeTimedWarmupTimes(times: readonly string[]): void {
+export function writeTimedWarmupTimes(
+  times: readonly string[],
+  provider?: ExternalProvider
+): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(
-    TIMED_WARMUP_TIMES_STORAGE_KEY,
+    timedKey(TIMED_WARMUP_TIMES_STORAGE_KEY, provider),
     JSON.stringify(normalizeTimedWarmupTimes(times))
   );
+}
+
+export function getTimedWarmupLabel(
+  enabled: boolean,
+  times: readonly string[],
+  running: boolean,
+  now = new Date()
+): string {
+  if (running) return "Timed warming...";
+  if (!enabled || times.length === 0) return "Timed: off";
+  const current = formatTime(now);
+  return `Timed: ${times.find((time) => time > current) ?? times[0]}`;
+}
+
+function formatTime(date: Date): string {
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * True once per scheduled minute and day. A time missed while asleep is
+ * skipped, the same as for Codex.
+ */
+export function claimTimedWarmup(
+  times: readonly string[],
+  provider: ExternalProvider,
+  now = new Date(),
+  storage: Pick<Storage, "getItem" | "setItem"> = window.localStorage
+): boolean {
+  const time = formatTime(now);
+  if (!times.includes(time)) return false;
+  const slot = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()} ${time}`;
+  const key = timedKey(TIMED_WARMUP_LEDGER_STORAGE_KEY, provider);
+  if (storage.getItem(key) === slot) return false;
+  storage.setItem(key, slot);
+  return true;
 }
