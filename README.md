@@ -254,7 +254,20 @@ file ownership detection retain quota-error recovery. It is off by default and r
 supporting `codex queue` and a desktop app registered for `codex://` links.
 Enable desktop reopening as well. After a successful reopen, Switcher opens each
 queued conversation and waits up to 60 seconds for its recovery message in a new turn;
-queue acceptance alone is not reported as success. The entire recovery run is capped
+queue acceptance alone is not reported as success. An interrupted active Goal resumes
+when its thread opens. For a quota-limited Goal, Switcher first reactivates the existing
+Goal through Codex's app server while Desktop is closed. Switcher checks for a new Goal
+turn and reports when it cannot verify one. If Switcher cannot confirm that the
+temporary server has exited, it leaves Desktop closed. On macOS and Linux,
+a direct native Codex launch can time out or disconnect without blocking
+Desktop once the helper process group is gone. Switcher trusts native binaries
+in the standard Codex and ChatGPT application bundles and Homebrew Codex cask
+locations after resolving symlinks. Custom installs, scripts and unrecognized
+paths are treated as possible wrappers. Only possible wrappers require
+checking for new app servers and a completed protocol exchange, because a
+wrapper can start its server outside that group. Check for a remaining server
+before reopening Desktop manually. Older Codex rollouts without turn
+attribution use message recovery. The entire recovery run is capped
 at two minutes, with live progress in the main window. Results stay visible until
 dismissed, listing every conversation that needs attention with an **Open conversation**
 button. Conversations not attempted before the limit are listed too; pending messages
