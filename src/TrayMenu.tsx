@@ -5,14 +5,16 @@ import type {
   DockDisplayMode,
   ExternalProvider,
   ProviderAccountInfo,
+  ProviderTab,
   UsageInfo,
 } from "./types";
 import { BetaBadge } from "./components/BetaBadge";
 import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
+import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
 import { readCarryChats } from "./lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
 import { readProviderMaskedIds } from "./lib/providerMasks";
-import { describeSides, describeSwitchTargets } from "./lib/providerSides";
+import { describeSides, findActive, isTerminalSwitch } from "./lib/providerSides";
 import {
   applyTheme,
   syncThemeFromStorage,
@@ -136,8 +138,43 @@ function retainUsageForAccounts<T extends { id: string }>(
   );
 }
 
+interface ShownWindow {
+  label: string;
+  used: number;
+  resetAt: number | null;
+  isWeekly: boolean;
+}
+
+function shownWindows(usage: UsageInfo | undefined): ShownWindow[] {
+  if (!usage || usage.error) return [];
+  const windows = [
+    {
+      label: "Session",
+      used: usage.primary_used_percent,
+      resetAt: usage.primary_resets_at,
+      isWeekly: false,
+    },
+    {
+      label: "Weekly",
+      used: usage.secondary_used_percent,
+      resetAt: usage.secondary_resets_at,
+      isWeekly: true,
+    },
+    // The limits of single models come on top of these two
+    ...(usage.windows ?? [])
+      .filter((window) => !["five_hour", "seven_day"].includes(window.id))
+      .map((window) => ({
+        label: window.label,
+        used: window.used_percent,
+        resetAt: window.resets_at,
+        isWeekly: (window.window_minutes ?? 0) >= 1440,
+      })),
+  ];
+  return windows.filter((window): window is ShownWindow => window.used != null);
+}
+
 function TrayMenu() {
-  const [activeTab, setActiveTab] = useState<"codex" | ExternalProvider>("codex");
+  const [activeTab, setActiveTab] = useState<ProviderTab>("codex");
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [providerAccounts, setProviderAccounts] = useState<ProviderAccountInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -152,6 +189,8 @@ function TrayMenu() {
 
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
+  const openingsRef = useRef(0);
+  const tabPicksRef = useRef(0);
   const providerRequestRef = useRef(0);
   const [maskedIds, setMaskedIds] = useState(readProviderMaskedIds);
   const claudeAuto = useClaudeAutoWarmup(activeTab === "claude");
@@ -341,6 +380,27 @@ function TrayMenu() {
     void load();
   }, [load]);
 
+  const openTab = useCallback((tab: ProviderTab) => {
+    tabPicksRef.current++;
+    if (tab === activeTabRef.current) return;
+    setError(null);
+    // The other provider's accounts must not show under this tab
+    setProviderAccounts([]);
+    setActiveTab(tab);
+  }, []);
+
+  /** The tab comes first: loading Claude's can make macOS ask for its keychain entries. */
+  const handleOpened = useCallback(async () => {
+    const opening = ++openingsRef.current;
+    const picks = tabPicksRef.current;
+    const shownTab = activeTabRef.current;
+    const tab = await invokeBackend<ProviderTab | null>("get_only_app_tab").catch(() => null);
+    if (opening !== openingsRef.current) return;
+    const isPicked = picks !== tabPicksRef.current;
+    if (!isPicked && tab && tab !== shownTab) openTab(tab);
+    else if (activeTabRef.current === shownTab) await load();
+  }, [load, openTab]);
+
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -412,10 +472,14 @@ function TrayMenu() {
         await listen(TRAY_REFRESH_EVENT, () => {
           syncThemeFromStorage();
           setAutoWarmupAllEnabled(readAutoWarmupAllEnabled());
-          void load();
+          void handleOpened();
         })
       );
-      keep(await listen(ACCOUNTS_CHANGED_EVENT, () => void load()));
+      keep(
+        await listen(ACCOUNTS_CHANGED_EVENT, () => {
+          if (activeTabRef.current === "codex") void load();
+        })
+      );
       keep(
         await listen<ThemeMode>(THEME_CHANGED_EVENT, ({ payload }) => {
           if (payload === "light" || payload === "dark") {
@@ -436,39 +500,11 @@ function TrayMenu() {
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [load]);
+  }, [load, handleOpened]);
 
-  const handleCodexSwitch = useCallback(async (account: AccountInfo) => {
-    if (account.is_active) {
-      void invokeBackend("hide_tray_window");
-      return;
-    }
-    try {
-      setSwitchingId(account.id);
-      setError(null);
-      await invokeBackend("switch_account", { accountId: account.id });
-      const { emit } = await import("@tauri-apps/api/event");
-      await emit(ACCOUNTS_CHANGED_EVENT);
-      void invokeBackend("hide_tray_window");
-    } catch (err) {
-      const message = formatError(err);
-      if (message.startsWith(RUNNING_GUARD_PREFIX)) {
-        const { emit } = await import("@tauri-apps/api/event");
-        await emit(SWITCH_ACCOUNT_BLOCKED_EVENT, {
-          accountId: account.id,
-          error: message,
-        });
-        void invokeBackend("open_main_window");
-        return;
-      }
-      setError(message);
-    } finally {
-      setSwitchingId(null);
-    }
-  }, []);
-
-  const handleProviderSwitch = useCallback(
-    async (provider: ExternalProvider, account: ProviderAccountInfo) => {
+  const handleSwitch = useCallback(
+    async (account: { id: string; is_active: boolean }) => {
+      const provider = activeTab === "codex" ? undefined : activeTab;
       if (account.is_active) {
         void invokeBackend("hide_tray_window");
         return;
@@ -476,21 +512,34 @@ function TrayMenu() {
       try {
         setSwitchingId(account.id);
         setError(null);
-        const note = await invokeBackend<string | null>("provider_switch_account", {
-          provider,
-          accountId: account.id,
-          carryChats: readCarryChats(),
-        });
-        await loadProvider(provider);
-        if (note) {
-          setError(note);
-          return;
+        const { emit } = await import("@tauri-apps/api/event");
+        if (provider) {
+          const note = await invokeBackend<string | null>("provider_switch_account", {
+            provider,
+            accountId: account.id,
+            carryChats: readCarryChats(),
+          });
+          await emit(PROVIDER_ACCOUNTS_CHANGED_EVENT);
+          await loadProvider(provider);
+          if (note) {
+            setError(note);
+            return;
+          }
+        } else {
+          await invokeBackend("switch_account", { accountId: account.id });
+          await emit(ACCOUNTS_CHANGED_EVENT);
         }
         void invokeBackend("hide_tray_window");
       } catch (err) {
         const message = formatError(err);
         if (message.startsWith(RUNNING_GUARD_PREFIX)) {
-          setError(`${message} — open main window to close & switch.`);
+          const { emit } = await import("@tauri-apps/api/event");
+          await emit(SWITCH_ACCOUNT_BLOCKED_EVENT, {
+            provider,
+            accountId: account.id,
+            error: message,
+          });
+          void invokeBackend("open_main_window");
           return;
         }
         setError(message);
@@ -498,12 +547,10 @@ function TrayMenu() {
         setSwitchingId(null);
       }
     },
-    [loadProvider]
+    [activeTab, loadProvider]
   );
 
-  const renderWindowBars = (
-    windows: { label: string; used: number; resetAt: number | null; isWeekly: boolean }[]
-  ) => (
+  const renderWindowBars = (windows: ShownWindow[]) => (
     <span className="mt-1.5 block space-y-1.5">
       {windows.map((w) => {
         const remaining = Math.max(0, 100 - w.used);
@@ -539,61 +586,156 @@ function TrayMenu() {
     </span>
   );
 
+  const renderRow = (
+    account: Pick<AccountInfo, "id" | "name" | "email" | "plan_type" | "is_active">,
+    usage: UsageInfo | undefined,
+    {
+      isCurrent,
+      isMasked = false,
+      details,
+      stats,
+    }: {
+      isCurrent: boolean;
+      isMasked?: boolean;
+      details?: string | null;
+      stats?: AccountUsageStats;
+    }
+  ) => {
+    const masked = isMasked ? "blur-sm select-none" : "";
+    const plan = formatPlan(account.plan_type);
+    const windows = shownWindows(usage);
+
+    return (
+      <button
+        key={account.id}
+        onClick={() => void handleSwitch(account)}
+        disabled={switchingId !== null}
+        className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors disabled:opacity-60 ${
+          isCurrent
+            ? "bg-gray-100 dark:bg-gray-800"
+            : "hover:bg-gray-100 dark:hover:bg-gray-800"
+        }`}
+      >
+        <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+          {isCurrent && (
+            <svg
+              className="h-4 w-4 text-emerald-500"
+              viewBox="0 0 20 20"
+              fill="currentColor"
+            >
+              <path
+                fillRule="evenodd"
+                d="M16.7 5.3a1 1 0 010 1.4l-7.5 7.5a1 1 0 01-1.4 0L3.3 9.7a1 1 0 011.4-1.4l3.3 3.3 6.8-6.8a1 1 0 011.4 0z"
+                clipRule="evenodd"
+              />
+            </svg>
+          )}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-sm font-medium">
+              <span className={masked}>{account.name}</span>
+            </span>
+            {plan && (
+              <span className="shrink-0 rounded bg-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-gray-700 dark:bg-gray-700 dark:text-gray-200">
+                {plan}
+              </span>
+            )}
+          </span>
+          {windows.length > 0 ? (
+            renderWindowBars(windows)
+          ) : usage?.error ? (
+            <span className="block truncate text-xs text-red-500 dark:text-red-400">
+              Usage unavailable
+            </span>
+          ) : account.email ? (
+            <span className="block truncate text-xs text-gray-500 dark:text-gray-400">
+              <span className={masked}>{account.email}</span>
+            </span>
+          ) : null}
+          {details && (
+            <span className="mt-1 block text-[11px] text-gray-500 dark:text-gray-400">
+              {details}
+            </span>
+          )}
+          {isCurrent && stats?.available && (
+            <span className="mt-2 grid grid-cols-2 gap-1.5">
+              <span className="rounded-md bg-white px-2 py-1 text-[11px] text-gray-600 shadow-sm dark:bg-gray-950 dark:text-gray-300">
+                <span className="block font-medium text-gray-900 dark:text-gray-100">
+                  {formatTokens(sumDailyTokens(stats, 1))}
+                </span>
+                <span>today</span>
+              </span>
+              <span className="rounded-md bg-white px-2 py-1 text-[11px] text-gray-600 shadow-sm dark:bg-gray-950 dark:text-gray-300">
+                <span className="block font-medium text-gray-900 dark:text-gray-100">
+                  {formatTokens(sumDailyTokens(stats, 7))}
+                </span>
+                <span>last 7 days</span>
+              </span>
+            </span>
+          )}
+        </span>
+        {switchingId === account.id && (
+          <span className="shrink-0 text-xs text-gray-400">...</span>
+        )}
+      </button>
+    );
+  };
+
+  const activeProviderAccount = findActive(providerAccounts);
+  const auto =
+    activeTab === "codex"
+      ? {
+          isOn: autoWarmupAllEnabled,
+          isDisabled: accounts.length === 0,
+          onToggle: () => void handleAutoWarmupToggle(),
+        }
+      : claudeAuto.config && {
+          isOn: claudeAuto.config.enabled_all,
+          isDisabled: providerAccounts.length === 0,
+          onToggle: () =>
+            void claudeAuto
+              .change({ enabledAll: !claudeAuto.config?.enabled_all })
+              .catch((err) => setError(formatError(err))),
+        };
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden rounded-xl border border-gray-200 bg-white text-gray-900 shadow-2xl dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
-      <div className="flex items-center gap-2 border-b border-gray-100 px-3 py-2 dark:border-gray-800">
+      <div
+        className={`flex items-center border-b border-gray-100 px-3 py-2 dark:border-gray-800 ${
+          activeTab === "codex" ? "gap-2" : "gap-1.5"
+        }`}
+      >
         <div className="flex h-6 w-6 items-center justify-center rounded-md bg-black text-xs font-bold text-white">
           C
         </div>
-        <span className="text-sm font-semibold">
+        <span className="whitespace-nowrap text-sm font-semibold">
           {activeTab === "claude" ? "Claude Switcher" : "Codex Switcher"}
         </span>
         {activeTab !== "codex" && <BetaBadge />}
-        {activeTab === "codex" && (
+        {auto && (
           <button
-            onClick={() => void handleAutoWarmupToggle()}
-            disabled={accounts.length === 0}
+            onClick={auto.onToggle}
+            disabled={auto.isDisabled}
             title={
-              autoWarmupAllEnabled
+              auto.isOn
                 ? "Disable auto warm-up for all accounts"
                 : "Enable auto warm-up for all accounts"
             }
-            className={`ml-auto rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-              autoWarmupAllEnabled
+            className={`ml-auto whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+              auto.isOn
                 ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:text-emerald-300 dark:hover:bg-emerald-900/30"
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            Auto: {autoWarmupAllEnabled ? "on" : "off"}
-          </button>
-        )}
-        {activeTab === "claude" && claudeAuto.config && (
-          <button
-            onClick={() =>
-              void claudeAuto
-                .change({ enabledAll: !claudeAuto.config?.enabled_all })
-                .catch((err) => setError(formatError(err)))
-            }
-            disabled={providerAccounts.length === 0}
-            title={
-              claudeAuto.config.enabled_all
-                ? "Disable auto warm-up for all accounts"
-                : "Enable auto warm-up for all accounts"
-            }
-            className={`ml-auto rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-              claudeAuto.config.enabled_all
-                ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:text-emerald-300 dark:hover:bg-emerald-900/30"
-                : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-            }`}
-          >
-            Auto: {claudeAuto.config.enabled_all ? "on" : "off"}
+            Auto: {auto.isOn ? "on" : "off"}
           </button>
         )}
         <button
           onClick={() => void handleRefresh()}
           disabled={refreshing}
           title="Refresh usage"
-          className={`${activeTab === "codex" || (activeTab === "claude" && claudeAuto.config) ? "" : "ml-auto"} flex h-6 w-6 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100`}
+          className={`${auto ? "" : "ml-auto"} flex h-6 w-6 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100`}
         >
           <span className={`text-base leading-none ${refreshing ? "inline-block animate-spin" : ""}`}>
             ↻
@@ -614,13 +756,7 @@ function TrayMenu() {
             <button
               key={tab.id}
               type="button"
-              onClick={() => {
-                if (selected) return;
-                setError(null);
-                // The other provider's accounts must not show under this tab
-                setProviderAccounts([]);
-                setActiveTab(tab.id);
-              }}
+              onClick={() => openTab(tab.id)}
               className={`flex-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
                 selected
                   ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
@@ -644,208 +780,27 @@ function TrayMenu() {
               No accounts configured
             </div>
           ) : (
-            accounts.map((account) => {
-              const plan = formatPlan(account.plan_type);
-              const usage = usageById[account.id];
-              const stats = statsById[account.id];
-              const windows =
-                usage && !usage.error
-                  ? ([
-                      {
-                        label: "Session",
-                        used: usage.primary_used_percent,
-                        resetAt: usage.primary_resets_at,
-                        isWeekly: false,
-                      },
-                      {
-                        label: "Weekly",
-                        used: usage.secondary_used_percent,
-                        resetAt: usage.secondary_resets_at,
-                        isWeekly: true,
-                      },
-                    ].filter((w) => w.used != null) as {
-                      label: string;
-                      used: number;
-                      resetAt: number | null;
-                      isWeekly: boolean;
-                    }[])
-                  : [];
-
-              return (
-                <button
-                  key={account.id}
-                  onClick={() => void handleCodexSwitch(account)}
-                  disabled={switchingId !== null}
-                  className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors disabled:opacity-60 ${
-                    account.is_active
-                      ? "bg-gray-100 dark:bg-gray-800"
-                      : "hover:bg-gray-100 dark:hover:bg-gray-800"
-                  }`}
-                >
-                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
-                    {account.is_active && (
-                      <svg
-                        className="h-4 w-4 text-emerald-500"
-                        viewBox="0 0 20 20"
-                        fill="currentColor"
-                      >
-                        <path
-                          fillRule="evenodd"
-                          d="M16.7 5.3a1 1 0 010 1.4l-7.5 7.5a1 1 0 01-1.4 0L3.3 9.7a1 1 0 011.4-1.4l3.3 3.3 6.8-6.8a1 1 0 011.4 0z"
-                          clipRule="evenodd"
-                        />
-                      </svg>
-                    )}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-1.5">
-                      <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                        {account.name}
-                      </span>
-                      {plan && (
-                        <span className="shrink-0 rounded bg-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-gray-700 dark:bg-gray-700 dark:text-gray-200">
-                          {plan}
-                        </span>
-                      )}
-                    </span>
-                    {windows.length > 0 ? (
-                      renderWindowBars(windows)
-                    ) : usage?.error ? (
-                      <span className="block truncate text-xs text-red-500 dark:text-red-400">
-                        Usage unavailable
-                      </span>
-                    ) : account.email ? (
-                      <span className="block truncate text-xs text-gray-500 dark:text-gray-400">
-                        {account.email}
-                      </span>
-                    ) : null}
-                    {account.is_active && stats?.available && (
-                      <span className="mt-2 grid grid-cols-2 gap-1.5">
-                        <span className="rounded-md bg-white px-2 py-1 text-[11px] text-gray-600 shadow-sm dark:bg-gray-950 dark:text-gray-300">
-                          <span className="block font-medium text-gray-900 dark:text-gray-100">
-                            {formatTokens(sumDailyTokens(stats, 1))}
-                          </span>
-                          <span>today</span>
-                        </span>
-                        <span className="rounded-md bg-white px-2 py-1 text-[11px] text-gray-600 shadow-sm dark:bg-gray-950 dark:text-gray-300">
-                          <span className="block font-medium text-gray-900 dark:text-gray-100">
-                            {formatTokens(sumDailyTokens(stats, 7))}
-                          </span>
-                          <span>last 7 days</span>
-                        </span>
-                      </span>
-                    )}
-                  </span>
-                  {switchingId === account.id && (
-                    <span className="shrink-0 text-xs text-gray-400">...</span>
-                  )}
-                </button>
-              );
-            })
+            accounts.map((account) =>
+              renderRow(account, usageById[account.id], {
+                isCurrent: account.is_active,
+                stats: statsById[account.id],
+              })
+            )
           )
         ) : providerAccounts.length === 0 ? (
           <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
-            No Claude accounts saved
+            No accounts configured
           </div>
         ) : (
           providerAccounts.map((account) => {
-            const masked = maskedIds.has(account.id) ? "blur-sm select-none" : "";
             const sides = describeSides(account);
-            const switchTargets = describeSwitchTargets(account);
-            const plan = formatPlan(account.plan_type);
-            const usage = providerUsageById[account.id];
-            const primaryLabel = "Session";
-            const secondaryLabel = "Weekly";
-            const windows =
-              usage && !usage.error
-                ? usage.windows && usage.windows.length > 0
-                  ? usage.windows.map((w) => ({
-                      label: w.label,
-                      used: w.used_percent,
-                      resetAt: w.resets_at,
-                      isWeekly: (w.window_minutes ?? 0) >= 1440,
-                    }))
-                  : ([
-                      {
-                        label: primaryLabel,
-                        used: usage.primary_used_percent,
-                        resetAt: usage.primary_resets_at,
-                        isWeekly: (usage.primary_window_minutes ?? 0) >= 1440,
-                      },
-                      {
-                        label: secondaryLabel,
-                        used: usage.secondary_used_percent,
-                        resetAt: usage.secondary_resets_at,
-                        isWeekly: (usage.secondary_window_minutes ?? 0) >= 1440,
-                      },
-                    ].filter((w) => w.used != null) as {
-                      label: string;
-                      used: number;
-                      resetAt: number | null;
-                      isWeekly: boolean;
-                    }[])
-                : [];
-
-            return (
-              <button
-                key={account.id}
-                onClick={() => void handleProviderSwitch(activeTab, account)}
-                disabled={switchingId !== null}
-                className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors disabled:opacity-60 ${
-                  account.is_active
-                    ? "bg-gray-100 dark:bg-gray-800"
-                    : "hover:bg-gray-100 dark:hover:bg-gray-800"
-                }`}
-              >
-                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
-                  {account.is_active && (
-                    <svg
-                      className="h-4 w-4 text-emerald-500"
-                      viewBox="0 0 20 20"
-                      fill="currentColor"
-                    >
-                      <path
-                        fillRule="evenodd"
-                        d="M16.7 5.3a1 1 0 010 1.4l-7.5 7.5a1 1 0 01-1.4 0L3.3 9.7a1 1 0 011.4-1.4l3.3 3.3 6.8-6.8a1 1 0 011.4 0z"
-                        clipRule="evenodd"
-                      />
-                    </svg>
-                  )}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-1.5">
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                      <span className={masked}>{account.name}</span>
-                    </span>
-                    {plan && (
-                      <span className="shrink-0 rounded bg-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-gray-700 dark:bg-gray-700 dark:text-gray-200">
-                        {plan}
-                      </span>
-                    )}
-                  </span>
-                  {windows.length > 0 ? (
-                    renderWindowBars(windows)
-                  ) : usage?.error ? (
-                    <span className="block truncate text-xs text-red-500 dark:text-red-400">
-                      Usage unavailable
-                    </span>
-                  ) : account.email ? (
-                    <span className="block truncate text-xs text-gray-500 dark:text-gray-400">
-                      <span className={masked}>{account.email}</span>
-                    </span>
-                  ) : null}
-                  {sides && (
-                    <span className="mt-1 block text-[11px] text-gray-500 dark:text-gray-400">
-                      {sides}
-                      {switchTargets && ` (click to switch ${switchTargets})`}
-                    </span>
-                  )}
-                </span>
-                {switchingId === account.id && (
-                  <span className="shrink-0 text-xs text-gray-400">...</span>
-                )}
-              </button>
-            );
+            return renderRow(account, providerUsageById[account.id], {
+              isCurrent: account === activeProviderAccount,
+              isMasked: maskedIds.has(account.id),
+              details: sides && account.desktop && isTerminalSwitch(account)
+                  ? `${sides} (click to switch terminal)`
+                  : sides,
+            });
           })
         )}
       </div>

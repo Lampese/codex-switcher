@@ -10,11 +10,13 @@ import type {
   WarmupOutcome,
 } from "../types";
 import { readCarryChats } from "../lib/claudeChats";
-import { invokeBackend } from "../lib/platform";
+import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import { createUsageReader, keepValidUsage } from "../lib/usageSchedule";
 
 /** While the tab is open: how often to look for new accounts and for quotas that are due. */
 const DISCOVERY_INTERVAL_MS = 30_000;
+/** Sent by the tray after it switched an account. */
+export const PROVIDER_ACCOUNTS_CHANGED_EVENT = "provider-accounts-changed";
 
 export function useProviderAccounts(provider: ExternalProvider | null) {
   const [accounts, setAccounts] = useState<ProviderAccountWithUsage[]>([]);
@@ -22,11 +24,13 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
   const [error, setError] = useState<string | null>(null);
   const [processInfo, setProcessInfo] = useState<ProviderProcessInfo | null>(null);
   const accountsRef = useRef<ProviderAccountWithUsage[]>([]);
-  // An answer counts only while its provider is shown and no newer one was asked for.
+  // An answer counts only while its provider is shown, a list also only when no
+  // newer one was asked for.
   const providerRef = useRef(provider);
   providerRef.current = provider;
   const listRequestRef = useRef(0);
   const processRequestRef = useRef(0);
+  const shownProcessRequestRef = useRef(0);
   const [claudeUsage] = useState(() =>
     createUsageReader((accountId) =>
       invokeBackend<UsageInfo>("provider_get_usage", { provider: "claude", accountId })
@@ -209,14 +213,15 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
 
   const checkProcesses = useCallback(async () => {
     if (!provider) return null;
-    const request =
-      providerRef.current === provider ? ++processRequestRef.current : null;
+    const request = ++processRequestRef.current;
     try {
       const info = await invokeBackend<ProviderProcessInfo>(
         "provider_check_processes",
         { provider }
       );
-      if (request === processRequestRef.current && providerRef.current === provider) {
+      // A newer check may still fail, so only a newer answer outdates this one
+      if (request > shownProcessRequestRef.current && providerRef.current === provider) {
+        shownProcessRequestRef.current = request;
         setProcessInfo(info);
       }
       return info;
@@ -395,6 +400,14 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
       clearInterval(discoveryInterval);
     };
   }, [checkProcesses, claudeUsage, fetchAccounts, loadAccounts, provider, refreshUsage]);
+
+  useEffect(() => {
+    if (!provider || !isTauriRuntime()) return;
+    const stopped = import("@tauri-apps/api/event").then(({ listen }) =>
+      listen(PROVIDER_ACCOUNTS_CHANGED_EVENT, () => void syncAccountsSilently())
+    );
+    return () => void stopped.then((stop) => stop()).catch(() => {});
+  }, [provider, syncAccountsSilently]);
 
   return {
     accounts,

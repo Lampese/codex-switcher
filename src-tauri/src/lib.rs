@@ -22,7 +22,7 @@ use commands::{
     open_codex_recovery_conversation, open_main_window, prepare_codex_session_recovery,
     provider_auto_warmup, provider_check_processes, provider_clear_auth, provider_delete_account,
     provider_get_usage, provider_import_current, provider_import_file, provider_kill_processes,
-    provider_list_accounts, provider_open_app, provider_rename_account, provider_switch_account,
+    get_only_app_tab, provider_list_accounts, provider_open_app, provider_rename_account, provider_switch_account,
     provider_warmup_account, provider_warmup_all_accounts, quit_app, refresh_account_metadata,
     refresh_all_accounts_usage, rename_account, report_usage, resume_codex_session_recovery,
     set_auto_warmup_config, set_dock_display_mode, set_masked_account_ids, start_login,
@@ -121,6 +121,7 @@ pub fn run() {
             complete_close_behavior,
             ack_close_behavior_prompt,
             // Claude
+            get_only_app_tab,
             provider_list_accounts,
             provider_import_current,
             provider_import_file,

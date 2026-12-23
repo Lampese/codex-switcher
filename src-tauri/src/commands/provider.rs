@@ -10,12 +10,39 @@ use crate::providers::{
 };
 use crate::types::{UsageInfo, WarmupSummary};
 
+/// The tab of the only app with saved accounts, `None` when there are several or
+/// none. Looks at our own files only, so that macOS does not ask people who only
+/// use Codex about Claude's keychain entries.
+#[tauri::command]
+pub fn get_only_app_tab() -> Option<&'static str> {
+    let has_codex = !crate::auth::load_accounts().ok()?.accounts.is_empty();
+    let has_claude = !load_provider_accounts(ProviderKind::Claude)
+        .ok()?
+        .accounts
+        .is_empty();
+    match (has_codex, has_claude) {
+        (true, false) => Some("codex"),
+        (false, true) => Some("claude"),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub async fn provider_list_accounts(
+    app: AppHandle,
     provider: ProviderKind,
 ) -> Result<Vec<ProviderAccountInfo>, String> {
     match provider {
-        ProviderKind::Claude => claude::list_accounts().await.map_err(|e| format!("{e:#}")),
+        ProviderKind::Claude => {
+            let accounts = claude::list_accounts()
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            #[cfg(desktop)]
+            crate::tray::show_claude_accounts(&app, &accounts);
+            #[cfg(not(desktop))]
+            let _ = app;
+            Ok(accounts)
+        }
     }
 }
 
@@ -117,13 +144,21 @@ pub async fn provider_rename_account(
 
 #[tauri::command]
 pub async fn provider_get_usage(
+    app: AppHandle,
     provider: ProviderKind,
     account_id: String,
 ) -> Result<UsageInfo, String> {
     match provider {
-        ProviderKind::Claude => claude::get_usage(&account_id)
-            .await
-            .map_err(|e| format!("{e:#}")),
+        ProviderKind::Claude => {
+            let usage = claude::get_usage(&account_id)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            #[cfg(desktop)]
+            crate::tray::refresh_claude_title(&app, &account_id);
+            #[cfg(not(desktop))]
+            let _ = app;
+            Ok(usage)
+        }
     }
 }
 
@@ -248,5 +283,35 @@ pub async fn provider_kill_processes(
 pub async fn provider_open_app(provider: ProviderKind) -> Result<(), String> {
     match provider {
         ProviderKind::Claude => claude::open_app().await.map_err(|e| format!("{e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_app_that_is_alone_with_accounts_decides_the_tab() {
+        let _home = crate::auth::test_support::TestHome::new();
+        assert_eq!(get_only_app_tab(), None);
+
+        let dir = crate::auth::get_config_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = r#"{"version":1,"accounts":[{"id":"0b0f1a52-6a43-4c5c-9b0e-3f0a5f1c2d3e",
+            "provider":"claude","name":"a","email":null,"plan_type":null,
+            "credentials":{"type":"claude","account_uuid":"a","organization_uuid":"o"},
+            "created_at":"2026-12-13T18:00:00Z","last_used_at":null}]}"#;
+        let store = dir.join("claude_accounts.json");
+        std::fs::write(&store, claude).unwrap();
+        assert_eq!(get_only_app_tab(), Some("claude"));
+
+        crate::auth::add_account(crate::types::StoredAccount::new_api_key(
+            "b".to_string(),
+            "key".to_string(),
+        ))
+        .unwrap();
+        assert_eq!(get_only_app_tab(), None);
+        std::fs::remove_file(store).unwrap();
+        assert_eq!(get_only_app_tab(), Some("codex"));
     }
 }

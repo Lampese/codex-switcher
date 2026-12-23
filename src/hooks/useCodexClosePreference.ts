@@ -6,16 +6,21 @@ import {
   type CodexClosePreference,
 } from "../lib/codexClosePreference";
 
-export function useCodexClosePreference(confirmOpen: boolean) {
-  const [preference, setPreference] = useState<CodexClosePreference>(() => {
+/** `inherited` applies while no own choice is saved under `storageKey`; saving `null` returns to it. */
+export function useCodexClosePreference(
+  confirmOpen: boolean,
+  storageKey = CODEX_CLOSE_PREFERENCE_STORAGE_KEY,
+  inherited: CodexClosePreference = "ask",
+) {
+  const [saved, setSaved] = useState<CodexClosePreference | null>(() => {
     try {
-      return parseCodexClosePreference(
-        window.localStorage.getItem(CODEX_CLOSE_PREFERENCE_STORAGE_KEY),
-      );
+      const value = window.localStorage.getItem(storageKey);
+      return value === null ? null : parseCodexClosePreference(value);
     } catch {
-      return "ask";
+      return null;
     }
   });
+  const preference = saved ?? inherited;
   const [forceClose, setForceClose] = useState(false);
   const [remember, setRemember] = useState(false);
 
@@ -25,16 +30,19 @@ export function useCodexClosePreference(confirmOpen: boolean) {
     setRemember(preference !== "ask");
   }, [confirmOpen, preference]);
 
-  const savePreference = useCallback((value: CodexClosePreference) => {
-    window.localStorage.setItem(CODEX_CLOSE_PREFERENCE_STORAGE_KEY, value);
-    setPreference(value);
-  }, []);
+  const savePreference = useCallback((value: CodexClosePreference | null) => {
+    if (value === null) window.localStorage.removeItem(storageKey);
+    else window.localStorage.setItem(storageKey, value);
+    setSaved(value);
+  }, [storageKey]);
 
   const rememberSelection = () => {
-    savePreference(rememberedCodexClosePreference(forceClose, remember));
+    const next = rememberedCodexClosePreference(forceClose, remember);
+    if (next !== preference) savePreference(next);
   };
 
   return {
+    saved,
     preference,
     savePreference,
     forceClose,

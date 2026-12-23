@@ -32,3 +32,14 @@ export function formatUsageError(error: string): { title: string; message: strin
   }
   return { title: "Usage unavailable", message: error };
 }
+
+/** The other providers' backends say in plain words what went wrong, but not that it is about the usage. */
+export function formatProviderUsageError(error: string): { title: string; message: string } {
+  return {
+    title: "Usage unavailable",
+    // A failed sign-in renewal can name the same reason, followed by what to do.
+    message: /\(oauth_not_allowed_for_organization\)$/.test(error)
+      ? "Claude does not allow reading the usage of this account. This does not affect switching."
+      : error,
+  };
+}

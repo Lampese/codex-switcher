@@ -4,6 +4,8 @@ use std::sync::{
     LazyLock, Mutex,
 };
 use std::time::Duration;
+#[cfg(not(target_os = "windows"))]
+use std::time::Instant;
 
 use tauri::{
     menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem, Submenu},
@@ -19,11 +21,17 @@ use crate::{
         is_codex_running_switch_block, restore_main_window, switch_account_by_id,
         window::TRAY_WINDOW,
     },
+    providers::{
+        claude,
+        types::{ProviderAccountInfo, SignInState},
+    },
     types::{AccountsStore, TrayDisplayMode, UsageInfo},
 };
 
 static TRAY_USAGE: LazyLock<Mutex<HashMap<String, UsageInfo>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Claude's account that the title is about.
+static CLAUDE_IN_USE: Mutex<Option<String>> = Mutex::new(None);
 static TRAY_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static TRAY_SWITCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -85,6 +93,9 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(target_os = "windows")]
     watch_system_theme(app.clone());
     poll_active_account_usage(app.clone());
+    // Windows shows no title.
+    #[cfg(not(target_os = "windows"))]
+    poll_claude_usage(app.clone());
     poll_account_metadata(app.clone());
     Ok(())
 }
@@ -224,6 +235,40 @@ pub fn ingest_usage<R: Runtime>(app: &AppHandle<R>, usages: Vec<UsageInfo>) {
         }
     }
     refresh_menu(app);
+}
+
+/// Claude Desktop's account counts, else the one in the terminal, as in the windows.
+pub fn show_claude_accounts<R: Runtime>(app: &AppHandle<R>, accounts: &[ProviderAccountInfo]) {
+    let is_active = |state: Option<SignInState>| state == Some(SignInState::Active);
+    let in_use = accounts
+        .iter()
+        .find(|account| is_active(account.desktop))
+        .or_else(|| accounts.iter().find(|account| is_active(account.terminal)))
+        .map(|account| account.id.clone());
+    if let Ok(mut shown) = CLAUDE_IN_USE.lock() {
+        if *shown == in_use {
+            return;
+        }
+        *shown = in_use;
+    }
+    refresh_title(app);
+}
+
+/// The account's quota was read.
+pub fn refresh_claude_title<R: Runtime>(app: &AppHandle<R>, account_id: &str) {
+    let is_shown = CLAUDE_IN_USE
+        .lock()
+        .is_ok_and(|shown| shown.as_deref() == Some(account_id));
+    if is_shown {
+        refresh_title(app);
+    }
+}
+
+/// Windows shows no title.
+fn refresh_title<R: Runtime>(app: &AppHandle<R>) {
+    if cfg!(not(target_os = "windows")) {
+        refresh_menu(app);
+    }
 }
 
 // ============================================================================
@@ -431,8 +476,9 @@ fn refresh_menu_on_main_thread<R: Runtime>(app: &AppHandle<R>) {
         .map_err(|error| error.to_string())
         .and_then(|store| {
             let settings = load_app_settings().unwrap_or_default();
-            let title = active_tray_title(
-                store.active_account_id.as_deref(),
+            let title = tray_title(
+                codex_in_use(store.active_account_id.as_deref()),
+                claude_in_use(),
                 settings.tray_display_mode,
             );
             let menu = build_menu(app, &store).map_err(|error| error.to_string())?;
@@ -506,44 +552,65 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     restore_main_window(app);
 }
 
-// The tray title sits after the icon, e.g. "[icon] 66%".
-fn active_session_title(active_account_id: Option<&str>) -> Option<String> {
+/// An app with an account in use, and what is known of that account's usage.
+type InUse = Option<Option<UsageInfo>>;
+
+fn codex_in_use(active_account_id: Option<&str>) -> InUse {
     let active_account_id = active_account_id?;
-    let cache = TRAY_USAGE.lock().ok()?;
-    let usage = cache.get(active_account_id)?;
+    Some(
+        TRAY_USAGE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(active_account_id).cloned()),
+    )
+}
+
+fn claude_in_use() -> InUse {
+    let account_id = CLAUDE_IN_USE.lock().ok()?.clone()?;
+    Some(claude::last_usage(&account_id))
+}
+
+/// With both apps in use there is only room for the session of each.
+fn tray_title(codex: InUse, claude: InUse, mode: TrayDisplayMode) -> Option<String> {
+    if mode == TrayDisplayMode::Hidden {
+        return None;
+    }
+    let in_use = match (codex, claude) {
+        (Some(codex), Some(claude)) => {
+            let label = |usage: Option<UsageInfo>| {
+                usage
+                    .and_then(|usage| {
+                        session_remaining_title(usage.primary_used_percent, usage.error.is_some())
+                    })
+                    .unwrap_or_else(|| "--".to_string())
+            };
+            return Some(format!("Codex {} · Claude {}", label(codex), label(claude)));
+        }
+        (codex, claude) => codex.or(claude),
+    };
+    match mode {
+        TrayDisplayMode::IconAndSession => session_title(in_use?),
+        _ => Some(in_use.map_or_else(|| "Codex".to_string(), active_usage_title)),
+    }
+}
+
+// The tray title sits after the icon, e.g. "[icon] 66%".
+fn session_title(usage: Option<UsageInfo>) -> Option<String> {
+    let usage = usage?;
     session_remaining_title(
         usage.primary_used_percent.or(usage.secondary_used_percent),
         usage.error.is_some(),
     )
 }
 
-fn active_tray_title(active_account_id: Option<&str>, mode: TrayDisplayMode) -> Option<String> {
-    match mode {
-        TrayDisplayMode::IconAndSession => active_session_title(active_account_id),
-        TrayDisplayMode::ActiveUsageText => Some(active_usage_title(active_account_id)),
-        TrayDisplayMode::Hidden => None,
-    }
-}
-
-fn active_usage_title(active_account_id: Option<&str>) -> String {
-    let Some(active_account_id) = active_account_id else {
-        return "Codex".to_string();
-    };
-
-    let usage = TRAY_USAGE
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(active_account_id).cloned());
-
+fn active_usage_title(usage: Option<UsageInfo>) -> String {
     match usage {
-        Some(usage) if usage.error.is_none() => {
-            usage_title(
-                usage.primary_used_percent,
-                usage.primary_window_minutes,
-                usage.secondary_used_percent,
-                usage.secondary_window_minutes,
-            )
-        }
+        Some(usage) if usage.error.is_none() => usage_title(
+            usage.primary_used_percent,
+            usage.primary_window_minutes,
+            usage.secondary_used_percent,
+            usage.secondary_window_minutes,
+        ),
         _ => "H:-- W:--".to_string(),
     }
 }
@@ -695,6 +762,63 @@ fn poll_active_account_usage<R: Runtime>(app: AppHandle<R>) {
 
         std::thread::sleep(Duration::from_secs(60));
     });
+}
+
+/// The same for Claude. It limits how often the quota may be read, so this only
+/// steps in when no window has read it for a while.
+#[cfg(not(target_os = "windows"))]
+fn poll_claude_usage<R: Runtime>(app: AppHandle<R>) {
+    std::thread::spawn(move || {
+        let mut backoff = crate::auto_warmup::RetryBackoff::default();
+        // The main window reads it at the start.
+        std::thread::sleep(Duration::from_secs(10));
+        loop {
+            tauri::async_runtime::block_on(refresh_claude_usage(&app, &mut backoff));
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn refresh_claude_usage<R: Runtime>(
+    app: &AppHandle<R>,
+    backoff: &mut crate::auto_warmup::RetryBackoff,
+) {
+    use crate::providers::{storage::load_provider_accounts, types::ProviderKind};
+    /// The windows read it every five minutes.
+    const MAX_AGE: Duration = Duration::from_secs(6 * 60);
+
+    if load_app_settings().unwrap_or_default().tray_display_mode == TrayDisplayMode::Hidden {
+        return;
+    }
+    // Without a saved account nothing of Claude is looked at, so macOS does not
+    // ask people who only use Codex about Claude's keychain entries.
+    match load_provider_accounts(ProviderKind::Claude) {
+        Ok(store) if store.accounts.is_empty() => return show_claude_accounts(app, &[]),
+        Ok(_) => {}
+        Err(_) => return,
+    }
+    match claude::list_accounts().await {
+        Ok(accounts) => show_claude_accounts(app, &accounts),
+        Err(error) => return eprintln!("Failed to list Claude accounts for tray title: {error:#}"),
+    }
+    let Some(account_id) = CLAUDE_IN_USE.lock().ok().and_then(|shown| shown.clone()) else {
+        return;
+    };
+    // Also when a window got the answer.
+    if claude::is_quota_answered(&account_id) {
+        backoff.record_success(&account_id);
+    }
+    if claude::is_quota_unasked_for(&account_id, MAX_AGE)
+        && !backoff.is_waiting(&account_id, Instant::now())
+    {
+        let quota = claude::read_quota(&account_id).await;
+        if !quota.is_ok_and(|quota| quota.info.error.is_none()) {
+            backoff.record_failure(&account_id, Instant::now());
+        }
+    }
+    // Also without a new answer, as the last one may have run out.
+    refresh_menu(app);
 }
 
 /// Keep subscription dates current even when the main webview is hidden or
@@ -855,16 +979,69 @@ mod tests {
         assert_eq!(window_duration_label(None), None);
     }
 
+    fn used(session: f64, week: f64) -> InUse {
+        let mut usage = UsageInfo::error("a".to_string(), String::new());
+        usage.error = None;
+        usage.primary_used_percent = Some(session);
+        usage.primary_window_minutes = Some(5 * 60);
+        usage.secondary_used_percent = Some(week);
+        usage.secondary_window_minutes = Some(7 * 24 * 60);
+        Some(Some(usage))
+    }
+
     #[test]
-    fn active_usage_title_falls_back_when_usage_is_missing() {
-        assert_eq!(active_usage_title(Some("missing")), "H:-- W:--");
-        assert_eq!(active_usage_title(None), "Codex");
+    fn one_app_in_use_shows_its_whole_usage() {
+        let title = |codex, claude| tray_title(codex, claude, TrayDisplayMode::ActiveUsageText);
+        for in_use in [
+            title(used(12.0, 40.0), None),
+            title(None, used(12.0, 40.0)),
+        ] {
+            assert_eq!(in_use.as_deref(), Some("5h:88% 7d:60%"));
+        }
+        assert_eq!(title(Some(None), None).as_deref(), Some("H:-- W:--"));
+        assert_eq!(title(None, None).as_deref(), Some("Codex"));
+        let title = |codex| tray_title(codex, None, TrayDisplayMode::IconAndSession);
+        assert_eq!(title(used(12.0, 40.0)).as_deref(), Some("88%"));
+        assert_eq!(title(Some(None)), None);
+        assert_eq!(title(None), None);
+    }
+
+    #[test]
+    fn both_apps_in_use_show_the_session_of_each() {
+        for mode in [
+            TrayDisplayMode::ActiveUsageText,
+            TrayDisplayMode::IconAndSession,
+        ] {
+            assert_eq!(
+                tray_title(used(12.0, 40.0), used(4.0, 96.0), mode).as_deref(),
+                Some("Codex 88% · Claude 96%")
+            );
+            let weekly_only = || {
+                let mut in_use = used(0.0, 35.0);
+                if let Some(Some(usage)) = &mut in_use {
+                    usage.primary_used_percent = None;
+                }
+                in_use
+            };
+            assert_eq!(
+                tray_title(weekly_only(), used(4.0, 96.0), mode).as_deref(),
+                Some("Codex -- · Claude 96%")
+            );
+            assert_eq!(
+                tray_title(used(12.0, 40.0), weekly_only(), mode).as_deref(),
+                Some("Codex 88% · Claude --")
+            );
+            assert_eq!(
+                tray_title(used(12.0, 40.0), Some(None), mode).as_deref(),
+                Some("Codex 88% · Claude --")
+            );
+        }
     }
 
     #[test]
     fn hidden_tray_mode_has_no_title() {
         assert_eq!(
-            active_tray_title(Some("active"), TrayDisplayMode::Hidden),
+            tray_title(used(1.0, 1.0), used(1.0, 1.0), TrayDisplayMode::Hidden),
             None
         );
     }

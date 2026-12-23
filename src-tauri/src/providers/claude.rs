@@ -75,6 +75,8 @@ static SEEN_DESKTOP: Mutex<Option<(Option<String>, Option<SystemTime>)>> = Mutex
 static UNNAMED: LazyLock<Mutex<HashMap<String, Option<Instant>>>> = LazyLock::new(Default::default);
 /// Whose token it is, by the token's hash.
 static VERIFIED: LazyLock<Mutex<HashMap<String, Identity>>> = LazyLock::new(Default::default);
+/// When each account's quota was last asked for, whatever came of it.
+static QUOTA_ASKED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
 static LAST_QUOTA: LazyLock<Mutex<HashMap<String, (Instant, Quota)>>> =
     LazyLock::new(Default::default);
 /// When the last warm-up of an account finished, and how.
@@ -265,12 +267,18 @@ fn read_settled_terminal(terminal: &Terminal) -> Result<Option<SignIn>> {
 fn record_live(store: &mut ProviderAccountsStore, live: &Live) {
     if let Some(identity) = live.desktop.found() {
         if let Some(account) = upsert(store, identity, None) {
-            account.plan_type = live.desktop_plan.clone().or(account.plan_type.take());
+            fill_plan(account, live.desktop_plan.clone());
         }
     }
     if let (Some(sign_in), Some(identity)) = (live.terminal.found(), live.terminal_identity()) {
         upsert(store, &identity, Some(sign_in));
     }
+}
+
+/// The plan noted next to a token is the one from when it was issued, so it only
+/// counts until Claude says the current one.
+fn fill_plan(account: &mut ProviderStoredAccount, noted: Option<String>) {
+    account.plan_type = account.plan_type.take().or(noted);
 }
 
 /// Note that the account is signed in to Claude Desktop, or in the terminal when
@@ -345,7 +353,6 @@ fn upsert<'a>(
             if (token.is_some() && token == saved)
                 || token.and_then(|token| known_owner(&token)).as_ref() == Some(identity)
             {
-                account.plan_type = plan.or(account.plan_type.take());
                 *terminal = Some(sign_in.credentials.clone());
                 *oauth_account = sign_in.account.clone();
                 spent_refresh_tokens.clear();
@@ -355,8 +362,8 @@ fn upsert<'a>(
                 mark_outdated(unconfirmed);
             } else {
                 add_unconfirmed(unconfirmed, sign_in.clone());
-                account.plan_type = account.plan_type.take().or(plan);
             }
+            fill_plan(account, plan);
         }
     }
     Some(account)
@@ -758,6 +765,7 @@ pub async fn import_from_file(path: &str, name: String) -> Result<ProviderAccoun
                 .and_then(Identity::from_oauth_account)
                 .context("The sign-in in this file has expired, and the file does not say whose it is. Sign in with that account instead")?,
             email: None,
+            plan: None,
         },
     };
     // Claude Code's own sign-in would take the place of the imported one on the
@@ -1020,6 +1028,7 @@ pub async fn delete_account(account_id: &str) -> Result<()> {
     auto::forget(account_id)?;
     update_pending_warmups(|pending| pending.remove(account_id))?;
     lock(&LAST_QUOTA).remove(account_id);
+    lock(&QUOTA_ASKED).remove(account_id);
     update_provider_store(ProviderKind::Claude, |store| {
         let identity = Identity::of(find_account(store, account_id)?);
         store.accounts.retain(|account| account.id != account_id);
@@ -1097,6 +1106,7 @@ fn parse_anthropic_error(body_text: &str) -> Option<String> {
 struct Profile {
     identity: Identity,
     email: Option<String>,
+    plan: Option<String>,
 }
 
 impl Profile {
@@ -1164,7 +1174,21 @@ async fn fetch_profile(client: &reqwest::Client, token: &str) -> Result<Option<P
         email: body
             .get("account")
             .and_then(|account| text_field(account, "email")),
+        plan: body.get("organization").and_then(current_plan),
     }))
+}
+
+/// The limits an account had with an earlier plan can still be noted here, so
+/// they count only for the plan that comes in more than one size.
+fn current_plan(organization: &Value) -> Option<String> {
+    let kind = text_field(organization, "organization_type")?;
+    let plan = kind.strip_prefix("claude_")?;
+    let tier = organization
+        .get("rate_limit_tier")
+        .filter(|_| plan == "max");
+    extract_plan(Some(
+        &json!({ "subscriptionType": plan, "rateLimitTier": tier }),
+    ))
 }
 
 /// Claude named the owner of `token`. When it is from an unconfirmed sign-in,
@@ -1196,7 +1220,11 @@ fn settle_unconfirmed(
     if is_owner {
         mark_outdated(&mut unconfirmed[..index]);
         *is_unproven = false;
-        account.plan_type = extract_plan(sign_in.oauth()).or(account.plan_type.take());
+        account.plan_type = owner
+            .plan
+            .clone()
+            .or(account.plan_type.take())
+            .or_else(|| extract_plan(sign_in.oauth()));
         *terminal = Some(sign_in.credentials);
         *oauth_account = sign_in.account;
         return Ok(true);
@@ -1252,14 +1280,23 @@ async fn verify_token(
         }
         bail!("The saved Claude sign-in belongs to another account, so it was not used. Sign in with this account again");
     }
-    if let Some(email) = profile.email.filter(|_| account.email.is_none()) {
+    let email = profile.email.filter(|_| account.email.is_none());
+    let plan = profile
+        .plan
+        .filter(|plan| account.plan_type.as_ref() != Some(plan));
+    if email.is_some() || plan.is_some() {
         update_provider_store(ProviderKind::Claude, |store| {
             let index = store
                 .accounts
                 .iter()
                 .position(|other| other.id == account.id)
                 .context("This account was removed meanwhile")?;
-            add_email(store, index, email);
+            if plan.is_some() {
+                store.accounts[index].plan_type = plan;
+            }
+            if let Some(email) = email {
+                add_email(store, index, email);
+            }
             Ok(())
         })?;
     }
@@ -1787,15 +1824,27 @@ pub async fn get_usage(account_id: &str) -> Result<UsageInfo> {
 }
 
 pub async fn read_quota(account_id: &str) -> Result<Quota> {
+    let asked_at = Instant::now();
+    lock(&QUOTA_ASKED).insert(account_id.to_string(), asked_at);
+    let mut quota = ask_quota(account_id).await?;
+    // Read afterwards: Claude may just have said another one.
+    quota.info.plan_type = get_provider_account(ProviderKind::Claude, account_id)?
+        .and_then(|account| account.plan_type);
+    if quota.info.error.is_none() {
+        remember_quota(account_id, asked_at, &quota);
+    }
+    Ok(quota)
+}
+
+async fn ask_quota(account_id: &str) -> Result<Quota> {
     let failed = |message: String| {
         Ok(Quota {
             info: UsageInfo::error(account_id.to_string(), message),
             is_session_valid: false,
         })
     };
-    let asked_at = Instant::now();
     let sent = send_as_account(account_id, |client| client.get(CLAUDE_USAGE_URL)).await;
-    let (account, response) = match sent {
+    let (_, response) = match sent {
         Ok(sent) => sent,
         Err(error) => return failed(format!("{error:#}")),
     };
@@ -1813,14 +1862,37 @@ pub async fn read_quota(account_id: &str) -> Result<Quota> {
         .json()
         .await
         .context("Failed to parse Claude usage response")?;
-    let quota = Quota {
-        info: parse_claude_usage_payload(account_id, account.plan_type, &body),
+    Ok(Quota {
+        info: parse_claude_usage_payload(account_id, None, &body),
         is_session_valid: is_session_valid(&body),
+    })
+}
+
+/// What Claude said last, as long as it can still be true: not once that window
+/// is over, and only for a while when none was open.
+pub fn last_usage(account_id: &str) -> Option<UsageInfo> {
+    const CLOSED_FOR: Duration = Duration::from_secs(10 * 60);
+    let last = lock(&LAST_QUOTA);
+    let (asked_at, quota) = last.get(account_id)?;
+    let is_current = match quota.info.primary_resets_at {
+        Some(resets_at) => resets_at * 1000 > now_ms(),
+        None => asked_at.elapsed() < CLOSED_FOR,
     };
-    if quota.info.error.is_none() {
-        remember_quota(account_id, asked_at, &quota);
-    }
-    Ok(quota)
+    is_current.then(|| quota.info.clone())
+}
+
+/// Whether nobody asked for the account's quota for that long.
+pub fn is_quota_unasked_for(account_id: &str, time: Duration) -> bool {
+    lock(&QUOTA_ASKED)
+        .get(account_id)
+        .is_none_or(|asked_at| asked_at.elapsed() >= time)
+}
+
+/// Whether the last question about the account's quota was answered.
+pub fn is_quota_answered(account_id: &str) -> bool {
+    let asked_at = lock(&QUOTA_ASKED).get(account_id).copied();
+    let answered = lock(&LAST_QUOTA).get(account_id).map(|(at, _)| *at);
+    answered.is_some() && answered == asked_at
 }
 
 /// Answers can come back in another order than they were asked for.
@@ -2174,12 +2246,18 @@ fn find_claude_processes() -> Result<ClaudeProcesses> {
     #[cfg(target_os = "windows")]
     {
         let my_pid = std::process::id();
-        found.app = crate::commands::windows_native::processes_named(&["claude.exe"])
+        for process in crate::commands::windows_native::processes_named(&["claude.exe"])
             .context("Failed to inspect Windows processes")?
-            .into_iter()
-            .filter(|p| p.process_id != my_pid && is_windows_claude_desktop_process(p))
-            .map(|p| p.process_id)
-            .collect();
+        {
+            if process.process_id == my_pid {
+                continue;
+            }
+            if is_windows_claude_desktop_process(&process) {
+                found.app.push(process.process_id);
+            } else if is_windows_terminal_path(&process.executable_path) {
+                found.terminals += 1;
+            }
+        }
         found.app.sort_unstable();
         found.app.dedup();
     }
@@ -2225,6 +2303,10 @@ fn claude_process_kind(program: &str) -> Option<ClaudeProcess> {
     }
     if program.contains("/Contents/Frameworks/Claude Helper") {
         return Some(ClaudeProcess::DesktopHelper);
+    }
+    // Claude Desktop runs its chats with these.
+    if program.contains("/Claude/claude-code") {
+        return None;
     }
     (program == "claude" || program.ends_with("/claude")).then_some(ClaudeProcess::Terminal)
 }
@@ -2512,6 +2594,16 @@ fn is_windows_desktop_path(executable: &str) -> bool {
         || folder == "app" && parent.starts_with("claude_") && folders.next() == Some("windowsapps")
 }
 
+/// Whether it is Claude Code, but not one that Claude Desktop brings along.
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_terminal_path(executable: &str) -> bool {
+    let path = executable.to_ascii_lowercase();
+    path.ends_with(r"\claude.exe")
+        && ![r"\claude\claude-code", r"\resources\"]
+            .iter()
+            .any(|folder| path.contains(folder))
+}
+
 #[cfg(target_os = "windows")]
 fn find_windows_claude_desktop_app_id() -> Option<String> {
     use std::os::windows::process::CommandExt;
@@ -2576,6 +2668,20 @@ fn wait_for_exit(pids: &[u32], timeout: Duration) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn counts_only_the_users_own_claude_code_as_a_terminal() {
+        let in_desktop = "/Users/u/Library/Application Support/Claude/claude-code/2.1.0/claude.app/Contents/MacOS/claude";
+        assert_eq!(claude_process_kind(in_desktop), None);
+        for program in ["claude", "/Users/u/.local/bin/claude"] {
+            assert_eq!(claude_process_kind(program), Some(ClaudeProcess::Terminal));
+        }
+        assert_eq!(
+            claude_process_kind("/Applications/Claude.app/Contents/MacOS/Claude"),
+            Some(ClaudeProcess::Desktop)
+        );
+    }
+
     #[test]
     fn extracts_max_multiplier_and_pro_plans() {
         assert_eq!(
@@ -2592,6 +2698,103 @@ mod tests {
             }))),
             Some("pro".to_string())
         );
+    }
+
+    #[test]
+    fn counts_claude_code_in_a_windows_terminal() {
+        for (path, is_terminal) in [
+            (r"C:\Users\u\.local\bin\claude.exe", true),
+            (
+                r"C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe",
+                true,
+            ),
+            (
+                r"C:\Users\u\AppData\Roaming\Claude\claude-code\2.1.0\claude.exe",
+                false,
+            ),
+            (
+                r"C:\Program Files\WindowsApps\Claude_1_x64__abc\app\resources\claude.exe",
+                false,
+            ),
+            (
+                r"C:\Users\u\AppData\Local\Programs\claude-desktop\resources\bin\claude.exe",
+                false,
+            ),
+            ("", false),
+        ] {
+            assert_eq!(is_windows_terminal_path(path), is_terminal, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_plan_is_the_current_one_and_not_what_an_old_token_says() {
+        let plan = |kind: &str| {
+            current_plan(&json!({
+                "organization_type": kind,
+                "rate_limit_tier": "default_claude_max_5x"
+            }))
+        };
+        assert_eq!(plan("claude_max").as_deref(), Some("max 5x"));
+        assert_eq!(plan("claude_free").as_deref(), Some("free"));
+        assert_eq!(plan("claude_pro").as_deref(), Some("pro"));
+        assert_eq!(current_plan(&json!({})), None);
+
+        let mut store = ProviderAccountsStore::default();
+        let identity = Identity {
+            account: "a".to_string(),
+            org: "org".to_string(),
+        };
+        let account = upsert(&mut store, &identity, None).unwrap();
+        fill_plan(account, Some("max 5x".to_string()));
+        assert_eq!(account.plan_type.as_deref(), Some("max 5x"));
+        account.plan_type = Some("free".to_string());
+        fill_plan(account, Some("max 5x".to_string()));
+        assert_eq!(account.plan_type.as_deref(), Some("free"));
+
+        // A renewed sign-in still has the old note.
+        let id = account.id.clone();
+        for (said, expected) in [(None, "free"), (Some("team"), "team")] {
+            let token = format!("plan-{expected}");
+            let sign_in = terminal_sign_in("a", "org", &token);
+            assert_eq!(extract_plan(sign_in.oauth()).as_deref(), Some("pro"));
+            upsert(&mut store, &identity, Some(&sign_in));
+            let owner = Profile {
+                identity: identity.clone(),
+                email: None,
+                plan: said.map(str::to_string),
+            };
+            settle_unconfirmed(&mut store, &id, &token, &owner).unwrap();
+            assert_eq!(store.accounts[0].plan_type.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_quota_is_only_shown_while_it_can_still_be_true() {
+        let now = Instant::now();
+        let before = now - Duration::from_secs(11 * 60);
+        let open = || quota(3.0, json!("2100-01-01T00:00:00Z"));
+        let over = || quota(3.0, json!("2020-01-01T00:00:00Z"));
+        let closed = || quota(0.0, Value::Null);
+        for (asked_at, last, is_shown) in [
+            (before, open(), true),
+            (now, over(), false),
+            (now, closed(), true),
+            (before, closed(), false),
+        ] {
+            lock(&LAST_QUOTA).insert("title".into(), (asked_at, last));
+            assert_eq!(last_usage("title").is_some(), is_shown);
+        }
+        lock(&LAST_QUOTA).remove("title");
+
+        // A failed question leaves the answer before it in place.
+        for (answered, asked, is_answered) in [(now, now, true), (before, now, false)] {
+            lock(&LAST_QUOTA).insert("answer".into(), (answered, open()));
+            lock(&QUOTA_ASKED).insert("answer".into(), asked);
+            assert_eq!(is_quota_answered("answer"), is_answered);
+        }
+        assert!(!is_quota_answered("never asked"));
+        lock(&LAST_QUOTA).remove("answer");
+        lock(&QUOTA_ASKED).remove("answer");
     }
 
     #[test]
@@ -2694,6 +2897,7 @@ mod tests {
         let owner = |who: &str| Profile {
             identity: identity(who, "org"),
             email: None,
+            plan: None,
         };
         let import = |store: &mut ProviderAccountsStore, token: &str| {
             let renewed = terminal_sign_in("a", "org", token);
@@ -2721,6 +2925,7 @@ mod tests {
         let owner = Profile {
             identity: identity("a", "org"),
             email: None,
+            plan: None,
         };
         let id = store.accounts[0].id.clone();
         let mut imported = store.clone();
@@ -2779,6 +2984,7 @@ mod tests {
         let owner = Profile {
             identity: identity("a", "org"),
             email: None,
+            plan: None,
         };
         let id = store.accounts[0].id.clone();
         assert!(settle_unconfirmed(&mut store, &id, "third", &owner).unwrap());
@@ -3015,6 +3221,7 @@ mod tests {
         let owner = |who: &str| Profile {
             identity: identity(&id(who), "org"),
             email: None,
+            plan: None,
         };
         let mut store = ProviderAccountsStore::default();
         remember_owner(&id("a"), &owner("a").identity);
@@ -3069,6 +3276,7 @@ mod tests {
         let owner = Profile {
             identity: identity("a", "org"),
             email: None,
+            plan: None,
         };
         let id = store.accounts[0].id.clone();
         assert!(settle_unconfirmed(&mut store, &id, "same-access", &owner).unwrap());
@@ -3089,6 +3297,7 @@ mod tests {
         let owner = Profile {
             identity: identity("a", "org"),
             email: None,
+            plan: None,
         };
         // Two access tokens of one refresh token, the second one confirmed.
         let mut store = ProviderAccountsStore::default();
@@ -3116,6 +3325,7 @@ mod tests {
         let owner = Profile {
             identity: identity("a", "org"),
             email: None,
+            plan: None,
         };
         let id = store.accounts[0].id.clone();
         settle_unconfirmed(&mut store, &id, "twin-2", &owner).unwrap();
@@ -3165,6 +3375,7 @@ mod tests {
         let owner = |who: &str| Profile {
             identity: identity(who, "org"),
             email: None,
+            plan: None,
         };
         // Claude Code renewed it by itself, so the old one is not known as spent.
         let mut store = ProviderAccountsStore::default();
@@ -3220,6 +3431,7 @@ mod tests {
         let owner = Profile {
             identity: identity("a", "org"),
             email: None,
+            plan: None,
         };
         let id = account.id.clone();
         assert!(!is_proven(&store.accounts[0]));
@@ -3308,6 +3520,7 @@ mod tests {
         let owner = |who: &str| Profile {
             identity: identity(&id(who), "org"),
             email: None,
+            plan: None,
         };
         // While Claude cannot be asked: a's tokens change twice, then `/login`
         // stops halfway with b's.

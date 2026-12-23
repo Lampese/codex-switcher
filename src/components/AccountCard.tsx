@@ -5,22 +5,34 @@ import { AccountUsageStats } from "./AccountUsageStats";
 import { ResetCreditsMenu } from "./ResetCreditsMenu";
 import { getResetCreditsDisplayCount, queueResetCreditsCheck } from "../lib/resetCredits";
 import { needsRelogin } from "../lib/usageError";
+import { MaskIcon } from "./MaskIcon";
 import { UsageBar } from "./UsageBar";
 
 const RESET_CREDITS_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const USAGE_STATS_OPEN_STORAGE_KEY_PREFIX = "usage-stats-open:";
 
+type CodexOnly = "auth_mode" | "subscription_expires_at";
+
 interface AccountCardProps {
-  account: AccountWithUsage;
+  /** Accounts of other providers than Codex have no auth mode. */
+  account: Omit<AccountWithUsage, CodexOnly> & Partial<Pick<AccountWithUsage, CodexOnly>>;
+  /** Shown as the active account, though a switch may still have something to do. */
+  isCurrent?: boolean;
+  appName?: string;
+  /** Second line under the name. */
+  details?: string | null;
+  switchLabel?: string;
+  needsSignIn?: boolean;
   onSwitch: () => void;
-  onRelogin: () => void;
+  onRelogin?: () => void;
   onWarmup: () => Promise<void>;
   onDelete: () => void;
   onRefresh: () => Promise<unknown>;
   onRename: (newName: string) => Promise<void>;
   switching?: boolean;
   switchDisabled?: boolean;
-  codexRunning?: boolean;
+  /** The switch has to close the app first. */
+  appRunning?: boolean;
   warmingUp?: boolean;
   masked?: boolean;
   onToggleMask?: () => void;
@@ -100,6 +112,11 @@ function BlurredText({ children, blur }: { children: React.ReactNode; blur: bool
 
 export function AccountCard({
   account,
+  isCurrent = account.is_active,
+  appName = "Codex",
+  details,
+  switchLabel = "Switch",
+  needsSignIn = false,
   onSwitch,
   onRelogin,
   onWarmup,
@@ -108,7 +125,7 @@ export function AccountCard({
   onRename,
   switching,
   switchDisabled,
-  codexRunning = false,
+  appRunning = false,
   warmingUp,
   masked = false,
   onToggleMask,
@@ -210,6 +227,7 @@ export function AccountCard({
       : "Unknown";
 
   const planColors: Record<string, string> = {
+    max: "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-900/30 dark:text-purple-300 dark:border-purple-700",
     pro: "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-300 dark:border-indigo-700",
     plus: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-700",
     team: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-900/30 dark:text-blue-300 dark:border-blue-700",
@@ -218,8 +236,9 @@ export function AccountCard({
     api_key: "bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700",
   };
 
-  const planKey = account.plan_type?.toLowerCase() || "api_key";
-  const planColorClass = planColors[planKey] || planColors.free;
+  const planKey = account.plan_type?.toLowerCase() || (account.auth_mode ? "api_key" : "free");
+  // "max 20x" has the color of "max"
+  const planColorClass = planColors[planKey.split(" ")[0]] || planColors.free;
   const showSubscriptionStatus =
     account.auth_mode === "chat_g_p_t" && account.plan_type?.toLowerCase() !== "free";
   const subscriptionStatus = getSubscriptionStatus(account.subscription_expires_at);
@@ -287,7 +306,7 @@ export function AccountCard({
   return (
     <div
       className={`relative rounded-xl border p-5 transition-all duration-200 ${
-        account.is_active
+        isCurrent
           ? "bg-white dark:bg-gray-900 border-emerald-400 shadow-sm"
           : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600"
       }`}
@@ -299,7 +318,7 @@ export function AccountCard({
       <div className="mb-3 min-w-0">
         <div className="mb-1 flex min-w-0 flex-wrap items-center gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            {account.is_active && (
+            {isCurrent && (
               <span className="flex h-2 w-2 shrink-0">
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-green-500"></span>
               </span>
@@ -346,16 +365,7 @@ export function AccountCard({
                 className="p-1 text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
                 title={masked ? "Show info" : "Hide info"}
               >
-                {masked ? (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
-                  </svg>
-                ) : (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                  </svg>
-                )}
+                <MaskIcon masked={masked} />
               </button>
             )}
             {/* Plan badge */}
@@ -378,6 +388,7 @@ export function AccountCard({
             <BlurredText blur={masked}>{account.email}</BlurredText>
           </p>
         )}
+        {details && <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{details}</p>}
         {hasResetCredits && compactResetCredits && (
           <div className="mt-1 flex min-w-0 justify-end">
             <ResetCreditsMenu
@@ -401,7 +412,11 @@ export function AccountCard({
 
       {/* Usage */}
       <div className="mb-3">
-        <UsageBar usage={account.usage} loading={isRefreshing || account.usageLoading} />
+        <UsageBar
+          usage={account.usage}
+          loading={isRefreshing || account.usageLoading}
+          isProvider={!account.auth_mode}
+        />
       </div>
 
       {account.auth_mode === "chat_g_p_t" && needsRelogin(account.usage?.error) && (
@@ -441,20 +456,26 @@ export function AccountCard({
         ) : (
           <button
             onClick={onSwitch}
-            disabled={switching || switchDisabled}
+            disabled={switching || switchDisabled || needsSignIn}
             className={`flex-1 flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-              codexRunning
+              appRunning
                 ? "bg-blue-100 hover:bg-blue-200 dark:bg-blue-900/30 dark:hover:bg-blue-900/50 text-blue-800 dark:text-blue-300"
                 : "bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900"
             }`}
-            title={codexRunning ? "Close running Codex processes and switch account" : undefined}
+            title={
+              needsSignIn
+                ? `Sign in to this account once in ${appName}, then it can be switched to`
+                : appRunning
+                  ? `Close running ${appName} processes and switch account`
+                  : undefined
+            }
           >
-            {codexRunning && !switching && (
+            {appRunning && !switching && (
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v4m0 4h.01M10.3 3.9 1.8 18.1A2 2 0 003.5 21h17a2 2 0 001.7-2.9L13.7 3.9a2 2 0 00-3.4 0Z" />
               </svg>
             )}
-            {switching ? "Switching..." : "Switch"}
+            {switching ? "Switching..." : needsSignIn ? "Sign-in needed" : switchLabel}
           </button>
         )}
         <button
@@ -494,27 +515,29 @@ export function AccountCard({
             </span>
           </button>
         )}
-        <button
-          onClick={toggleStatsOpen}
-          className={`px-3 py-2 text-sm rounded-lg transition-colors ${
-            statsOpen
-              ? "bg-indigo-50 dark:bg-indigo-900/20 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 text-indigo-600 dark:text-indigo-300"
-              : "bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
-          }`}
-          title={statsOpen ? "Hide usage statistics" : "Show usage statistics"}
-        >
-          <svg
-            className="h-4 w-4"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
+        {account.auth_mode && (
+          <button
+            onClick={toggleStatsOpen}
+            className={`px-3 py-2 text-sm rounded-lg transition-colors ${
+              statsOpen
+                ? "bg-indigo-50 dark:bg-indigo-900/20 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 text-indigo-600 dark:text-indigo-300"
+                : "bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
+            }`}
+            title={statsOpen ? "Hide usage statistics" : "Show usage statistics"}
           >
-            <path d="M4 19V5" strokeLinecap="round" />
-            <path d="M4 19h16" strokeLinecap="round" />
-            <path d="M8 15l3-4 3 2 4-6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
+            <svg
+              className="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+            >
+              <path d="M4 19V5" strokeLinecap="round" />
+              <path d="M4 19h16" strokeLinecap="round" />
+              <path d="M8 15l3-4 3 2 4-6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        )}
         <button
           onClick={onDelete}
           className="px-3 py-2 text-sm rounded-lg bg-red-50 dark:bg-red-900/20 hover:bg-red-100 dark:hover:bg-red-900/40 text-red-600 dark:text-red-300 transition-colors"
@@ -524,13 +547,15 @@ export function AccountCard({
         </button>
       </div>
 
-      <AccountUsageStats
-        accountId={account.id}
-        enabled={account.auth_mode === "chat_g_p_t"}
-        open={statsOpen}
-        usage={account.usage}
-        usageLoading={account.usageLoading}
-      />
+      {account.auth_mode && (
+        <AccountUsageStats
+          accountId={account.id}
+          enabled={account.auth_mode === "chat_g_p_t"}
+          open={statsOpen}
+          usage={account.usage}
+          usageLoading={account.usageLoading}
+        />
+      )}
     </div>
   );
 }

@@ -1,12 +1,11 @@
 import type { UsageInfo } from "../types";
-import { formatUsageError } from "../lib/usageError";
+import { formatProviderUsageError, formatUsageError } from "../lib/usageError";
 
 interface UsageBarProps {
   usage?: UsageInfo;
   loading?: boolean;
-  primaryLabel?: string;
-  secondaryLabel?: string;
-  rawError?: boolean;
+  /** The account is of another provider than Codex. */
+  isProvider?: boolean;
 }
 
 function formatResetTime(resetAt: number | null | undefined): string {
@@ -94,9 +93,7 @@ function RateLimitBar({
 export function UsageBar({
   usage,
   loading,
-  primaryLabel,
-  secondaryLabel,
-  rawError = false,
+  isProvider = false,
 }: UsageBarProps) {
   if (loading && !usage) {
     return (
@@ -120,14 +117,9 @@ export function UsageBar({
   }
 
   if (usage.error) {
-    if (rawError) {
-      return (
-        <div className="py-1 text-xs text-gray-500 dark:text-gray-400" role="status">
-          {usage.error}
-        </div>
-      );
-    }
-    const { title, message } = formatUsageError(usage.error);
+    const { title, message } = isProvider
+      ? formatProviderUsageError(usage.error)
+      : formatUsageError(usage.error);
     return (
       <div className="py-1 text-xs text-gray-500 dark:text-gray-400" role="status">
         <div className="font-medium text-gray-700 dark:text-gray-300">{title}</div>
@@ -166,7 +158,6 @@ export function UsageBar({
           {hasPrimary && (
             <RateLimitBar
               label="5h Limit"
-              explicitLabel={primaryLabel}
               usedPercent={usage.primary_used_percent!}
               windowMinutes={usage.primary_window_minutes}
               resetsAt={usage.primary_resets_at}
@@ -175,7 +166,6 @@ export function UsageBar({
           {hasSecondary && (
             <RateLimitBar
               label="Weekly Limit"
-              explicitLabel={secondaryLabel}
               usedPercent={usage.secondary_used_percent!}
               windowMinutes={usage.secondary_window_minutes}
               resetsAt={usage.secondary_resets_at}

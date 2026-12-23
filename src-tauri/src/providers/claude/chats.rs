@@ -71,7 +71,7 @@ struct Entry {
 impl Entry {
     fn read(path: PathBuf, id: &str) -> Result<Self> {
         let data = read_file(&path)?.context("The entry is gone")?;
-        let modified = fs::metadata(&path)?.modified()?;
+        let modified = fs::symlink_metadata(&path)?.modified()?;
         let header: Header = parse_private(&data)?;
         if header.session_id != id {
             bail!("The entry belongs to another chat");
@@ -150,9 +150,9 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 fn millis(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_f64().map(|value| value as i64))
+    // Out of range, it would count as the latest time of all.
+    let whole = |value: f64| (value.abs() < 1e15).then_some(value as i64);
+    value.as_i64().or_else(|| value.as_f64().and_then(whole))
 }
 
 #[derive(Default)]
@@ -725,6 +725,7 @@ mod tests {
         let odd_times = [
             json!({ "lastActivityAt": "200" }),
             json!({ "lastActivityAt": null }),
+            json!({ "lastActivityAt": 1e300 }),
             json!({ "archiveSetAtMs": "200" }),
             json!({ "isArchived": "yes" }),
         ];
