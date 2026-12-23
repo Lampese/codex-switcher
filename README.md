@@ -174,10 +174,15 @@ queue acceptance alone is not reported as success. An interrupted active Goal re
 when its thread opens. For a quota-limited Goal, Switcher first reactivates the existing
 Goal through Codex's app server while Desktop is closed. Switcher checks for a new Goal
 turn and reports when it cannot verify one. If Switcher cannot confirm that the
-temporary server has exited, it leaves Desktop closed. On macOS and Linux this
-also applies when a launched helper times out or loses its connection, since a
-wrapper can start the server outside its process group. Check for a remaining
-server before reopening Desktop manually. Older Codex rollouts without turn
+temporary server has exited, it leaves Desktop closed. On macOS and Linux,
+a direct native Codex launch can time out or disconnect without blocking
+Desktop once the helper process group is gone. Switcher trusts native binaries
+in the standard Codex and ChatGPT application bundles and Homebrew Codex cask
+locations after resolving symlinks. Custom installs, scripts and unrecognized
+paths are treated as possible wrappers. Only possible wrappers require
+checking for new app servers and a completed protocol exchange, because a
+wrapper can start its server outside that group. Check for a remaining server
+before reopening Desktop manually. Older Codex rollouts without turn
 attribution use message recovery. The entire recovery run is capped
 at two minutes, with live progress in the main window. Results stay visible until
 dismissed, listing every conversation that needs attention with an **Open conversation**

@@ -424,7 +424,7 @@ async fn reactivate_goals(
     home: &Path,
     outcomes: &mut HashMap<String, GoalRecovery>,
 ) -> Result<(), String> {
-    let mut command = tokio::process::Command::new(codex_binary());
+    let mut command = goal_helper_tree::command(codex_binary());
     command
         .arg("app-server")
         .env("CODEX_HOME", home)
@@ -487,7 +487,8 @@ async fn run_goal_helper(
         Ok(Err(reason)) => eprintln!("Goal recovery helper stopped: {reason}"),
         Err(_) => eprintln!("Goal recovery helper timed out"),
     }
-    if cfg!(unix) {
+    #[cfg(unix)]
+    if goal_helper_tree::possible_wrapper(&tree) {
         // A clean snapshot alone cannot exclude a delayed app-server launch.
         return Err(goal_helper_tree::EXIT_WARNING.into());
     }
@@ -1686,7 +1687,7 @@ mod tests {
     async fn helper_is_reaped_after_error_and_timeout() {
         use std::process::Stdio;
         let _guard = super::goal_helper_tree::HELPER_TEST.lock().await;
-        for pipe_stdin in [false, true] {
+        for (pipe_stdin, wrapper) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
             command
                 .arg("stalled_goal_helper")
@@ -1698,6 +1699,13 @@ mod tests {
                 })
                 .stdout(Stdio::piped())
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            let (mut child, tree) = if wrapper {
+                super::goal_helper_tree::spawn(&mut command).await.unwrap()
+            } else {
+                super::goal_helper_tree::spawn_direct_test(&mut command).unwrap()
+            };
+            #[cfg(windows)]
             let (mut child, tree) = super::goal_helper_tree::spawn(&mut command).await.unwrap();
             let permission = super::run_goal_helper(
                 &mut child,
@@ -1709,7 +1717,7 @@ mod tests {
             )
             .await;
             assert!(child.try_wait().unwrap().is_some());
-            if cfg!(unix) {
+            if cfg!(unix) && wrapper {
                 assert_eq!(
                     permission.unwrap_err(),
                     super::goal_helper_tree::EXIT_WARNING
