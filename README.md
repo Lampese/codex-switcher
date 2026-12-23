@@ -10,7 +10,7 @@
 <h1 align="center">Codex Switcher</h1>
 
 <p align="center">
-  A Desktop Application for Managing Multiple OpenAI <a href="https://github.com/openai/codex">Codex</a> Accounts<br>
+  A Desktop Application for Managing Multiple OpenAI <a href="https://github.com/openai/codex">Codex</a> Accounts, and Claude Accounts in Beta<br>
   Easily switch between accounts, monitor usage, schedule warm-ups, and stay in control of your quota
 </p>
 
@@ -33,7 +33,7 @@
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
 - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
 - **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS and Windows chats interrupted by account switching
-- **Claude Accounts (Beta)** – Switch, monitor and warm up Claude accounts in a tab of their own, see [Claude Accounts](#claude-accounts-beta)
+- **Claude Accounts (Beta)** – Switch between accounts of Claude Desktop and Claude Code, keep your Claude Code chats, watch the 5-hour and weekly limits, and warm accounts up, see [Claude Accounts](#claude-accounts-beta)
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
 
 ## Installation
@@ -134,32 +134,86 @@ the last 7 days, while keeping the normal rate-limit refresh flow separate.
 
 ## Claude Accounts (Beta)
 
-The **Claude** tab manages the accounts of Claude Desktop (macOS and Windows) and
-of Claude Code in the terminal. It is new, so please report what does not work.
+The **Claude** tab does for Claude accounts what the app does for Codex: switch
+between them, watch their limits and warm them up. It works with Claude Desktop
+and with Claude Code in the terminal.
 
-- **Adding accounts** – an account that is signed in to Claude Desktop or Claude
-  Code on this computer shows up on its own. To add another one, sign in to it
-  there once. A Claude Code credentials file can be imported too. Its sign-in is
-  renewed right away, so the file may stop working and another computer that uses
-  it may have to sign in again. Keep the file as safe as a password.
-- **Switching** – changes the sign-in of Claude Desktop, of Claude Code, or of
-  both, depending on what is saved for the account. Claude Desktop has to be
-  closed only when its own sign-in changes, and the main window offers to close
-  and reopen it. Running Claude Code sessions are not closed.
-- **Claude Code chats** – Claude Desktop keeps the chat list of its Code tab per
-  account. Switching Claude Desktop copies it to the account you switch to, so you
-  can go on with the same chats. Titles, project paths and the conversations on
-  this computer are then available there, from all saved accounts. An account you
-  just added gets them the next time you switch to it. Deleting a chat only deletes
-  it in that account, and a chat stopped by the switch does not go on by itself.
-  Projects and scheduled tasks are not copied. This can be turned off in the
-  settings, which leaves the chats that were copied before.
-- **Quota** – the 5-hour and weekly limits are read about every five minutes while
-  the tab is open, and when a 5-hour window resets.
-- **Warm-up** – by hand, automatically after each 5-hour window, or at set times.
-  It sends one short message with the account's own sign-in, which counts towards
-  its limits. Nothing is sent when the latest reading shows an open window or a
-  used-up week.
+> **Beta:** this part is new. If something does not work, please open an issue
+> and mention your system and whether you use Claude Desktop, Claude Code or both.
+
+What works where:
+
+- **macOS and Windows** – Claude Desktop and Claude Code, from the main window and
+  the tray popup
+- **Linux** – Claude Code in the terminal, from the main window
+
+### Adding accounts
+
+An account that is signed in to Claude Desktop or Claude Code on this computer
+shows up on its own. For another one, open **Account → + Add Account**:
+
+- **Fresh Sign-In** – signs Claude Desktop out on this computer only, so that you
+  can sign in with the other account and save it. The accounts you already saved
+  stay valid.
+- **Current Session** – saves the account that is signed in right now. To add an
+  account for the terminal, run `claude` and use `/login` first. When Claude
+  Desktop and the terminal use different accounts, both are saved and the name you
+  enter goes to the one in Claude Desktop.
+- **Import File** – reads a Claude Code credentials file. Its sign-in is renewed
+  right away, so the file may stop working and another computer that uses it may
+  have to sign in again. Keep the file as safe as a password.
+
+### Switching
+
+- Select **Switch** on a card, or the account in the tray popup. This changes the
+  sign-in of Claude Desktop, of Claude Code, or of both, depending on what is
+  saved for the account. The card shows the state of each.
+- Claude Desktop has to be closed when its own sign-in changes. The app offers to
+  close it, switch, and open it again.
+- Claude Code in a terminal is never closed and does not get in the way of a
+  switch. The header counts it separately, for example
+  `1 Claude running · 1 in terminal`.
+- How Claude is closed and whether it opens again follows your choices for Codex.
+  Settings has separate ones for Claude if you want something else.
+
+### Keeping your Claude Code chats
+
+Claude Desktop keeps the chat list of its Code tab per account. Switching Claude
+Desktop copies the list to the account you switch to, so you can go on with the
+same chats.
+
+- Titles, project paths and the conversations on this computer are then available
+  there, from all saved accounts. An account you just added gets them the next
+  time you switch to it.
+- Deleting a chat only deletes it in that account. A chat stopped by the switch
+  does not go on by itself. Projects and scheduled tasks are not copied.
+- **Keep Claude Code chats when switching Claude accounts** in Settings turns this
+  off. Chats that were copied before stay.
+
+### Limits
+
+- Each card shows the plan, the 5-hour and weekly limits and when they reset. While
+  the Claude tab is open, they are read about every five minutes and when a 5-hour
+  window resets, and less often after a failed attempt.
+- On macOS and Linux, the text next to the tray icon includes the Claude account in
+  use. With a Codex and a Claude account in use, it shows the 5-hour limit of each,
+  for example `Codex 88% · Claude 96%`.
+- Claude does not let the app read the limits of some accounts. Their card says so.
+  Switching to them works all the same.
+
+### Warm-up
+
+- **Manual** and **Auto** (after each 5-hour window) work for one account or for all.
+- **Timed** warms up all saved Claude accounts at the times you set.
+
+A warm-up sends one short message with the account's own sign-in, which counts
+towards its limits. An account is skipped when its latest reading shows an open
+window or a used-up week, or when its limits cannot be read.
+
+### Codex only, for now
+
+Usage stats, reset credits, switching on its own when the quota runs out, and
+continuing interrupted chats are not available for Claude accounts.
 
 ## Safe Account Switching
 
@@ -295,7 +349,7 @@ caffeinate -i -w "$(pgrep -x 'Codex Switcher')"
 
 ## Disclaimer
 
-This tool is designed **exclusively for individuals who personally own multiple OpenAI/ChatGPT accounts**. It is intended to help users manage their own accounts more conveniently.
+This tool is designed **exclusively for individuals who personally own the OpenAI/ChatGPT and Claude accounts they add**. It is intended to help users manage their own accounts more conveniently.
 
 **This tool is NOT intended for:**
 
