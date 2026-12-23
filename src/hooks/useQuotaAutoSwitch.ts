@@ -5,6 +5,7 @@ import { AUTO_SWITCH_COOLDOWN_MS, AUTO_SWITCH_INTERVAL_MS, checkQuotaAutoSwitch 
 
 export function useQuotaAutoSwitch(options: {
   enabled: boolean;
+  excludedAccountIds: ReadonlySet<string>;
   blocked: () => boolean;
   switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean) => Promise<void>;
 }) {
@@ -34,6 +35,7 @@ export function useQuotaAutoSwitch(options: {
       setStatus("Checking account quota…");
       try {
         const result = await checkQuotaAutoSwitch({
+          excludedAccountIds: latest.current.excludedAccountIds,
           invoke: async <T,>(command: string, args?: Record<string, unknown>) => {
             // Only read commands use this timeout; account switching must finish.
             let timer: ReturnType<typeof setTimeout> | undefined;

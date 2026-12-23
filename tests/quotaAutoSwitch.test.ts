@@ -22,6 +22,7 @@ test("only confirmed exhausted quota triggers; unknown values and credits remain
 });
 
 function fixture(options: {
+  excludedAccountIds?: ReadonlySet<string>;
   quotas?: Record<string, UsageInfo>;
   running?: boolean;
   desktopCount?: number;
@@ -62,7 +63,7 @@ function fixture(options: {
     } else throw new Error(command);
     return value as T;
   };
-  const run = () => checkQuotaAutoSwitch({ invoke, cancelled: () => cancelled, switchAccount: async (target, source, reopen) => {
+  const run = () => checkQuotaAutoSwitch({ excludedAccountIds: options.excludedAccountIds, invoke, cancelled: () => cancelled, switchAccount: async (target, source, reopen) => {
     if (options.fail) throw new Error("Close failed");
     switched.push(`${source}->${target.id}:${reopen}`);
   } });
@@ -75,6 +76,20 @@ test("checks fresh quota, skips API keys and failed requests, selects next saved
   assert.deepEqual(f.switched, ["source->next:true"]);
   assert.equal(f.calls.filter(c => c === "get_usage:source").length, 2);
   assert.ok(!f.calls.includes("get_usage:api"));
+});
+
+test("monitors an excluded source but skips excluded destinations before checking quota", async () => {
+  const f = fixture({ excludedAccountIds: new Set(["source", "next"]) });
+  assert.equal((await f.run()).switched, true);
+  assert.deepEqual(f.switched, ["source->before:false"]);
+  assert.ok(!f.calls.includes("get_usage:next"));
+});
+
+test("does not switch when every destination is excluded", async () => {
+  const f = fixture({ excludedAccountIds: new Set(["bad", "next", "before"]) });
+  assert.equal((await f.run()).switched, false);
+  assert.deepEqual(f.switched, []);
+  assert.deepEqual(f.calls.filter(c => c.startsWith("get_usage:")), ["get_usage:source"]);
 });
 
 test("wraps saved order and switches without reopening when Codex is closed", async () => {
