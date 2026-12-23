@@ -14,7 +14,10 @@ use tauri::{
 
 use crate::{
     api::usage::get_account_usage,
-    auth::{get_account, get_accounts_file, load_accounts, load_app_settings},
+    auth::{
+        active_account_for_store, get_accounts_file, get_active_account, get_codex_auth_file,
+        load_accounts, load_app_settings,
+    },
     commands::{
         is_codex_running_switch_block, restore_main_window, switch_account_by_id,
         window::TRAY_WINDOW,
@@ -44,13 +47,14 @@ const ACCOUNT_METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 *
 struct SwitchAccountBlockedPayload {
     account_id: String,
     error: String,
+    can_close_desktop: bool,
 }
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(not(target_os = "linux"))]
     create_tray_window(app)?;
 
-    let menu = build_menu(app, &load_accounts().unwrap_or_default())?;
+    let menu = build_menu(app, &load_tray_accounts().unwrap_or_default())?;
 
     #[cfg(target_os = "linux")]
     let icon = app
@@ -396,13 +400,15 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                 if let Err(error) = switch_account_by_id(&account_id).await {
                     eprintln!("Failed to switch account from tray: {error}");
                     refresh_menu(&app);
-                    if is_codex_running_switch_block(&error) {
-                        show_main_window(&app);
-                        let _ = app.emit(
-                            SWITCH_ACCOUNT_BLOCKED_EVENT,
-                            SwitchAccountBlockedPayload { account_id, error },
-                        );
-                    }
+                    show_main_window(&app);
+                    let _ = app.emit(
+                        SWITCH_ACCOUNT_BLOCKED_EVENT,
+                        SwitchAccountBlockedPayload {
+                            account_id,
+                            can_close_desktop: is_codex_running_switch_block(&error),
+                            error,
+                        },
+                    );
                     return;
                 }
 
@@ -422,12 +428,21 @@ fn refresh_menu<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+fn load_tray_accounts() -> anyhow::Result<AccountsStore> {
+    let mut store = load_accounts()?;
+    store.active_account_id = active_account_for_store(&store)
+        .ok()
+        .flatten()
+        .map(|account| account.id);
+    Ok(store)
+}
+
 fn refresh_menu_on_main_thread<R: Runtime>(app: &AppHandle<R>) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
 
-    match load_accounts()
+    match load_tray_accounts()
         .map_err(|error| error.to_string())
         .and_then(|store| {
             let settings = load_app_settings().unwrap_or_default();
@@ -536,14 +551,12 @@ fn active_usage_title(active_account_id: Option<&str>) -> String {
         .and_then(|cache| cache.get(active_account_id).cloned());
 
     match usage {
-        Some(usage) if usage.error.is_none() => {
-            usage_title(
-                usage.primary_used_percent,
-                usage.primary_window_minutes,
-                usage.secondary_used_percent,
-                usage.secondary_window_minutes,
-            )
-        }
+        Some(usage) if usage.error.is_none() => usage_title(
+            usage.primary_used_percent,
+            usage.primary_window_minutes,
+            usage.secondary_used_percent,
+            usage.secondary_window_minutes,
+        ),
         _ => "H:-- W:--".to_string(),
     }
 }
@@ -556,13 +569,13 @@ fn usage_title(
 ) -> String {
     let mut parts = Vec::new();
     if let Some(remaining) = remaining_percent_label(primary_used_percent) {
-        let label = window_duration_label(primary_window_minutes)
-            .unwrap_or_else(|| "H".to_string());
+        let label =
+            window_duration_label(primary_window_minutes).unwrap_or_else(|| "H".to_string());
         parts.push(format!("{label}:{remaining}"));
     }
     if let Some(remaining) = remaining_percent_label(secondary_used_percent) {
-        let label = window_duration_label(secondary_window_minutes)
-            .unwrap_or_else(|| "W".to_string());
+        let label =
+            window_duration_label(secondary_window_minutes).unwrap_or_else(|| "W".to_string());
         parts.push(format!("{label}:{remaining}"));
     }
 
@@ -616,8 +629,8 @@ fn usage_suffix(account_id: &str) -> String {
 
     let mut parts = Vec::new();
     if let Some(remaining) = session_remaining_title(usage.primary_used_percent, false) {
-        let label = window_duration_label(usage.primary_window_minutes)
-            .unwrap_or_else(|| "S".to_string());
+        let label =
+            window_duration_label(usage.primary_window_minutes).unwrap_or_else(|| "S".to_string());
         parts.push(format!("{label}:{remaining}"));
     }
     if let Some(used) = usage.secondary_used_percent {
@@ -656,11 +669,18 @@ fn watch_accounts_file<R: Runtime>(app: AppHandle<R>) {
                 return;
             }
         };
-        let mut last_modified = modified_at(&accounts_path);
+        let auth_path = get_codex_auth_file().ok();
+        let modified = || {
+            (
+                modified_at(&accounts_path),
+                auth_path.as_deref().and_then(modified_at),
+            )
+        };
+        let mut last_modified = modified();
 
         loop {
             std::thread::sleep(Duration::from_secs(1));
-            let modified = modified_at(&accounts_path);
+            let modified = modified();
             if modified != last_modified {
                 last_modified = modified;
                 refresh_menu(&app); // keep the native menu current
@@ -680,10 +700,7 @@ fn modified_at(path: &std::path::Path) -> Option<std::time::SystemTime> {
 /// main window's webview poller is hidden or suspended by the OS.
 fn poll_active_account_usage<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || loop {
-        let account = load_accounts()
-            .ok()
-            .and_then(|store| store.active_account_id)
-            .and_then(|id| get_account(&id).ok().flatten());
+        let account = get_active_account().ok().flatten();
 
         if let Some(account) = account {
             match tauri::async_runtime::block_on(get_account_usage(&account)) {
@@ -832,17 +849,17 @@ mod tests {
             usage_title(None, None, Some(35.0), Some(7 * 24 * 60)),
             "7d:65%"
         );
-        assert_eq!(
-            usage_title(Some(27.0), Some(5 * 60), None, None),
-            "5h:73%"
-        );
+        assert_eq!(usage_title(Some(27.0), Some(5 * 60), None, None), "5h:73%");
         assert_eq!(usage_title(None, None, None, None), "H:-- W:--");
     }
 
     #[test]
     fn window_duration_labels_round_to_hours_and_days() {
         assert_eq!(window_duration_label(Some(5 * 60)), Some("5h".to_string()));
-        assert_eq!(window_duration_label(Some(12 * 60)), Some("12h".to_string()));
+        assert_eq!(
+            window_duration_label(Some(12 * 60)),
+            Some("12h".to_string())
+        );
         assert_eq!(
             window_duration_label(Some(7 * 24 * 60)),
             Some("7d".to_string())

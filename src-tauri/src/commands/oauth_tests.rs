@@ -236,7 +236,7 @@ async fn relogin_rejects_wrong_workspace_missing_account_and_cancelled_result() 
     // Cancellation must remain reachable after complete_login takes the receiver,
     // including when the OAuth result is waiting for another auth operation.
     relogin_result(&old, account("renew"));
-    let guard = AUTH_OPERATION_LOCK.lock().await;
+    let guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
     let completion = complete_login();
     tokio::pin!(completion);
     tokio::select! {
@@ -332,6 +332,40 @@ fn active_relogin_checks_process_safety_and_syncs_live_auth() {
 }
 
 #[test]
+fn active_relogin_rejects_extra_settings_before_staging_credentials() {
+    let _home = TestHome::new();
+    let mut old = account("active");
+    old.email = Some("same@example.test".into());
+    save_accounts(&AccountsStore {
+        accounts: vec![old.clone()],
+        active_account_id: Some(old.id.clone()),
+        ..AccountsStore::default()
+    })
+    .unwrap();
+    switch_to_account(&old).unwrap();
+    let path = get_codex_auth_file().unwrap();
+    let mut live = read_current_auth().unwrap().unwrap();
+    live.extra
+        .insert("custom_setting".into(), serde_json::json!(true));
+    let auth_before = serde_json::to_vec(&live).unwrap();
+    fs::write(&path, &auth_before).unwrap();
+    let store_before = fs::read(get_accounts_file().unwrap()).unwrap();
+    let mut fresh = old.clone();
+    if let AuthData::ChatGPT { refresh_token, .. } = &mut fresh.auth_data {
+        *refresh_token = "renewed-active-refresh".into();
+    }
+
+    let error = save_relogin_with_check(&old.id, fresh, || Ok(())).unwrap_err();
+    assert!(error.contains("additional settings"));
+    assert!(load_accounts().unwrap().pending_auth_write.is_none());
+    assert_eq!(
+        fs::read(get_accounts_file().unwrap()).unwrap(),
+        store_before
+    );
+    assert_eq!(fs::read(path).unwrap(), auth_before);
+}
+
+#[test]
 fn active_relogin_auth_write_failure_leaves_saved_credentials_unchanged() {
     let _home = TestHome::new();
     let mut old = account("active");
@@ -389,7 +423,13 @@ fn active_relogin_never_replaces_another_live_login() {
         a
     };
     let _home = TestHome::new();
-    let old = user("me", "me@example.test", "team");
+    let mut old = user("me", "me@example.test", "team");
+    old.codex_login.login_owner_id = Some("saved-owner".into());
+    let mut separate = old.clone();
+    separate.codex_login.login_owner_id = Some("independent-owner".into());
+    if let AuthData::ChatGPT { refresh_token, .. } = &mut separate.auth_data {
+        *refresh_token = "independent-grant".into();
+    }
     save_accounts(&AccountsStore {
         accounts: vec![old.clone()],
         active_account_id: Some(old.id.clone()),
@@ -398,6 +438,7 @@ fn active_relogin_never_replaces_another_live_login() {
     .unwrap();
     let store_before = fs::read(get_accounts_file().unwrap()).unwrap();
     for live in [
+        separate,
         user("me", "me@example.test", "other-workspace"),
         user("teammate", "teammate@example.test", "team"),
         user("new-owner", "me@example.test", "team"),
