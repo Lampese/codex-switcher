@@ -1,5 +1,5 @@
 import type { AccountInfo, CodexProcessInfo, UsageInfo } from "../types";
-import { finishForceClose } from "./desktopReopen.ts";
+import { desktopReopenArgs, finishForceClose } from "./desktopReopen.ts";
 import { finishSessionRecovery, type RecoveryProgress, type RecoveryState } from "./sessionRecovery.ts";
 
 export const AUTO_SWITCH_STORAGE_KEY = "auto-switch-exhausted-codex-account";
@@ -127,7 +127,7 @@ export async function runAutomaticDesktopSwitch(options: {
       async (token) => {
         pendingReopenToken = null;
         try {
-          await invoke("reopen_closed_codex_desktop", { token });
+          await invoke("reopen_closed_codex_desktop", desktopReopenArgs(token));
           reopened = true;
           showToast("Account switched. Codex desktop reopened.");
         } catch (err) {
@@ -161,7 +161,7 @@ export async function runAutomaticDesktopSwitch(options: {
     let message = formatError(err);
     // Nobody may be at the computer, so do not leave Codex closed.
     if (pendingReopenToken) {
-      message += await invoke("reopen_closed_codex_desktop", { token: pendingReopenToken }).then(
+      message += await invoke("reopen_closed_codex_desktop", desktopReopenArgs(pendingReopenToken)).then(
         () => ". Codex desktop was reopened",
         (reopenErr) => `. Codex desktop could not be reopened: ${formatError(reopenErr)}`,
       );

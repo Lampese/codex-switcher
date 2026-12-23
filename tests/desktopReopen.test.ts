@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { finishForceClose, parseDesktopReopenPreference } from "../src/lib/desktopReopen.ts";
+import { desktopReopenArgs, KEEP_MINIMIZED_STORAGE_KEY, finishForceClose, parseDesktopReopenPreference } from "../src/lib/desktopReopen.ts";
 
 test("unknown preferences default to asking; both remembered choices are preserved", () => {
   for (const value of [null, "", "true", "invalid"]) {
@@ -8,6 +8,25 @@ test("unknown preferences default to asking; both remembered choices are preserv
   }
   assert.equal(parseDesktopReopenPreference("always"), "always");
   assert.equal(parseDesktopReopenPreference("never"), "never");
+});
+
+test("desktop reopening only keeps windows minimized with an explicit opt-in", (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  let value: string | null = null;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: { getItem(key: string) {
+      if (value === "unavailable") throw new Error("storage unavailable");
+      return key === KEEP_MINIMIZED_STORAGE_KEY ? value : null;
+    } } },
+  });
+  for (value of [null, "false", "invalid", "unavailable", "true"]) {
+    assert.deepEqual(desktopReopenArgs("captured"), { token: "captured", keepMinimized: value === "true" });
+  }
 });
 
 test("waits for account switching before reopening the captured desktop", async () => {
