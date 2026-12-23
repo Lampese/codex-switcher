@@ -314,6 +314,9 @@ fn upsert<'a>(
             }
         }
     }
+    if let Some(email) = sign_in.and_then(|sign_in| extract_email(sign_in.account.as_ref())) {
+        add_email(store, index, email);
+    }
     let account = &mut store.accounts[index];
     let ProviderCredentials::Claude {
         terminal,
@@ -353,12 +356,28 @@ fn upsert<'a>(
                 add_unconfirmed(unconfirmed, sign_in.clone());
                 account.plan_type = account.plan_type.take().or(plan);
             }
-            if account.email.is_none() {
-                account.email = extract_email(sign_in.account.as_ref());
-            }
         }
     }
     Some(account)
+}
+
+/// Claude Desktop does not say the email, so it can come later than the account.
+fn add_email(store: &mut ProviderAccountsStore, index: usize, email: String) {
+    let account = &mut store.accounts[index];
+    let email = account.email.get_or_insert(email).clone();
+    if is_placeholder(&account.name) {
+        store.accounts[index].name = unique_account_name(store, &email);
+    }
+}
+
+/// "Claude account" or "Claude account (2)", but not a name that only starts so.
+fn is_placeholder(name: &str) -> bool {
+    name.strip_prefix(UNNAMED_ACCOUNT).is_some_and(|rest| {
+        let number = rest
+            .strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(')'));
+        rest.is_empty() || number.is_some_and(|number| number.parse::<u32>().is_ok())
+    })
 }
 
 fn add_unconfirmed(unconfirmed: &mut Vec<SignIn>, sign_in: SignIn) {
@@ -1212,12 +1231,12 @@ async fn verify_token(
     }
     if let Some(email) = profile.email.filter(|_| account.email.is_none()) {
         update_provider_store(ProviderKind::Claude, |store| {
-            let name = unique_account_name(store, &email);
-            let account = find_account(store, &account.id)?;
-            if account.name.starts_with(UNNAMED_ACCOUNT) {
-                account.name = name;
-            }
-            account.email = Some(email);
+            let index = store
+                .accounts
+                .iter()
+                .position(|other| other.id == account.id)
+                .context("This account was removed meanwhile")?;
+            add_email(store, index, email);
             Ok(())
         })?;
     }
@@ -3080,6 +3099,37 @@ mod tests {
         assert!(is_proven(&store.accounts[0]));
         set_aside(&mut store.accounts[0], "twin");
         assert!(!is_proven(&store.accounts[0]));
+    }
+
+    #[test]
+    fn account_found_in_desktop_first_is_named_after_its_email() {
+        let mut store = ProviderAccountsStore::default();
+        let who = identity("a", "org");
+        upsert(&mut store, &who, None);
+        assert_eq!(store.accounts[0].name, UNNAMED_ACCOUNT);
+
+        let mut sign_in = terminal_sign_in("a", "org", "named");
+        let mut owner = sign_in.account.clone().unwrap();
+        owner["emailAddress"] = json!("a@example.com");
+        sign_in.account = Some(owner);
+        upsert(&mut store, &who, Some(&sign_in));
+        assert_eq!(store.accounts[0].name, "a@example.com");
+
+        // A name the user chose stays, a placeholder goes also when the email
+        // was there before.
+        for (name, email, expected) in [
+            ("Work", None, "Work"),
+            ("Claude account for work", None, "Claude account for work"),
+            ("Claude account (home)", None, "Claude account (home)"),
+            ("Claude account (2)", None, "a@example.com"),
+            ("Claude account", Some("a@example.com"), "a@example.com"),
+        ] {
+            store.accounts[0].name = name.into();
+            store.accounts[0].email = email.map(str::to_string);
+            upsert(&mut store, &who, Some(&sign_in));
+            assert_eq!(store.accounts[0].name, expected);
+            assert_eq!(store.accounts[0].email.as_deref(), Some("a@example.com"));
+        }
     }
 
     #[test]
