@@ -1,0 +1,43 @@
+import type { ProviderAccountInfo, SignInState } from "../types";
+
+const STATE_TEXT: Record<SignInState, string> = {
+  active: "active",
+  saved: "saved",
+  missing: "sign-in needed",
+  unknown: "could not be checked",
+};
+
+/** Where the account is known, e.g. "Desktop: active · Terminal: saved". */
+export function describeSides(account: ProviderAccountInfo): string | null {
+  const sides = [
+    account.desktop && `Desktop: ${STATE_TEXT[account.desktop]}`,
+    account.terminal && `Terminal: ${STATE_TEXT[account.terminal]}`,
+  ].filter(Boolean);
+  return sides.length > 0 ? sides.join(" · ") : null;
+}
+
+/** The switch leaves the desktop app alone, so that can stay open. */
+export function isTerminalSwitch(account: ProviderAccountInfo): boolean {
+  return account.terminal === "saved" && account.desktop !== "saved";
+}
+
+/** The switch button. It only names the terminal, when the desktop app is not switched. */
+export function describeSwitch(account: ProviderAccountInfo): string {
+  return account.desktop && isTerminalSwitch(account) ? "Switch terminal" : "Switch";
+}
+
+/** The desktop app needs the account to sign in there once, and there is nothing else to switch. */
+export function needsSignIn(account: ProviderAccountInfo): boolean {
+  return account.desktop === "missing" && account.terminal !== "saved" && !account.is_active;
+}
+
+/**
+ * The account shown as the active one. The desktop app and the terminal can be
+ * on different accounts, then it is the desktop app's.
+ */
+export function findActive<T extends ProviderAccountInfo>(accounts: T[]): T | undefined {
+  return (
+    accounts.find((account) => account.desktop === "active") ??
+    accounts.find((account) => account.is_active || account.terminal === "active")
+  );
+}

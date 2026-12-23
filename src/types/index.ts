@@ -15,6 +15,14 @@ export interface AccountInfo {
   last_used_at: string | null;
 }
 
+export interface UsageWindow {
+  id: string;
+  label: string;
+  used_percent: number;
+  window_minutes: number | null;
+  resets_at: number | null;
+}
+
 export interface UsageInfo {
   account_id: string;
   plan_type: string | null;
@@ -24,6 +32,7 @@ export interface UsageInfo {
   secondary_used_percent: number | null;
   secondary_window_minutes: number | null;
   secondary_resets_at: number | null;
+  windows?: UsageWindow[] | null;
   has_credits: boolean | null;
   unlimited_credits: boolean | null;
   credits_balance: string | null;
@@ -121,4 +130,60 @@ export interface ImportAccountsSummary {
   total_in_payload: number;
   imported_count: number;
   skipped_count: number;
+}
+
+// Providers besides Codex whose accounts can be switched
+export type ExternalProvider = "claude";
+export type ProviderTab = "codex" | ExternalProvider;
+
+export interface ProviderAccountInfo {
+  id: string;
+  provider: ExternalProvider;
+  name: string;
+  email: string | null;
+  plan_type: string | null;
+  is_active: boolean;
+  created_at: string;
+  last_used_at: string | null;
+  /** Claude only: its desktop app and the terminal are signed in separately. */
+  desktop?: SignInState;
+  terminal?: SignInState;
+}
+
+export type SignInState = "active" | "saved" | "missing" | "unknown";
+export type WarmupOutcome =
+  | "started"
+  | "already_open"
+  | "open"
+  | "unconfirmed"
+  | "weekly_limit";
+
+export interface ProviderWarmupSummary extends WarmupSummary {
+  /** Sent, but Claude did not say that a window is open. */
+  unconfirmed_accounts: number;
+  /** Nothing was sent: the window was open already, or the week is used up. */
+  skipped_accounts: number;
+}
+
+export interface ProviderAutoWarmup {
+  enabled_all: boolean;
+  account_ids: string[];
+}
+
+export interface ProviderAccountWithUsage extends ProviderAccountInfo {
+  usage?: UsageInfo;
+  usageLoading?: boolean;
+}
+
+export interface ProviderProcessInfo {
+  count: number;
+  background_count: number;
+  can_switch: boolean;
+  pids: number[];
+}
+
+export interface KillProviderProcessesResult {
+  targeted_count: number;
+  killed_pids: number[];
+  failed_pids: number[];
 }

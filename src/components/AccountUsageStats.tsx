@@ -393,14 +393,17 @@ export function AccountUsageStats({
 
   useEffect(() => {
     requestSeq.current += 1;
+    // Also a card that opens with a known usage, after another tab, loads its stats
+    lastObservedUsage.current = undefined;
+    backgroundInFlight.current = false;
     setStats(null);
     setLoading(false);
   }, [accountId]);
 
   useEffect(() => {
-    const usageChanged = usage !== lastObservedUsage.current;
+    if (!enabled || !open || usageLoading || !usage || usage.error) return;
+    if (usage === lastObservedUsage.current) return;
     lastObservedUsage.current = usage;
-    if (!usageChanged || !enabled || !open || usageLoading || !usage || usage.error) return;
     void loadStats(true);
   }, [enabled, loadStats, open, usage, usageLoading]);
 

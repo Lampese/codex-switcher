@@ -2,15 +2,24 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
 import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
+import { useProviderAccounts } from "./hooks/useProviderAccounts";
+import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
+import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
-import { desktopReopenArgs, finishForceClose, type DesktopReopenPreference } from "./lib/desktopReopen";
-import type { CodexClosePreference } from "./lib/codexClosePreference";
+import { CLAUDE_REOPEN_STORAGE_KEY, desktopReopenArgs, finishForceClose } from "./lib/desktopReopen";
+import { CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
+import { AccountList, type AccountSort } from "./components/AccountList";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
-import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
+import { BetaBadge } from "./components/BetaBadge";
+import { CloseAppDialog } from "./components/CloseAppDialog";
+import { MaskIcon } from "./components/MaskIcon";
+import { ProviderTabView } from "./components/ProviderTabView";
+import { WarmupActions } from "./components/WarmupActions";
+import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, ExternalProvider, ProviderTab, ProviderWarmupSummary, UsageInfo, WarmupOutcome } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -29,7 +38,6 @@ import {
   AUTO_WARMUP_ALL_CHANGED_EVENT,
   AUTO_WARMUP_LEDGER_STORAGE_KEY,
   TIMED_WARMUP_LEDGER_STORAGE_KEY,
-  normalizeTimedWarmupTimes,
   readAutoWarmupAllEnabled,
   readTimedWarmupEnabled,
   readTimedWarmupTimes,
@@ -44,6 +52,7 @@ import {
   type AutoWarmupWindow,
   type AutoWarmupWindowKind,
 } from "./lib/autoWarmupPolicy";
+import { readProviderMaskedIds, toggleAllMasks, writeProviderMaskedIds } from "./lib/providerMasks";
 import { getTauriWindow } from "./lib/tauriWindow";
 import { finishSessionRecovery, readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState } from "./lib/sessionRecovery";
 import "./App.css";
@@ -55,6 +64,8 @@ const ACCOUNT_SEARCH_THRESHOLD = 8;
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
 const CLOSE_BEHAVIOR_REQUESTED_EVENT = "close-behavior-requested";
 interface SwitchAccountBlockedPayload {
+  /** Left out for Codex. */
+  provider?: ExternalProvider;
   accountId?: string;
   error?: string;
 }
@@ -95,6 +106,25 @@ function readStoredStringArray(key: string): string[] {
   } catch {
     return [];
   }
+}
+
+const PROVIDER_AUTO_WARMUP_FINISHED_EVENT = "provider-auto-warmup-finished";
+interface ProviderAutoWarmupFinishedPayload {
+  provider: ExternalProvider;
+  accountId: string;
+  accountName: string;
+  outcome: WarmupOutcome | null;
+  error: string | null;
+}
+
+const isLinux = typeof navigator !== "undefined" && /Linux/i.test(navigator.userAgent);
+
+function describeDetails(summary: ProviderWarmupSummary): string {
+  const { unconfirmed_accounts: unconfirmed, skipped_accounts: skipped } = summary;
+  return (
+    (unconfirmed > 0 ? `, ${unconfirmed} without a confirmed window` : "") +
+    (skipped > 0 ? `, ${skipped} skipped (window already open or week used up)` : "")
+  );
 }
 
 function readStoredAutoWarmupLedger(): AutoWarmupLedger {
@@ -152,14 +182,6 @@ function isLimitFull(usedPercent: number | null | undefined): boolean {
   return usedPercent !== null && usedPercent !== undefined && usedPercent >= LIMIT_FULL_THRESHOLD;
 }
 
-function getPreferredUsedPercent(usage: UsageInfo | undefined): number | null | undefined {
-  return usage?.primary_used_percent ?? usage?.secondary_used_percent;
-}
-
-function getPreferredResetsAt(usage: UsageInfo | undefined): number | null | undefined {
-  return usage?.primary_resets_at ?? usage?.secondary_resets_at;
-}
-
 function getTimedWarmupTargets(accounts: AccountWithUsage[]): AccountWithUsage[] {
   return accounts.filter(
     (account) =>
@@ -170,17 +192,12 @@ function getTimedWarmupTargets(accounts: AccountWithUsage[]): AccountWithUsage[]
   );
 }
 
-function matchesAccountSearch(
-  account: AccountWithUsage,
-  normalizedQuery: string
-): boolean {
-  if (!normalizedQuery) return true;
-
-  return (
-    account.name.toLowerCase().includes(normalizedQuery) ||
-    account.email?.toLowerCase().includes(normalizedQuery) === true
-  );
+interface ListState {
+  /** `null` while the search is closed. */
+  searchQuery: string | null;
+  sort: AccountSort;
 }
+const INITIAL_LIST_STATE: ListState = { searchQuery: null, sort: "deadline_asc" };
 
 function App() {
   const {
@@ -205,6 +222,25 @@ function App() {
     saveMaskedAccountIds,
   } = useAccounts();
 
+  const [onlyAppTab, setOnlyAppTab] = useState<ProviderTab | null>(null);
+  const [pickedTab, setActiveProvider] = useState<ProviderTab | null>(null);
+  const activeProvider = pickedTab ?? onlyAppTab ?? "codex";
+  useEffect(() => {
+    void invokeBackend<ProviderTab | null>("get_only_app_tab")
+      .then(setOnlyAppTab)
+      .catch(() => {});
+  }, []);
+  const activeExternalProvider = activeProvider === "claude" ? activeProvider : null;
+  const providerState = useProviderAccounts(activeExternalProvider);
+  const claudeAuto = useClaudeAutoWarmup(activeProvider === "claude");
+  const [providerMaskedIds, setProviderMaskedIds] = useState(readProviderMaskedIds);
+  useEffect(() => writeProviderMaskedIds(providerMaskedIds), [providerMaskedIds]);
+  const [providerAddOpen, setProviderAddOpen] = useState(false);
+  const [providerCloseOpen, setProviderCloseOpen] = useState(false);
+  const [providerPendingSwitchId, setProviderPendingSwitchId] = useState<string | null>(null);
+  const [providerRefreshing, setProviderRefreshing] = useState(false);
+  const [providerWarmingAll, setProviderWarmingAll] = useState(false);
+  const [providerOpeningApp, setProviderOpeningApp] = useState(false);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [reloginAccount, setReloginAccount] = useState<AccountInfo | null>(null);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
@@ -248,21 +284,23 @@ function App() {
   const [timedWarmupTimes, setTimedWarmupTimes] = useState<string[]>(() =>
     readTimedWarmupTimes()
   );
-  const [isTimedWarmupOpen, setIsTimedWarmupOpen] = useState(false);
   const [timedWarmupRunning, setTimedWarmupRunning] = useState(false);
-  const [timedWarmupDraft, setTimedWarmupDraft] = useState("");
   const [maskedAccounts, setMaskedAccounts] = useState<Set<string>>(new Set());
-  const [accountSearchQuery, setAccountSearchQuery] = useState("");
-  const [isAccountSearchOpen, setIsAccountSearchOpen] = useState(false);
-  const isAccountSearchEnabled = accounts.length >= ACCOUNT_SEARCH_THRESHOLD;
-  const [otherAccountsSort, setOtherAccountsSort] = useState<
-    | "deadline_asc"
-    | "deadline_desc"
-    | "remaining_desc"
-    | "remaining_asc"
-    | "subscription_asc"
-    | "subscription_desc"
-  >("deadline_asc");
+  const listedCount = (activeExternalProvider ? providerState.accounts : accounts).length;
+  const isAccountSearchEnabled = listedCount >= ACCOUNT_SEARCH_THRESHOLD;
+  const [listStates, setListStates] = useState<Record<ProviderTab, ListState>>({
+    codex: INITIAL_LIST_STATE,
+    claude: INITIAL_LIST_STATE,
+  });
+  const { searchQuery, sort } = listStates[activeProvider];
+  const changeListState = useCallback(
+    (next: Partial<ListState>) =>
+      setListStates((prev) => ({
+        ...prev,
+        [activeProvider]: { ...prev[activeProvider], ...next },
+      })),
+    [activeProvider]
+  );
   const [isActionsMenuOpen, setIsActionsMenuOpen] = useState(false);
   const [isNavMenuOpen, setIsNavMenuOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -274,6 +312,7 @@ function App() {
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const forceCloseInFlightRef = useRef(false);
+  const providerSwitchInFlightRef = useRef(false);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -314,10 +353,11 @@ function App() {
   }, [accounts]);
 
   useEffect(() => {
-    if (!isAccountSearchEnabled && accountSearchQuery) {
-      setAccountSearchQuery("");
+    // An empty list may still be loading
+    if (listedCount > 0 && !isAccountSearchEnabled && searchQuery) {
+      changeListState({ searchQuery: "" });
     }
-  }, [accountSearchQuery, isAccountSearchEnabled]);
+  }, [changeListState, isAccountSearchEnabled, listedCount, searchQuery]);
 
   useEffect(() => {
     autoWarmupAccountIdsRef.current = autoWarmupAccountIds;
@@ -527,20 +567,6 @@ function App() {
   }, [isNavMenuOpen]);
 
   useEffect(() => {
-    if (!isTimedWarmupOpen) return;
-
-    const handleClickOutside = (event: MouseEvent) => {
-      if (!navMenuRef.current) return;
-      if (!navMenuRef.current.contains(event.target as Node)) {
-        setIsTimedWarmupOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isTimedWarmupOpen]);
-
-  useEffect(() => {
     applyTheme(themeMode);
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
@@ -697,21 +723,24 @@ function App() {
   const isForceClosingCodex = isKillingCodex || isCompletingForceClose;
   const desktopReopen = useDesktopReopen(forceCloseConfirmOpen);
   const codexClose = useCodexClosePreference(forceCloseConfirmOpen);
-  const saveDesktopReopenPreference = (value: DesktopReopenPreference) => {
+  const claudeReopen = useDesktopReopen(
+    providerCloseOpen,
+    CLAUDE_REOPEN_STORAGE_KEY,
+    !isLinux,
+    desktopReopen.preference
+  );
+  const claudeClose = useCodexClosePreference(
+    providerCloseOpen,
+    CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY,
+    codexClose.preference
+  );
+  const savePreference = (save: () => void) => {
     try {
-      desktopReopen.savePreference(value);
+      save();
     } catch (err) {
       showWarmupToast(`Could not save preference: ${formatWarmupError(err)}`, true);
     }
   };
-  const saveCodexClosePreference = (value: CodexClosePreference) => {
-    try {
-      codexClose.savePreference(value);
-    } catch (err) {
-      showWarmupToast(`Could not save close preference: ${formatWarmupError(err)}`, true);
-    }
-  };
-
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -724,8 +753,19 @@ function App() {
       unlisten = await listen<SwitchAccountBlockedPayload>(
         SWITCH_ACCOUNT_BLOCKED_EVENT,
         async (event) => {
-          if (forceCloseInFlightRef.current || autoSwitcher.switching.current) {
+          const provider = event.payload?.provider;
+          if (
+            provider
+              ? providerSwitchInFlightRef.current
+              : forceCloseInFlightRef.current || autoSwitcher.switching.current
+          ) {
             showWarmupToast("An account switch is already in progress. Try again when it finishes.", true);
+            return;
+          }
+          if (provider) {
+            setActiveProvider(provider);
+            setProviderPendingSwitchId(event.payload.accountId ?? null);
+            setProviderCloseOpen(true);
             return;
           }
           autoSwitcher.cancelCheck();
@@ -970,6 +1010,96 @@ function App() {
       setWarmingUpId(null);
     }
   };
+
+  const handleProviderWarmupAll = async () => {
+    setProviderWarmingAll(true);
+    try {
+      const summary = await providerState.warmupAllAccounts();
+      if (summary.total_accounts === 0) {
+        showWarmupToast("No accounts available for warm-up", true);
+      } else if (summary.failed_account_ids.length === 0) {
+        showWarmupToast(
+          summary.warmed_accounts === 0
+            ? `Nothing sent${describeDetails(summary)}`
+            : `Warm-up sent for ${summary.warmed_accounts} account${summary.warmed_accounts === 1 ? "" : "s"}${describeDetails(summary)}`,
+          summary.unconfirmed_accounts > 0
+        );
+      } else {
+        showWarmupToast(
+          `Warmed ${summary.warmed_accounts}/${summary.total_accounts}. Failed: ${summary.failed_account_ids.length}${describeDetails(summary)}`,
+          true
+        );
+      }
+    } catch (err) {
+      showWarmupToast(`Warm-up all failed: ${formatWarmupError(err)}`, true);
+    } finally {
+      setProviderWarmingAll(false);
+    }
+  };
+
+  const refreshProviderUsage = providerState.refreshUsage;
+  const handleProviderTimedWarmup = useCallback(
+    (provider: ExternalProvider, summary: ProviderWarmupSummary | null) => {
+      if (summary?.warmed_accounts && activeExternalProvider === provider) {
+        void refreshProviderUsage();
+      }
+      if (!summary) {
+        showWarmupToast("Timed Claude warm-up failed", true);
+      } else if (summary.total_accounts > 0) {
+        const failed = summary.failed_account_ids.length;
+        showWarmupToast(
+          `Timed Claude warm-up: ${summary.warmed_accounts} ok${failed ? `, ${failed} failed` : ""}${describeDetails(summary)}`,
+          failed > 0 || summary.unconfirmed_accounts > 0
+        );
+      }
+    },
+    [activeExternalProvider, refreshProviderUsage, showWarmupToast]
+  );
+  const changeClaudeAuto = (next: { enabledAll?: boolean; accountIds?: string[] }) =>
+    claudeAuto
+      .change(next)
+      .catch((err) =>
+        showWarmupToast(`Could not change auto warm-up: ${formatWarmupError(err)}`, true)
+      );
+  const refreshProviderAccount = providerState.refreshSingleUsage;
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      const stop = await listen<ProviderAutoWarmupFinishedPayload>(
+        PROVIDER_AUTO_WARMUP_FINISHED_EVENT,
+        ({ payload }) => {
+          const name = readProviderMaskedIds().has(payload.accountId)
+            ? "a hidden account"
+            : payload.accountName;
+          if (payload.error) {
+            showWarmupToast(
+              `Auto warm-up failed for ${name}: ${payload.error}`,
+              true
+            );
+            return;
+          }
+          const isUnconfirmed = payload.outcome === "unconfirmed";
+          showWarmupToast(
+            `Auto 5h warm-up sent for ${name}${isUnconfirmed ? ", without a confirmed window" : ""}`,
+            isUnconfirmed
+          );
+          if (activeExternalProvider === payload.provider) {
+            void refreshProviderAccount(payload.accountId).catch(() => {});
+          }
+        }
+      );
+      if (disposed) stop();
+      else unlisten = stop;
+    })().catch((err) => console.error("Failed to listen for Claude auto warm-ups:", err));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [activeExternalProvider, refreshProviderAccount, showWarmupToast]);
+  const claudeTimer = useProviderTimedWarmup("claude", handleProviderTimedWarmup);
 
   const handleWarmupAll = async () => {
     try {
@@ -1301,32 +1431,6 @@ function App() {
     runTimedWarmup,
   ]);
 
-  const handleAddTimedWarmupTime = useCallback(() => {
-    const normalized = normalizeTimedWarmupTimes([timedWarmupDraft]);
-    if (normalized.length === 0) return;
-    setTimedWarmupTimes((prev) =>
-      normalizeTimedWarmupTimes([...prev, normalized[0]])
-    );
-    setTimedWarmupDraft("");
-  }, [timedWarmupDraft]);
-
-  const handleRemoveTimedWarmupTime = useCallback((time: string) => {
-    setTimedWarmupTimes((prev) => prev.filter((entry) => entry !== time));
-  }, []);
-
-  const timedWarmupLabel = useMemo(() => {
-    if (timedWarmupRunning) return "Timed warming...";
-    if (!timedWarmupEnabled || timedWarmupTimes.length === 0) return "Timed: off";
-
-    const now = new Date();
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
-    const upcoming = timedWarmupTimes.find((time) => {
-      const [hours, minutes] = time.split(":").map(Number);
-      return hours * 60 + minutes > nowMinutes;
-    });
-    return `Timed: ${upcoming ?? timedWarmupTimes[0]}`;
-  }, [timedWarmupEnabled, timedWarmupRunning, timedWarmupTimes]);
-
   const handleExportSlimText = async () => {
     setConfigModalMode("slim_export");
     setConfigModalError(null);
@@ -1432,118 +1536,85 @@ function App() {
     }
   };
 
-  const activeAccount = accounts.find((a) => a.is_active);
-  const otherAccounts = accounts.filter((a) => !a.is_active);
+  const handleOpenProviderApp = async () => {
+    setProviderOpeningApp(true);
+    try {
+      await providerState.openApp();
+      showWarmupToast("Claude app opened.");
+    } catch (err) {
+      showWarmupToast(`Open Claude failed: ${formatWarmupError(err)}`, true);
+    } finally {
+      setProviderOpeningApp(false);
+    }
+  };
+
+  const handleProviderRefresh = async () => {
+    setProviderRefreshing(true);
+    setRefreshSuccess(false);
+    try {
+      if (!(await providerState.refreshUsage())) return;
+      setRefreshSuccess(true);
+      setTimeout(() => setRefreshSuccess(false), 2000);
+    } finally {
+      setProviderRefreshing(false);
+    }
+  };
+
   const hasRunningProcesses = processInfo && processInfo.count > 0;
   const pendingSwitchAccount = useMemo(
     () => accounts.find((account) => account.id === pendingSwitchAccountId),
     [accounts, pendingSwitchAccountId]
   );
-  const closeConfirmLabel = pendingSwitchAccount
-    ? "Close and switch account"
-    : "Close Codex";
 
-  const sortedOtherAccounts = useMemo(() => {
-    const getResetDeadline = (resetAt: number | null | undefined) =>
-      resetAt ?? Number.POSITIVE_INFINITY;
-
-    const getSubscriptionDeadline = (expiresAt: string | null | undefined) => {
-      if (!expiresAt) return null;
-      const timestamp = new Date(expiresAt).getTime();
-      return Number.isNaN(timestamp) ? null : timestamp;
-    };
-
-    const compareOptionalNumber = (
-      aValue: number | null,
-      bValue: number | null,
-      direction: "asc" | "desc"
-    ) => {
-      if (aValue === null && bValue === null) return 0;
-      if (aValue === null) return 1;
-      if (bValue === null) return -1;
-      return direction === "asc" ? aValue - bValue : bValue - aValue;
-    };
-
-    const getRemainingPercent = (usedPercent: number | null | undefined) => {
-      if (usedPercent === null || usedPercent === undefined) {
-        return Number.NEGATIVE_INFINITY;
+  const areAllProviderMasked =
+    providerState.accounts.length > 0 &&
+    providerState.accounts.every((account) => providerMaskedIds.has(account.id));
+  const shownApp = activeExternalProvider
+    ? {
+        name: "Claude",
+        count: providerState.processInfo?.count,
+        terminals: providerState.processInfo?.background_count ?? 0,
+        onClose: () => {
+          setProviderPendingSwitchId(null);
+          setProviderCloseOpen(true);
+        },
+        isCloseDisabled: false,
+        canOpen: !isLinux,
+        onOpen: () => void handleOpenProviderApp(),
+        isOpening: providerOpeningApp,
+        isOpenDisabled: providerOpeningApp,
+        allMasked: areAllProviderMasked,
+        onToggleMaskAll: () =>
+          setProviderMaskedIds((prev) =>
+            toggleAllMasks(prev, providerState.accounts.map((account) => account.id))
+          ),
+        onRefresh: () => void handleProviderRefresh(),
+        isRefreshing: providerRefreshing,
       }
-      return Math.max(0, 100 - usedPercent);
-    };
-
-    return [...otherAccounts].sort((a, b) => {
-      if (
-        otherAccountsSort === "subscription_asc" ||
-        otherAccountsSort === "subscription_desc"
-      ) {
-        const subscriptionDiff = compareOptionalNumber(
-          getSubscriptionDeadline(a.subscription_expires_at),
-          getSubscriptionDeadline(b.subscription_expires_at),
-          otherAccountsSort === "subscription_asc" ? "asc" : "desc"
-        );
-        if (subscriptionDiff !== 0) return subscriptionDiff;
-
-        const deadlineDiff =
-          getResetDeadline(getPreferredResetsAt(a.usage)) -
-          getResetDeadline(getPreferredResetsAt(b.usage));
-        if (deadlineDiff !== 0) return deadlineDiff;
-
-        const remainingDiff =
-          getRemainingPercent(getPreferredUsedPercent(b.usage)) -
-          getRemainingPercent(getPreferredUsedPercent(a.usage));
-        if (remainingDiff !== 0) return remainingDiff;
-
-        return a.name.localeCompare(b.name);
-      }
-
-      if (otherAccountsSort === "deadline_asc" || otherAccountsSort === "deadline_desc") {
-        const deadlineDiff =
-          getResetDeadline(getPreferredResetsAt(a.usage)) -
-          getResetDeadline(getPreferredResetsAt(b.usage));
-        if (deadlineDiff !== 0) {
-          return otherAccountsSort === "deadline_asc" ? deadlineDiff : -deadlineDiff;
-        }
-        const remainingDiff =
-          getRemainingPercent(getPreferredUsedPercent(b.usage)) -
-          getRemainingPercent(getPreferredUsedPercent(a.usage));
-        if (remainingDiff !== 0) return remainingDiff;
-        return a.name.localeCompare(b.name);
-      }
-
-      const remainingDiff =
-        getRemainingPercent(getPreferredUsedPercent(b.usage)) -
-        getRemainingPercent(getPreferredUsedPercent(a.usage));
-      if (otherAccountsSort === "remaining_desc" && remainingDiff !== 0) {
-        return remainingDiff;
-      }
-      if (otherAccountsSort === "remaining_asc" && remainingDiff !== 0) {
-        return -remainingDiff;
-      }
-      const deadlineDiff =
-        getResetDeadline(getPreferredResetsAt(a.usage)) -
-        getResetDeadline(getPreferredResetsAt(b.usage));
-      if (deadlineDiff !== 0) return deadlineDiff;
-      return a.name.localeCompare(b.name);
-    });
-  }, [otherAccounts, otherAccountsSort]);
-
-  const normalizedAccountSearchQuery = isAccountSearchEnabled
-    ? accountSearchQuery.trim().toLowerCase()
-    : "";
-  const hasMatchingActiveAccount =
-    activeAccount !== undefined &&
-    matchesAccountSearch(activeAccount, normalizedAccountSearchQuery);
-  const visibleOtherAccounts = useMemo(
-    () =>
-      sortedOtherAccounts.filter((account) =>
-        matchesAccountSearch(account, normalizedAccountSearchQuery)
-      ),
-    [normalizedAccountSearchQuery, sortedOtherAccounts]
-  );
-  const hasNoMatchingAccounts =
-    normalizedAccountSearchQuery.length > 0 &&
-    !hasMatchingActiveAccount &&
-    visibleOtherAccounts.length === 0;
+    : {
+        name: "Codex",
+        count: processInfo?.count,
+        terminals: 0,
+        onClose: () => {
+          setPendingSwitchAccountId(null);
+          setForceCloseConfirmOpen(true);
+        },
+        isCloseDisabled: isForceClosingCodex || autoSwitcher.busy,
+        canOpen: true,
+        onOpen: () => void handleOpenCodexApp(),
+        isOpening: isOpeningCodex,
+        isOpenDisabled: isOpeningCodex || isCompletingForceClose || switchingId !== null,
+        allMasked,
+        onToggleMaskAll: toggleMaskAll,
+        onRefresh: () => void handleRefresh(),
+        isRefreshing,
+      };
+  const listControls = {
+    searchQuery: isAccountSearchEnabled ? searchQuery : null,
+    onSearchChange: (query: string) => changeListState({ searchQuery: query }),
+    sort,
+    onSortChange: (next: AccountSort) => changeListState({ sort: next }),
+  };
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
@@ -1607,49 +1678,52 @@ function App() {
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100 tracking-tight">
-                    Codex Switcher
+                    {activeProvider === "claude" ? "Claude Switcher" : "Codex Switcher"}
                   </h1>
-                  {processInfo && (
+                  {activeExternalProvider && <BetaBadge />}
+                  {shownApp.count !== undefined && (
                     <div className="inline-flex items-center gap-1">
                       <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border ${hasRunningProcesses
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border ${shownApp.count > 0
                             ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700"
                             : "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/30 dark:text-green-300 dark:border-green-700"
                           }`}
                       >
                         <span
-                          className={`inline-block w-1.5 h-1.5 rounded-full ${hasRunningProcesses ? "bg-amber-500" : "bg-green-500"
+                          className={`inline-block w-1.5 h-1.5 rounded-full ${shownApp.count > 0 ? "bg-amber-500" : "bg-green-500"
                             }`}
                         ></span>
-                        <span>
-                          {hasRunningProcesses
-                            ? `${processInfo.count} Codex running`
-                            : "0 Codex running"}
+                        <span
+                          title={
+                            shownApp.terminals > 0
+                              ? "Claude Code in a terminal does not get in the way of a switch and is not closed"
+                              : undefined
+                          }
+                        >
+                          {shownApp.count} {shownApp.name} running
+                          {shownApp.terminals > 0 && ` · ${shownApp.terminals} in terminal`}
                         </span>
                       </span>
-                      {hasRunningProcesses && (
+                      {shownApp.count > 0 && (
                         <button
-                          onClick={() => {
-                            setPendingSwitchAccountId(null);
-                            setForceCloseConfirmOpen(true);
-                          }}
-                          disabled={isForceClosingCodex || autoSwitcher.busy}
+                          onClick={shownApp.onClose}
+                          disabled={shownApp.isCloseDisabled}
                           className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30"
-                          title="Close running Codex processes"
+                          title={`Close running ${shownApp.name} processes`}
                         >
                           Close
                         </button>
                       )}
                     </div>
                   )}
-                  {isTauriRuntime() && processInfo && !hasRunningProcesses && (
+                  {isTauriRuntime() && shownApp.count === 0 && shownApp.canOpen && (
                     <button
-                      onClick={handleOpenCodexApp}
-                      disabled={isOpeningCodex || isCompletingForceClose || switchingId !== null}
+                      onClick={shownApp.onOpen}
+                      disabled={shownApp.isOpenDisabled}
                       className="inline-flex items-center rounded-md border border-green-200 bg-green-50 px-2 py-0.5 text-xs font-medium text-green-700 transition-colors hover:bg-green-100 disabled:opacity-50 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300 dark:hover:bg-green-900/30"
-                      title="Open Codex app"
+                      title={`Open ${shownApp.name} app`}
                     >
-                      {isOpeningCodex ? "Opening..." : "Open Codex"}
+                      {shownApp.isOpening ? "Opening..." : `Open ${shownApp.name}`}
                     </button>
                   )}
                 </div>
@@ -1658,60 +1732,29 @@ function App() {
 
             <div className="flex flex-wrap items-center gap-2 shrink-0 md:ml-4 md:w-max md:flex-nowrap md:justify-end">
               <button
-                onClick={toggleMaskAll}
+                onClick={shownApp.onToggleMaskAll}
                 className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
-                title={allMasked ? "Show all account names and emails" : "Hide all account names and emails"}
+                title={shownApp.allMasked ? "Show all account names and emails" : "Hide all account names and emails"}
               >
-                {allMasked ? (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21"
-                    />
-                  </svg>
-                ) : (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                  </svg>
-                )}
+                <MaskIcon masked={shownApp.allMasked} />
               </button>
               <button
-                onClick={handleRefresh}
-                disabled={isRefreshing}
+                onClick={shownApp.onRefresh}
+                disabled={shownApp.isRefreshing}
                 className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 disabled:opacity-50 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
-                title={isRefreshing ? "Refreshing all usage" : "Refresh all usage"}
+                title={shownApp.isRefreshing ? "Refreshing all usage" : "Refresh all usage"}
               >
-                <span className={isRefreshing ? "animate-spin inline-block" : ""}>↻</span>
-              </button>
-              <button
-                onClick={() => void handleWarmupAll()}
-                disabled={isWarmingAll || accounts.length === 0}
-                className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors disabled:opacity-50 shrink-0 ${
-                  isWarmingAll
-                    ? "bg-amber-100 text-amber-500 dark:bg-amber-900/30 dark:text-amber-300"
-                    : "bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40"
-                }`}
-                title={isWarmingAll ? "Warming up all accounts" : "Warm up all accounts"}
-              >
-                <span className={isWarmingAll ? "animate-pulse" : ""}>⚡</span>
+                <span className={shownApp.isRefreshing ? "animate-spin inline-block" : ""}>↻</span>
               </button>
               {isAccountSearchEnabled && (
                 <button
-                  onClick={() => {
-                    if (isAccountSearchOpen) {
-                      setAccountSearchQuery("");
-                    }
-                    setIsAccountSearchOpen((prev) => !prev);
-                  }}
+                  onClick={() => changeListState({ searchQuery: searchQuery === null ? "" : null })}
                   className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
-                    isAccountSearchOpen
+                    searchQuery !== null
                       ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-white dark:hover:bg-neutral-900"
                       : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
                   }`}
-                  title={isAccountSearchOpen ? "Hide account search" : "Search accounts"}
+                  title={searchQuery !== null ? "Hide account search" : "Search accounts"}
                 >
                   <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <circle cx="11" cy="11" r="7" />
@@ -1723,7 +1766,6 @@ function App() {
               <div className="relative" ref={navMenuRef}>
                 <button
                   onClick={() => {
-                    setIsTimedWarmupOpen(false);
                     setIsNavMenuOpen((prev) => !prev);
                   }}
                   className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
@@ -1753,43 +1795,6 @@ function App() {
                     <button
                       onClick={() => {
                         setIsNavMenuOpen(false);
-                        setAutoWarmupAllEnabled((prev) => !prev);
-                      }}
-                      disabled={accounts.length === 0}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      <span>Auto Warm Up</span>
-                      <span
-                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                          autoWarmupAllEnabled
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
-                            : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
-                        }`}
-                      >
-                        {headerAutoWarmupLabel}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsNavMenuOpen(false);
-                        setIsTimedWarmupOpen((prev) => !prev);
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      <span>Timer</span>
-                      <span
-                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                          timedWarmupEnabled
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
-                            : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
-                        }`}
-                      >
-                        {timedWarmupLabel}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsNavMenuOpen(false);
                         setThemeMode((prev) => (prev === "dark" ? "light" : "dark"));
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
@@ -1801,68 +1806,83 @@ function App() {
                     </button>
                   </div>
                 )}
-                {isTimedWarmupOpen && (
-                  <div className="absolute right-0 z-20 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
-                    <label className="flex items-center justify-between text-sm font-medium text-gray-800 dark:text-gray-100">
-                      <span>Timed warm-up</span>
-                      <input
-                        type="checkbox"
-                        checked={timedWarmupEnabled}
-                        onChange={(e) => setTimedWarmupEnabled(e.target.checked)}
-                        className="h-4 w-4 accent-emerald-600"
-                      />
-                    </label>
-                    <div className="mt-3 space-y-1">
-                      {timedWarmupTimes.length === 0 ? (
-                        <p className="text-xs italic text-gray-400 dark:text-gray-500">
-                          No times added yet.
-                        </p>
-                      ) : (
-                        timedWarmupTimes.map((time) => (
-                          <div
-                            key={time}
-                            className="flex items-center justify-between rounded-md bg-gray-50 px-2 py-1 text-sm dark:bg-gray-800"
-                          >
-                            <span className="font-mono text-gray-800 dark:text-gray-100">
-                              {time}
-                            </span>
-                            <button
-                              onClick={() => handleRemoveTimedWarmupTime(time)}
-                              className="text-gray-400 transition-colors hover:text-red-500"
-                              title={`Remove ${time}`}
-                            >
-                              ✕
-                            </button>
-                          </div>
-                        ))
-                      )}
-                    </div>
-
-                    <div className="mt-3 flex items-center gap-2">
-                      <input
-                        type="time"
-                        value={timedWarmupDraft}
-                        onChange={(e) => setTimedWarmupDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") handleAddTimedWarmupTime();
-                        }}
-                        className="h-8 flex-1 rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-800 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"
-                      />
-                      <button
-                        onClick={handleAddTimedWarmupTime}
-                        disabled={!timedWarmupDraft}
-                        className="h-8 rounded-md bg-gray-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-black dark:hover:bg-neutral-900"
-                      >
-                        Add
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
+            </div>
+          </div>
+
+          {/* Provider Switcher Tabs */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
+            <div className="flex items-center gap-1.5">
+            {/* The browser version only serves Codex */}
+            {isTauriRuntime() && (
+              [
+                { id: "codex", label: "Codex" },
+                { id: "claude", label: "Claude" },
+              ] as const
+            ).map((tab) => {
+              const isSelected = activeProvider === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveProvider(tab.id)}
+                  className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
+                    isSelected
+                      ? "bg-gray-900 text-white shadow-sm dark:bg-gray-100 dark:text-gray-900"
+                      : "text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeExternalProvider ? (
+                <WarmupActions
+                  key={activeExternalProvider}
+                  warmingAll={providerWarmingAll}
+                  warmupDisabled={providerState.accounts.length === 0}
+                  onWarmupAll={() => void handleProviderWarmupAll()}
+                  autoLabel={
+                    claudeAuto.config?.enabled_all || claudeAuto.config?.account_ids.length
+                      ? "Auto: on"
+                      : "Auto: off"
+                  }
+                  autoEnabled={!!claudeAuto.config?.enabled_all}
+                  autoDisabled={!claudeAuto.config || providerState.accounts.length === 0}
+                  autoTitle="Warm up every account when a new limit window opens"
+                  onToggleAuto={() =>
+                    void changeClaudeAuto({ enabledAll: !claudeAuto.config?.enabled_all })
+                  }
+                  timerEnabled={claudeTimer.enabled}
+                  timerRunning={claudeTimer.running}
+                  timerTimes={claudeTimer.times}
+                  onTimerEnabledChange={claudeTimer.setEnabled}
+                  onTimerTimesChange={claudeTimer.setTimes}
+                />
+              ) : activeProvider === "codex" && (
+                <WarmupActions
+                  key="codex"
+                  warmingAll={isWarmingAll}
+                  warmupDisabled={accounts.length === 0}
+                  onWarmupAll={() => void handleWarmupAll()}
+                  autoLabel={headerAutoWarmupLabel}
+                  autoEnabled={autoWarmupAllEnabled}
+                  autoDisabled={accounts.length === 0}
+                  autoTitle="Warm up every account when a new limit window opens"
+                  onToggleAuto={() => setAutoWarmupAllEnabled((prev) => !prev)}
+                  timerEnabled={timedWarmupEnabled}
+                  timerRunning={timedWarmupRunning}
+                  timerTimes={timedWarmupTimes}
+                  onTimerEnabledChange={setTimedWarmupEnabled}
+                  onTimerTimesChange={setTimedWarmupTimes}
+                />
+              )}
               <div className="relative" ref={actionsMenuRef}>
                 <button
                   onClick={() => setIsActionsMenuOpen((prev) => !prev)}
-                  className="h-10 px-4 py-2 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
+                  className="h-9 px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
                 >
                   Account ▾
                 </button>
@@ -1871,52 +1891,57 @@ function App() {
                     <button
                       onClick={() => {
                         setIsActionsMenuOpen(false);
-                        setIsAddModalOpen(true);
+                        if (activeExternalProvider) setProviderAddOpen(true);
+                        else setIsAddModalOpen(true);
                       }}
                       className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
                     >
                       + Add Account
                     </button>
-                    <button
-                      onClick={() => {
-                        setIsActionsMenuOpen(false);
-                        void handleExportSlimText();
-                      }}
-                      disabled={isExportingSlim}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      {isExportingSlim ? "Exporting..." : "Export Slim Text"}
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsActionsMenuOpen(false);
-                        openImportSlimTextModal();
-                      }}
-                      disabled={isImportingSlim}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      {isImportingSlim ? "Importing..." : "Import Slim Text"}
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsActionsMenuOpen(false);
-                        void handleExportFullFile();
-                      }}
-                      disabled={isExportingFull}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      {isExportingFull ? "Exporting..." : "Export Full Encrypted File"}
-                    </button>
-                    <button
-                      onClick={() => {
-                        setIsActionsMenuOpen(false);
-                        void handleImportFullFile();
-                      }}
-                      disabled={isImportingFull}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      {isImportingFull ? "Importing..." : "Import Full Encrypted File"}
-                    </button>
+                    {!activeExternalProvider && (
+                      <>
+                        <button
+                          onClick={() => {
+                            setIsActionsMenuOpen(false);
+                            void handleExportSlimText();
+                          }}
+                          disabled={isExportingSlim}
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                        >
+                          {isExportingSlim ? "Exporting..." : "Export Slim Text"}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setIsActionsMenuOpen(false);
+                            openImportSlimTextModal();
+                          }}
+                          disabled={isImportingSlim}
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                        >
+                          {isImportingSlim ? "Importing..." : "Import Slim Text"}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setIsActionsMenuOpen(false);
+                            void handleExportFullFile();
+                          }}
+                          disabled={isExportingFull}
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                        >
+                          {isExportingFull ? "Exporting..." : "Export Full Encrypted File"}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setIsActionsMenuOpen(false);
+                            void handleImportFullFile();
+                          }}
+                          disabled={isImportingFull}
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                        >
+                          {isImportingFull ? "Importing..." : "Import Full Encrypted File"}
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -1927,6 +1952,66 @@ function App() {
 
       {/* Main Content */}
       <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+        {activeExternalProvider ? (
+          <ProviderTabView
+            key={activeExternalProvider}
+            provider={activeExternalProvider}
+            accounts={providerState.accounts}
+            loading={providerState.loading}
+            error={providerState.error}
+            processInfo={providerState.processInfo}
+            maskedIds={providerMaskedIds}
+            isWarmingAll={providerWarmingAll}
+            isAddOpen={providerAddOpen}
+            setIsAddOpen={setProviderAddOpen}
+            closeModalOpen={providerCloseOpen}
+            setCloseModalOpen={setProviderCloseOpen}
+            pendingSwitchId={providerPendingSwitchId}
+            setPendingSwitchId={setProviderPendingSwitchId}
+            switchInFlightRef={providerSwitchInFlightRef}
+            onToggleMask={(id) =>
+              setProviderMaskedIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(id)) next.delete(id);
+                else next.add(id);
+                return next;
+              })
+            }
+            onRefreshSingle={providerState.refreshSingleUsage}
+            onCheckProcesses={providerState.checkProcesses}
+            onKillProcesses={providerState.killProcesses}
+            onOpenApp={providerState.openApp}
+            onImportCurrent={providerState.importCurrent}
+            onImportFile={providerState.importFromFile}
+            onClearAuth={providerState.clearAuth}
+            onSwitchAccount={providerState.switchAccount}
+            close={claudeClose}
+            reopen={claudeReopen}
+            listControls={listControls}
+            onDeleteAccount={providerState.deleteAccount}
+            onRenameAccount={providerState.renameAccount}
+            onWarmupAccount={providerState.warmupAccount}
+            autoWarmup={
+              claudeAuto.config
+                ? {
+                    isAllEnabled: claudeAuto.config.enabled_all,
+                    accountIds: claudeAuto.config.account_ids,
+                    getLabel: (usage, isEnabled) => getAutoWarmupLabel(usage, isEnabled, false),
+                    onToggle: (id) => {
+                      const ids = claudeAuto.config?.account_ids ?? [];
+                      void changeClaudeAuto({
+                        accountIds: ids.includes(id)
+                          ? ids.filter((other) => other !== id)
+                          : [...ids, id],
+                      });
+                    },
+                  }
+                : undefined
+            }
+            showToast={showWarmupToast}
+          />
+        ) : activeProvider === "codex" && (
+        <>
         {autoSwitchEnabled && (
           <section aria-label="Automatic account switching" className="mb-4 rounded-xl border border-gray-200 bg-white p-4 text-sm dark:border-gray-700 dark:bg-gray-900">
             <div className="flex justify-between gap-4">
@@ -1939,236 +2024,46 @@ function App() {
         {recoveryState && (
           <SessionRecoveryPanel state={recoveryState} onDismiss={() => setRecoveryState(null)} />
         )}
-        {loading && accounts.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-20">
-            <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4"></div>
-            <p className="text-gray-500 dark:text-gray-400">Loading accounts...</p>
-          </div>
-        ) : error ? (
-          <div className="text-center py-20">
-            <div className="text-red-600 dark:text-red-300 mb-2">Failed to load accounts</div>
-            <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
-          </div>
-        ) : accounts.length === 0 ? (
-          <div className="text-center py-20">
-            <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
-              <span className="text-3xl">👤</span>
-            </div>
-            <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
-              No accounts yet
-            </h2>
-            <p className="text-gray-500 dark:text-gray-400 mb-6">
-              Add your first Codex account to get started
-            </p>
-            <button
-              onClick={() => setIsAddModalOpen(true)}
-              className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
-            >
-              Add Account
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {hasNoMatchingAccounts && (
-              <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
-                <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
-                  No matching accounts
-                </h2>
-                <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                  Try a different account name or email address.
-                </p>
-              </div>
-            )}
-
-            {isAccountSearchEnabled && isAccountSearchOpen && (
-              <div className="relative w-full">
-                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400 dark:text-gray-500">
-                  <svg
-                    className="h-4 w-4"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    aria-hidden="true"
-                  >
-                    <circle cx="11" cy="11" r="7" />
-                    <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-                  </svg>
-                </span>
-                <input
-                  type="search"
-                  value={accountSearchQuery}
-                  onChange={(event) => setAccountSearchQuery(event.target.value)}
-                  placeholder="Search accounts by name or email"
-                  aria-label="Search accounts"
-                  autoFocus
-                  className="w-full rounded-xl border border-gray-300 bg-white py-2.5 pl-10 pr-10 text-sm text-gray-900 shadow-sm transition-colors placeholder:text-gray-400 focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-200 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:border-gray-600 dark:focus:ring-gray-800"
-                />
-                {accountSearchQuery.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setAccountSearchQuery("")}
-                    aria-label="Clear account search"
-                    className="absolute inset-y-0 right-2 flex items-center px-2 text-gray-400 transition-colors hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-200"
-                  >
-                    <svg
-                      className="h-4 w-4"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      aria-hidden="true"
-                    >
-                      <path d="m8 8 8 8M16 8l-8 8" strokeLinecap="round" />
-                    </svg>
-                  </button>
-                )}
-              </div>
-            )}
-
-            {/* Active Account */}
-            {activeAccount &&
-              matchesAccountSearch(activeAccount, normalizedAccountSearchQuery) && (
-                <section>
-                  <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
-                    Active Account
-                  </h2>
-                  <AccountCard
-                    account={activeAccount}
-                    onRelogin={() => setReloginAccount(activeAccount)}
-                    onSwitch={() => { }}
-                    onWarmup={() =>
-                      handleWarmupAccount(activeAccount.id, activeAccount.name)
-                    }
-                    onDelete={() => handleDelete(activeAccount.id)}
-                    onRefresh={() =>
-                      refreshSingleUsage(activeAccount.id, { refreshMetadata: true })
-                    }
-                    onRename={(newName) => renameAccount(activeAccount.id, newName)}
-                    switching={switchingId === activeAccount.id}
-                    switchDisabled={switchingId !== null || isForceClosingCodex || autoSwitcher.busy}
-                    codexRunning={hasRunningProcesses ?? false}
-                    warmingUp={
-                      isWarmingAll ||
-                      warmingUpId === activeAccount.id ||
-                      autoWarmupRunningIds.has(activeAccount.id)
-                    }
-                    masked={maskedAccounts.has(activeAccount.id)}
-                    onToggleMask={() => toggleMask(activeAccount.id)}
-                    autoWarmupEnabled={
-                      autoWarmupAllEnabled || autoWarmupAccountIds.has(activeAccount.id)
-                    }
-                    autoWarmupManagedByAll={autoWarmupAllEnabled}
-                    autoWarmupLabel={getAutoWarmupLabel(
-                      activeAccount.usage,
-                      autoWarmupAllEnabled || autoWarmupAccountIds.has(activeAccount.id),
-                      autoWarmupRunningIds.has(activeAccount.id)
-                    )}
-                    onToggleAutoWarmup={() => toggleAutoWarmupAccount(activeAccount.id)}
-                  />
-                </section>
+        <AccountList
+          accounts={accounts}
+          activeAccount={accounts.find((account) => account.is_active)}
+          loading={loading}
+          error={error}
+          emptyHint="Add your first Codex account to get started"
+          onAdd={() => setIsAddModalOpen(true)}
+          hasExpiry
+          {...listControls}
+          renderCard={(account) => (
+            <AccountCard
+              account={account}
+              onRelogin={() => setReloginAccount(account)}
+              onSwitch={() => handleSwitch(account.id)}
+              onWarmup={() => handleWarmupAccount(account.id, account.name)}
+              onDelete={() => handleDelete(account.id)}
+              onRefresh={() => refreshSingleUsage(account.id, { refreshMetadata: true })}
+              onRename={(newName) => renameAccount(account.id, newName)}
+              switching={switchingId === account.id}
+              switchDisabled={switchingId !== null || isForceClosingCodex || autoSwitcher.busy}
+              appRunning={hasRunningProcesses ?? false}
+              warmingUp={
+                isWarmingAll ||
+                warmingUpId === account.id ||
+                autoWarmupRunningIds.has(account.id)
+              }
+              masked={maskedAccounts.has(account.id)}
+              onToggleMask={() => toggleMask(account.id)}
+              autoWarmupEnabled={autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id)}
+              autoWarmupManagedByAll={autoWarmupAllEnabled}
+              autoWarmupLabel={getAutoWarmupLabel(
+                account.usage,
+                autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id),
+                autoWarmupRunningIds.has(account.id)
               )}
-
-            {/* Other Accounts */}
-            {visibleOtherAccounts.length > 0 && (
-              <section>
-                <div className="flex items-center justify-between gap-3 mb-4">
-                  <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                    Other Accounts ({
-                      normalizedAccountSearchQuery
-                        ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
-                        : otherAccounts.length
-                    })
-                  </h2>
-                  <div className="flex items-center gap-2">
-                    <label htmlFor="other-accounts-sort" className="text-xs text-gray-500 dark:text-gray-400">
-                      Sort
-                    </label>
-                    <div className="relative">
-                      <select
-                        id="other-accounts-sort"
-                        value={otherAccountsSort}
-                        onChange={(e) =>
-                          setOtherAccountsSort(
-                            e.target.value as
-                              | "deadline_asc"
-                              | "deadline_desc"
-                              | "remaining_desc"
-                              | "remaining_asc"
-                              | "subscription_asc"
-                              | "subscription_desc"
-                          )
-                        }
-                        className="appearance-none font-sans text-xs sm:text-sm font-medium pl-3 pr-9 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
-                      >
-                        <option value="deadline_asc">Reset: earliest to latest</option>
-                        <option value="deadline_desc">Reset: latest to earliest</option>
-                        <option value="remaining_desc">
-                          % remaining: highest to lowest
-                        </option>
-                        <option value="remaining_asc">
-                          % remaining: lowest to highest
-                        </option>
-                        <option value="subscription_asc">
-                          Expiry: earliest to latest
-                        </option>
-                        <option value="subscription_desc">
-                          Expiry: latest to earliest
-                        </option>
-                      </select>
-                      <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-gray-500 dark:text-gray-400">
-                        <svg
-                          className="h-4 w-4"
-                          viewBox="0 0 20 20"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                        >
-                          <path d="M6 8l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                      </span>
-                    </div>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {visibleOtherAccounts.map((account) => (
-                    <AccountCard
-                      key={account.id}
-                      account={account}
-                      onRelogin={() => setReloginAccount(account)}
-                      onSwitch={() => handleSwitch(account.id)}
-                      onWarmup={() => handleWarmupAccount(account.id, account.name)}
-                      onDelete={() => handleDelete(account.id)}
-                      onRefresh={() =>
-                        refreshSingleUsage(account.id, { refreshMetadata: true })
-                      }
-                      onRename={(newName) => renameAccount(account.id, newName)}
-                      switching={switchingId === account.id}
-                      switchDisabled={switchingId !== null || isForceClosingCodex || autoSwitcher.busy}
-                      codexRunning={hasRunningProcesses ?? false}
-                      warmingUp={
-                        isWarmingAll ||
-                        warmingUpId === account.id ||
-                        autoWarmupRunningIds.has(account.id)
-                      }
-                      masked={maskedAccounts.has(account.id)}
-                      onToggleMask={() => toggleMask(account.id)}
-                      autoWarmupEnabled={
-                        autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id)
-                      }
-                      autoWarmupManagedByAll={autoWarmupAllEnabled}
-                      autoWarmupLabel={getAutoWarmupLabel(
-                        account.usage,
-                        autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id),
-                        autoWarmupRunningIds.has(account.id)
-                      )}
-                      onToggleAutoWarmup={() => toggleAutoWarmupAccount(account.id)}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-          </div>
+              onToggleAutoWarmup={() => toggleAutoWarmupAccount(account.id)}
+            />
+          )}
+        />
+        </>
         )}
       </main>
 
@@ -2201,10 +2096,9 @@ function App() {
 
       {isSettingsOpen && (
         <SettingsModal
-          reopenPreference={desktopReopen.preference}
-          onReopenPreferenceChange={saveDesktopReopenPreference}
-          closePreference={codexClose.preference}
-          onClosePreferenceChange={saveCodexClosePreference}
+          codex={{ close: codexClose, reopen: desktopReopen }}
+          claude={{ close: claudeClose, reopen: claudeReopen }}
+          savePreference={savePreference}
           autoResumeSessions={autoResumeSessions}
           onAutoResumeSessionsChange={saveAutoResumeSessions}
           autoSwitchEnabled={autoSwitchEnabled}
@@ -2214,129 +2108,47 @@ function App() {
       )}
 
       {forceCloseConfirmOpen && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md max-h-[calc(100dvh-2rem)] flex flex-col mx-4 shadow-xl">
-            <div className="p-5 border-b border-gray-100 dark:border-gray-800">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-                Close running Codex processes?
-              </h2>
-            </div>
-            <div className="p-5 space-y-3 overflow-y-auto">
-              <p className="text-sm text-gray-600 dark:text-gray-300">
-                This will {codexClose.forceClose ? "force close" : "gracefully close"} {processInfo?.count ?? 0} Codex process
-                {(processInfo?.count ?? 0) === 1 ? "" : "es"} that currently{" "}
-                {(processInfo?.count ?? 0) === 1 ? "blocks" : "block"} account switching.
+        <CloseAppDialog
+          appName="Codex"
+          desktopName="Codex desktop"
+          processCount={processInfo?.count ?? 0}
+          isSwitch={pendingSwitchAccount !== undefined}
+          pendingName={pendingSwitchAccount?.name}
+          close={codexClose}
+          reopen={desktopReopen}
+          isClosing={isForceClosingCodex}
+          busy={isForceClosingCodex || autoSwitcher.busy}
+          reopenNote="Terminal and IDE sessions will not reopen."
+          onCancel={() => {
+            setPendingSwitchAccountId(null);
+            setForceCloseConfirmOpen(false);
+          }}
+          onConfirm={() => void handleForceCloseConfirm()}
+        >
+          {pendingSwitchAccount && (
+            <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
+              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                <input
+                  type="checkbox"
+                  checked={autoResumeSessions}
+                  onChange={(event) => saveAutoResumeSessions(event.target.checked)}
+                  disabled={isCompletingForceClose || desktopReopen.checking || !desktopReopen.available || !desktopReopen.reopen}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600 disabled:opacity-50"
+                />
+                Auto-resume interrupted conversations after switching
+              </label>
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                {desktopReopen.checking
+                  ? "Checking whether Codex desktop can reopen…"
+                  : !desktopReopen.available
+                    ? "Requires a supported Codex desktop app to reopen."
+                    : !desktopReopen.reopen
+                      ? "Enable desktop reopening to auto-resume conversations. You can change this in Settings."
+                      : "Continue quota-stopped chats and, on macOS and Windows, running chats interrupted by the restart. This preference is saved in Settings."}
               </p>
-              <div className="space-y-2 rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800">
-                {codexClose.preference !== "ask" ? (
-                  <p className="text-sm text-gray-500 dark:text-gray-400">
-                    Codex will {codexClose.forceClose ? "be force closed" : "close gracefully"}. You can change this in Settings.
-                  </p>
-                ) : (
-                  <>
-                    <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
-                      <input type="checkbox" checked={codexClose.forceClose} onChange={(event) => codexClose.setForceClose(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-red-600" />
-                      Force close Codex
-                    </label>
-                    <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
-                      <input type="checkbox" checked={codexClose.remember} onChange={(event) => codexClose.setRemember(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
-                      Remember this selection
-                    </label>
-                    <p className="text-xs text-gray-500 dark:text-gray-400">
-                      {codexClose.forceClose
-                        ? "Stops Codex immediately. Unsaved work may be lost."
-                        : "Asks Codex to quit normally so it can finish cleanup."}
-                    </p>
-                  </>
-                )}
-              </div>
-              {pendingSwitchAccount && (
-                <p className="text-sm text-gray-600 dark:text-gray-300">
-                  After closing Codex, Codex Switcher will switch to{" "}
-                  <span className="font-medium text-gray-900 dark:text-gray-100">
-                    {pendingSwitchAccount.name}
-                  </span>
-                  .
-                </p>
-              )}
-              <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
-                {desktopReopen.checking ? (
-                  <p className="text-sm text-gray-500 dark:text-gray-400">Checking for a desktop app to reopen...</p>
-                ) : desktopReopen.available && desktopReopen.preference !== "ask" ? (
-                  <p className="text-sm text-gray-500 dark:text-gray-400">
-                    {desktopReopen.preference === "always"
-                      ? "Codex desktop will reopen automatically."
-                      : "Codex desktop will stay closed."}{" "}
-                    You can change this in Settings.
-                  </p>
-                ) : desktopReopen.available ? (
-                  <>
-                    <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
-                      <input type="checkbox" checked={desktopReopen.reopen} onChange={(event) => desktopReopen.setReopen(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
-                      Reopen Codex desktop after close
-                    </label>
-                    <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
-                      <input type="checkbox" checked={desktopReopen.remember} onChange={(event) => desktopReopen.setRemember(event.target.checked)} disabled={isForceClosingCodex || autoSwitcher.busy} className="h-4 w-4 accent-orange-600" />
-                      Remember this selection
-                    </label>
-                    <p className="text-xs text-gray-500 dark:text-gray-400">You can change this later in Settings. Terminal and IDE sessions will not reopen.</p>
-                  </>
-                ) : (
-                  <p className="text-sm text-gray-500 dark:text-gray-400">No supported desktop app could be identified for reopening. Codex will only be closed.</p>
-                )}
-              </div>
-              {pendingSwitchAccount && (
-                <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
-                  <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
-                    <input
-                      type="checkbox"
-                      checked={autoResumeSessions}
-                      onChange={(event) => saveAutoResumeSessions(event.target.checked)}
-                      disabled={isCompletingForceClose || desktopReopen.checking || !desktopReopen.available || !desktopReopen.reopen}
-                      className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600 disabled:opacity-50"
-                    />
-                    Auto-resume interrupted conversations after switching
-                  </label>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    {desktopReopen.checking
-                      ? "Checking whether Codex desktop can reopen…"
-                      : !desktopReopen.available
-                        ? "Requires a supported Codex desktop app to reopen."
-                        : !desktopReopen.reopen
-                          ? "Enable desktop reopening to auto-resume conversations. You can change this in Settings."
-                          : "Continue quota-stopped chats and, on macOS and Windows, running chats interrupted by the restart. This preference is saved in Settings."}
-                  </p>
-                </div>
-              )}
-              {codexClose.forceClose && (
-                <p className="text-sm text-red-600 dark:text-red-300">Unsaved Codex work may be lost.</p>
-              )}
             </div>
-            <div className="flex shrink-0 justify-end gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
-              <button
-                onClick={() => {
-                  setPendingSwitchAccountId(null);
-                  setForceCloseConfirmOpen(false);
-                }}
-                disabled={isForceClosingCodex || autoSwitcher.busy}
-                className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => {
-                  void handleForceCloseConfirm();
-                }}
-                disabled={isForceClosingCodex || desktopReopen.checking}
-                className={`px-4 py-2.5 text-sm font-medium rounded-lg text-white transition-colors disabled:opacity-50 ${codexClose.forceClose ? "bg-red-600 hover:bg-red-700" : "bg-orange-600 hover:bg-orange-700"}`}
-              >
-                {isForceClosingCodex
-                  ? (codexClose.forceClose ? "Force closing..." : "Closing...")
-                  : closeConfirmLabel}
-              </button>
-            </div>
-          </div>
-        </div>
+          )}
+        </CloseAppDialog>
       )}
 
       {closeBehaviorPromptOpen && (

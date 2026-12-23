@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { KEEP_MINIMIZED_STORAGE_KEY, readKeepMinimized, type DesktopReopenPreference } from "../lib/desktopReopen";
 import type { CodexClosePreference } from "../lib/codexClosePreference";
+import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
+import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
+import { readCarryChats, writeCarryChats } from "../lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import type { DockDisplayMode } from "../types";
 
@@ -11,11 +14,55 @@ interface DisplaySettings {
   dock_display_mode: DockDisplayMode | null;
 }
 
+interface CloseChoices {
+  close: ReturnType<typeof useCodexClosePreference>;
+  reopen: ReturnType<typeof useDesktopReopen>;
+}
+
+const SELECT_CLASS_NAME = "w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
+
+/** How an app is closed before a switch, and whether it opens again. */
+function CloseSettings({ appName, choices, savePreference, reopenHint, canFollowCodex = false }: {
+  appName: string;
+  choices: CloseChoices;
+  savePreference: (save: () => void) => void;
+  reopenHint: string;
+  canFollowCodex?: boolean;
+}) {
+  const closeId = `${appName.toLowerCase()}-close-preference`;
+  const reopenId = `${appName.toLowerCase()}-reopen-preference`;
+  return (
+    <>
+      <label htmlFor={closeId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
+        {appName} close method
+      </label>
+      <select id={closeId} value={canFollowCodex ? choices.close.saved ?? "" : choices.close.preference} onChange={(event) => savePreference(() => choices.close.savePreference((event.target.value || null) as CodexClosePreference | null))} className={SELECT_CLASS_NAME}>
+        {canFollowCodex && <option value="">Same as Codex</option>}
+        <option value="ask">Ask every time</option>
+        <option value="graceful">Gracefully close</option>
+        <option value="force">Force close</option>
+      </select>
+      <p className="text-sm text-gray-500 dark:text-gray-400">
+        Graceful close lets {appName} finish cleanup. Force close stops it immediately and may lose unsaved work.
+      </p>
+      <label htmlFor={reopenId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
+        Reopen {appName} after close
+      </label>
+      <select id={reopenId} value={canFollowCodex ? choices.reopen.saved ?? "" : choices.reopen.preference} onChange={(event) => savePreference(() => choices.reopen.savePreference((event.target.value || null) as DesktopReopenPreference | null))} className={SELECT_CLASS_NAME}>
+        {canFollowCodex && <option value="">Same as Codex</option>}
+        <option value="ask">Ask every time</option>
+        <option value="always">Reopen desktop app</option>
+        <option value="never">Keep closed</option>
+      </select>
+      <p className="text-sm text-gray-500 dark:text-gray-400">{reopenHint}</p>
+    </>
+  );
+}
+
 interface SettingsModalProps {
-  reopenPreference: DesktopReopenPreference;
-  onReopenPreferenceChange: (value: DesktopReopenPreference) => void;
-  closePreference: CodexClosePreference;
-  onClosePreferenceChange: (value: CodexClosePreference) => void;
+  codex: CloseChoices;
+  claude: CloseChoices;
+  savePreference: (save: () => void) => void;
   autoResumeSessions: boolean;
   onAutoResumeSessionsChange: (value: boolean) => void;
   autoSwitchEnabled: boolean;
@@ -24,10 +71,9 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({
-  reopenPreference,
-  onReopenPreferenceChange,
-  closePreference,
-  onClosePreferenceChange,
+  codex,
+  claude,
+  savePreference,
   autoResumeSessions,
   onAutoResumeSessionsChange,
   autoSwitchEnabled,
@@ -40,6 +86,8 @@ export function SettingsModal({
   const [error, setError] = useState<string | null>(null);
   const [keepMinimized, setKeepMinimized] = useState(readKeepMinimized);
   const [minimizedError, setMinimizedError] = useState(false);
+  const [carryChats, setCarryChats] = useState(readCarryChats);
+  const [carryChatsError, setCarryChatsError] = useState(false);
   const requestId = useRef(0);
   const desktop = isTauriRuntime();
 
@@ -60,6 +108,16 @@ export function SettingsModal({
       setMinimizedError(false);
     } catch {
       setMinimizedError(true);
+    }
+  };
+
+  const saveCarryChats = (enabled: boolean) => {
+    try {
+      writeCarryChats(enabled);
+      setCarryChats(enabled);
+      setCarryChatsError(false);
+    } catch {
+      setCarryChatsError(true);
     }
   };
 
@@ -119,8 +177,6 @@ export function SettingsModal({
     }
   };
 
-  const selectClassName = "w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
-
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
       <div role="dialog" aria-modal="true" aria-labelledby="settings-title" className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
@@ -138,7 +194,7 @@ export function SettingsModal({
                     value={displaySettings.tray_display_mode}
                     disabled={saving}
                     onChange={(event) => void changeDisplaySetting("set_tray_display_mode", event.target.value)}
-                    className={selectClassName}
+                    className={SELECT_CLASS_NAME}
                   >
                     <option value="icon_and_session">Icon + Session</option>
                     <option value="active_usage_text">Hourly + Weekly</option>
@@ -152,7 +208,7 @@ export function SettingsModal({
                         value={displaySettings.dock_display_mode}
                         disabled={saving}
                         onChange={(event) => void changeDisplaySetting("set_dock_display_mode", event.target.value)}
-                        className={selectClassName}
+                        className={SELECT_CLASS_NAME}
                       >
                         <option value="show_in_dock">Show in Dock</option>
                         <option value="menu_bar_only">Menu Bar Only</option>
@@ -183,28 +239,12 @@ export function SettingsModal({
               <div className="border-t border-gray-100 dark:border-gray-800" />
             </>
           )}
-          <label htmlFor="codex-close-preference" className="block text-sm font-medium text-gray-900 dark:text-gray-100">
-            Codex close method
-          </label>
-          <select id="codex-close-preference" value={closePreference} onChange={(event) => onClosePreferenceChange(event.target.value as CodexClosePreference)} className={selectClassName}>
-            <option value="ask">Ask every time</option>
-            <option value="graceful">Gracefully close</option>
-            <option value="force">Force close</option>
-          </select>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            Graceful close lets Codex finish cleanup. Force close stops it immediately and may lose unsaved work.
-          </p>
-          <label htmlFor="desktop-reopen-preference" className="block text-sm font-medium text-gray-900 dark:text-gray-100">
-            Reopen Codex after close
-          </label>
-          <select id="desktop-reopen-preference" value={reopenPreference} onChange={(event) => onReopenPreferenceChange(event.target.value as DesktopReopenPreference)} className={selectClassName}>
-            <option value="ask">Ask every time</option>
-            <option value="always">Reopen desktop app</option>
-            <option value="never">Keep closed</option>
-          </select>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            Applies to detected Codex desktop apps on macOS and Windows. When switching accounts, the app reopens after the switch succeeds.
-          </p>
+          <CloseSettings
+            appName="Codex"
+            choices={codex}
+            savePreference={savePreference}
+            reopenHint="Applies to detected Codex desktop apps on macOS and Windows. When switching accounts, the app reopens after the switch succeeds."
+          />
           {desktop && /Windows/i.test(navigator.userAgent) && (
             <>
               <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
@@ -236,6 +276,26 @@ export function SettingsModal({
           <p className="text-sm text-gray-500 dark:text-gray-400">
             While Switcher is running, check once a minute and use the next saved ChatGPT account with confirmed quota. When only supported desktop sessions are running, automatically close and reopen Codex (even if manual reopening is off) and resume interrupted conversations when enabled above. Use graceful closing unless force close is selected above; unsaved work may be lost. Codex extensions in VS Code and Antigravity are also interrupted after a switch. Pause five minutes after a switch or error.
           </p>
+          {desktop && !/Linux/i.test(navigator.userAgent) && (
+            <>
+              <div className="border-t border-gray-100 dark:border-gray-800" />
+              <CloseSettings
+                appName="Claude"
+                choices={claude}
+                savePreference={savePreference}
+                reopenHint="Applies to Claude Desktop. When switching accounts, it reopens after the switch succeeds."
+                canFollowCodex
+              />
+              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                <input type="checkbox" checked={carryChats} onChange={(event) => saveCarryChats(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />
+                Keep Claude Code chats when switching Claude accounts
+              </label>
+              <p className="text-sm text-gray-500 dark:text-gray-400">
+                Switching Claude Desktop copies the Code tab's chat list to the account you switch to. Chat titles, project paths and the conversations on this computer from all saved accounts, also of other organizations, are then available there. Turning this off stops further copies and leaves the existing ones.
+              </p>
+              {carryChatsError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the Claude chat preference.</p>}
+            </>
+          )}
         </div>
         <div className="flex justify-end p-5 border-t border-gray-100 dark:border-gray-800">
           <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 disabled:opacity-50">Done</button>

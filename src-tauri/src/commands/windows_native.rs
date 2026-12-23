@@ -299,6 +299,43 @@ unsafe extern "system" fn collect_main_window_title(window: HWND, search: LPARAM
     1
 }
 
+/// Tell the apps' windows that Windows is closing them, the way an installer or
+/// a restart does, so that they quit as they do from their own menu.
+pub(crate) fn end_session(process_ids: &[u32]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let process_ids: HashSet<u32> = process_ids.iter().copied().collect();
+    unsafe {
+        EnumWindows(
+            Some(end_window_session),
+            &process_ids as *const HashSet<u32> as LPARAM,
+        );
+    }
+}
+
+unsafe extern "system" fn end_window_session(window: HWND, process_ids: LPARAM) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_ENDSESSION,
+    };
+    const ENDSESSION_CLOSEAPP: LPARAM = 1;
+
+    let process_ids = &*(process_ids as *const HashSet<u32>);
+    let mut process_id = 0_u32;
+    GetWindowThreadProcessId(window, &mut process_id);
+    if process_ids.contains(&process_id) {
+        SendMessageTimeoutW(
+            window,
+            WM_ENDSESSION,
+            1,
+            ENDSESSION_CLOSEAPP,
+            SMTO_ABORTIFHUNG,
+            2000,
+            std::ptr::null_mut(),
+        );
+    }
+    1
+}
+
 fn window_text(window: HWND) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
 

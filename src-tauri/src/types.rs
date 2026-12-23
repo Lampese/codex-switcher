@@ -380,6 +380,16 @@ impl AccountInfo {
     }
 }
 
+/// A single rate-limit window (for providers with more than two)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageWindow {
+    pub id: String,
+    pub label: String,
+    pub used_percent: f64,
+    pub window_minutes: Option<i64>,
+    pub resets_at: Option<i64>,
+}
+
 /// Usage information for an account
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageInfo {
@@ -399,6 +409,9 @@ pub struct UsageInfo {
     pub secondary_window_minutes: Option<i64>,
     /// Secondary window reset timestamp (unix seconds)
     pub secondary_resets_at: Option<i64>,
+    /// Optional multi-window usage list (takes precedence in UI when non-empty)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<UsageWindow>>,
     /// Whether the account has credits
     pub has_credits: Option<bool>,
     /// Whether credits are unlimited
@@ -420,6 +433,7 @@ impl UsageInfo {
             secondary_used_percent: None,
             secondary_window_minutes: None,
             secondary_resets_at: None,
+            windows: None,
             has_credits: None,
             unlimited_credits: None,
             credits_balance: None,

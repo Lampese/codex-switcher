@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatUsageError, needsRelogin } from "../src/lib/usageError.ts";
+import { formatProviderUsageError, formatUsageError, needsRelogin } from "../src/lib/usageError.ts";
 
 test("transient access failures do not suggest an invalid saved login", () => {
   for (const error of [
@@ -49,4 +49,16 @@ test("bad usage format and unrelated errors keep distinct messages", () => {
   const forbidden = formatUsageError("API error: 403 Forbidden");
   assert.equal(forbidden.title, "Usage unavailable");
   assert.equal(forbidden.message, "API error: 403 Forbidden");
+});
+
+test("an account whose usage Claude keeps back does not look unusable", () => {
+  const shown = formatProviderUsageError(
+    "OAuth authentication is currently not allowed for this organization. (oauth_not_allowed_for_organization)"
+  );
+  assert.equal(shown.title, "Usage unavailable");
+  assert.match(shown.message, /does not affect switching/);
+  const renewal =
+    "The Claude sign-in could not be renewed (403 Forbidden): Not allowed. (oauth_not_allowed_for_organization). Sign in with this account again";
+  assert.equal(formatProviderUsageError(renewal).message, renewal);
+  assert.equal(formatProviderUsageError("Rate limited (429)").message, "Rate limited (429)");
 });
