@@ -10,6 +10,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+#[path = "goal_helper_tree.rs"]
+mod goal_helper_tree;
+
 const ACTIVE_WINDOW_SECS: u64 = 24 * 60 * 60;
 const MAX_SESSIONS: usize = 32;
 const RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
@@ -422,22 +425,20 @@ async fn reactivate_goals(
     outcomes: &mut HashMap<String, GoalRecovery>,
 ) -> Result<(), String> {
     let mut command = tokio::process::Command::new(codex_binary());
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    let Ok(mut child) = command
+    command
         .arg("app-server")
         .env("CODEX_HOME", home)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+        .stderr(std::process::Stdio::null());
+    let Ok((mut child, tree)) = goal_helper_tree::spawn(&mut command).await else {
         eprintln!("Could not start Codex app server for Goal recovery");
         return Ok(());
     };
     run_goal_helper(
         &mut child,
+        tree,
         candidates,
         home,
         outcomes,
@@ -448,6 +449,7 @@ async fn reactivate_goals(
 
 async fn run_goal_helper(
     child: &mut tokio::process::Child,
+    tree: goal_helper_tree::Tree,
     candidates: &[StoppedSession],
     home: &Path,
     outcomes: &mut HashMap<String, GoalRecovery>,
@@ -464,7 +466,12 @@ async fn run_goal_helper(
         let mut lines = tokio::io::BufReader::new(stdout).lines();
         reactivate_goals_on_server(candidates, home, outcomes, &mut stdin, &mut lines).await?;
         drop(stdin);
-        while lines.next_line().await.is_ok_and(|line| line.is_some()) {}
+        while lines
+            .next_line()
+            .await
+            .map_err(|_| "Could not read Codex app server output")?
+            .is_some()
+        {}
         child
             .wait()
             .await
@@ -472,21 +479,18 @@ async fn run_goal_helper(
         Ok::<_, String>(())
     })
     .await;
+    // Always clean up, even after timeout or a premature EOF. Unlike a Windows
+    // job, a Unix group cannot prevent a launcher from detaching before exec.
+    goal_helper_tree::finish(child, &tree).await?;
     match result {
         Ok(Ok(())) => return Ok(()),
         Ok(Err(reason)) => eprintln!("Goal recovery helper stopped: {reason}"),
         Err(_) => eprintln!("Goal recovery helper timed out"),
     }
-    // The helper may have exited on its own between the error and the
-    // termination request. Only a confirmed exit permits Desktop startup.
-    let _ = child.start_kill();
-    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or(
-            "Could not confirm Codex app server exit. Check the process before reopening Desktop.",
-        )?;
+    if cfg!(unix) {
+        // A clean snapshot alone cannot exclude a delayed app-server launch.
+        return Err(goal_helper_tree::EXIT_WARNING.into());
+    }
     Ok(())
 }
 
@@ -509,7 +513,9 @@ async fn reactivate_goals_on_server(
     )
     .await?;
     if initialized.get("result").is_none() {
-        return Err("Codex app server rejected Goal recovery initialization".into());
+        // A responding but incompatible server leaves the existing fallbacks intact.
+        eprintln!("Codex app server rejected Goal recovery initialization");
+        return Ok(());
     }
     stdin
         .write_all(b"{\"method\":\"initialized\"}\n")
@@ -626,7 +632,9 @@ async fn goal_rpc(
         .map_err(|_| format!("Could not read {method} response from Codex app server"))?
     {
         if let Ok(response) = serde_json::from_str::<Value>(&line) {
-            if response["id"].as_u64() == Some(id as u64) {
+            if response["id"].as_u64() == Some(id as u64)
+                && (response.get("result").is_some() || response["error"]["code"].is_i64())
+            {
                 return Ok(response);
             }
         }
@@ -1620,10 +1628,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_initialization_rejection_is_not_a_transport_failure() {
+        use tokio::io::AsyncBufReadExt;
+        let reply = b"{\"id\":0,\"error\":{\"code\":-32601}}\n";
+        super::reactivate_goals_on_server(
+            &[],
+            std::path::Path::new("."),
+            &mut Default::default(),
+            &mut tokio::io::sink(),
+            &mut reply.as_slice().lines(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_snapshot_after_wrapper_eof_cannot_rule_out_a_delayed_launch() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+        let _guard = super::goal_helper_tree::HELPER_TEST.lock().await;
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let (mut wrapper, tree) = super::goal_helper_tree::spawn(&mut command).await.unwrap();
+
+        // Hold a detached launcher at a barrier before it would exec the server.
+        // It has no server argument and does not keep the wrapper's pipes open.
+        let mut launcher = Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let permission = super::run_goal_helper(
+            &mut wrapper,
+            tree,
+            &[],
+            std::path::Path::new("."),
+            &mut Default::default(),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(
+            permission.unwrap_err(),
+            super::goal_helper_tree::EXIT_WARNING
+        );
+        assert!(wrapper.try_wait().unwrap().is_some());
+        assert!(launcher.try_wait().unwrap().is_none());
+        launcher.kill().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn helper_is_reaped_after_error_and_timeout() {
         use std::process::Stdio;
+        let _guard = super::goal_helper_tree::HELPER_TEST.lock().await;
         for pipe_stdin in [false, true] {
-            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .arg("stalled_goal_helper")
                 .env("SWITCHER_TEST_STALLED_HELPER", "1")
                 .stdin(if pipe_stdin {
@@ -1632,19 +1697,26 @@ mod tests {
                     Stdio::null()
                 })
                 .stdout(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            super::run_goal_helper(
+                .kill_on_drop(true);
+            let (mut child, tree) = super::goal_helper_tree::spawn(&mut command).await.unwrap();
+            let permission = super::run_goal_helper(
                 &mut child,
+                tree,
                 &[],
                 std::path::Path::new("."),
                 &mut Default::default(),
                 std::time::Duration::from_millis(100),
             )
-            .await
-            .unwrap();
+            .await;
             assert!(child.try_wait().unwrap().is_some());
+            if cfg!(unix) {
+                assert_eq!(
+                    permission.unwrap_err(),
+                    super::goal_helper_tree::EXIT_WARNING
+                );
+            } else {
+                permission.unwrap();
+            }
         }
     }
 
