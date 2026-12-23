@@ -57,7 +57,11 @@ pub async fn fetch_usage(account_id: &str) -> Result<UsageInfo, String> {
 
 /// Get usage info for a specific account
 #[tauri::command]
-pub async fn get_usage(app: tauri::AppHandle, account_id: String) -> Result<UsageInfo, String> {
+pub async fn get_usage(
+    app: tauri::AppHandle,
+    account_id: String,
+    report_tray: Option<bool>,
+) -> Result<UsageInfo, String> {
     let account = get_usage_account(&account_id)?;
     let usage = get_account_usage(&account)
         .await
@@ -65,9 +69,11 @@ pub async fn get_usage(app: tauri::AppHandle, account_id: String) -> Result<Usag
 
     // Keep the tray menu/title in sync with whichever UI fetched fresh usage.
     #[cfg(desktop)]
-    crate::tray::ingest_usage(&app, vec![usage.clone()]);
+    if report_tray.unwrap_or(true) {
+        crate::tray::ingest_usage(&app, vec![usage.clone()]);
+    }
     #[cfg(not(desktop))]
-    let _ = app;
+    let _ = (app, report_tray);
 
     Ok(usage)
 }

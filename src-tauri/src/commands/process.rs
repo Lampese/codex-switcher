@@ -195,46 +195,54 @@ pub async fn kill_codex_processes(
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
     require_all_desktops: Option<bool>,
+    automatic_switch: Option<super::account::AutomaticSwitchSelection>,
 ) -> Result<KillCodexProcessesResult, String> {
+    let store_guard = if automatic_switch.is_some() {
+        Some(
+            crate::auth::lock_account_store()
+                .await
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
     tokio::task::spawn_blocking(move || {
-        close_codex_processes_blocking(
+        let _store_guard = store_guard;
+        close_codex_processes_with(
             reopen_desktop.unwrap_or(false),
             force_close.unwrap_or(false),
-            require_all_desktops.unwrap_or(false),
+            require_all_desktops.unwrap_or(false) || automatic_switch.is_some(),
+            find_switch_processes,
+            desktop_reopen::capture_desktops,
+            || {
+                automatic_switch
+                    .as_ref()
+                    .map_or(Ok(()), super::account::check_automatic_switch_before_close)
+            },
+            terminate_codex_processes,
         )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn close_codex_processes_blocking(
-    reopen_desktop: bool,
-    force_close: bool,
-    require_all_desktops: bool,
-) -> Result<KillCodexProcessesResult, String> {
-    close_codex_processes_with(
-        reopen_desktop,
-        force_close,
-        require_all_desktops,
-        find_codex_sessions,
-        desktop_reopen::capture_desktops,
-        terminate_codex_processes,
-    )
-}
-
 fn close_codex_processes_with(
     reopen_desktop: bool,
     force_close: bool,
     require_all_desktops: bool,
-    find_roots: impl FnOnce() -> Result<Vec<u32>, String>,
+    mut find_processes: impl FnMut() -> Result<CodexProcesses, String>,
     capture_desktops: impl FnOnce(&[u32]) -> Result<Vec<desktop_reopen::CapturedDesktop>, String>,
+    before_terminate: impl FnOnce() -> Result<(), String>,
     terminate: impl FnOnce(
+        &CodexProcesses,
         &[u32],
         Vec<desktop_reopen::CapturedDesktop>,
         bool,
-    ) -> Result<KillCodexProcessesResult, String>,
+    ) -> KillCodexProcessesResult,
 ) -> Result<KillCodexProcessesResult, String> {
-    let pids = find_roots()?;
+    let initial = find_processes()?;
+    initial.require_no_independent_auth()?;
+    let pids = initial.desktop_pids;
     let desktops = if require_all_desktops {
         if pids.is_empty() {
             Vec::new()
@@ -250,45 +258,105 @@ fn close_codex_processes_with(
     } else {
         Vec::new()
     };
+    let current = find_processes()?;
+    current.require_no_independent_auth()?;
+    if require_all_desktops && pids != current.desktop_pids {
+        return Err("Codex processes changed before closing. Try the switch again".into());
+    }
+    let targets: Vec<_> = pids
+        .into_iter()
+        .filter(|pid| current.desktop_pids.contains(pid))
+        .collect();
     #[cfg(windows)]
     let desktops = if reopen_desktop && force_close {
         desktop_reopen::with_window_placements(desktops)
     } else {
         desktops
     };
-    terminate(&pids, desktops, force_close)
+    before_terminate()?;
+    Ok(terminate(&current, &targets, desktops, force_close))
 }
 
+#[cfg(windows)]
 fn terminate_codex_processes(
+    processes: &CodexProcesses,
     pids: &[u32],
     desktops: Vec<desktop_reopen::CapturedDesktop>,
     force_close: bool,
-) -> Result<KillCodexProcessesResult, String> {
-    // A terminal or IDE worker can start while Desktop identities are resolved.
-    let processes = find_switch_processes()?;
-    processes.require_no_independent_auth()?;
-    let pids: Vec<_> = pids
-        .iter()
-        .copied()
-        .filter(|pid| processes.desktop_pids.contains(pid))
-        .collect();
-    let targeted_count = pids.len();
-    let mut killed_pids = Vec::new();
-    let mut failed_pids = Vec::new();
-
-    #[cfg(unix)]
-    let snapshot = processes.snapshot.as_ref();
-
-    #[cfg(unix)]
-    let targets = desktop_close_targets(&pids, snapshot);
-
-    #[cfg(windows)]
-    let mut targets = windows_close_targets(&pids, &processes.windows_snapshot);
-    #[cfg(windows)]
+) -> KillCodexProcessesResult {
+    let mut targets = windows_close_targets(pids, &processes.windows_snapshot);
     if !force_close {
         // Give Desktop a graceful shutdown before signalling any verified helpers.
         targets.rotate_right(pids.len());
     }
+
+    terminate_windows_desktops(
+        pids.len(),
+        &targets,
+        desktops,
+        force_close,
+        close_process,
+        read_windows_codex_processes,
+        Duration::from_secs(8),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn terminate_windows_desktops(
+    targeted_count: usize,
+    pids: &[u32],
+    desktops: Vec<desktop_reopen::CapturedDesktop>,
+    force_close: bool,
+    mut taskkill: impl FnMut(u32, bool) -> bool,
+    mut snapshot: impl FnMut() -> anyhow::Result<Vec<WindowsCodexProcess>>,
+    timeout: Duration,
+) -> KillCodexProcessesResult {
+    for &pid in pids {
+        // Even a failed taskkill request can be followed by a delayed exit.
+        let _ = taskkill(pid, force_close);
+    }
+
+    let started = Instant::now();
+    let mut failed_pids = pids.to_vec();
+    while !failed_pids.is_empty() {
+        // A closing root can lose its window and helpers before its PID exits.
+        // Only a complete snapshot can confirm exit, even for a forced close.
+        if let Ok(processes) = snapshot() {
+            failed_pids.retain(|pid| processes.iter().any(|p| p.process_id == *pid));
+        }
+        if failed_pids.is_empty() || started.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let killed_pids: Vec<_> = pids
+        .iter()
+        .copied()
+        .filter(|pid| !failed_pids.contains(pid))
+        .collect();
+    let reopen_token = desktop_reopen::remember_closed_desktops(desktops, &killed_pids);
+    KillCodexProcessesResult {
+        targeted_count,
+        killed_pids,
+        failed_pids,
+        reopen_token,
+    }
+}
+
+#[cfg(unix)]
+fn terminate_codex_processes(
+    processes: &CodexProcesses,
+    pids: &[u32],
+    desktops: Vec<desktop_reopen::CapturedDesktop>,
+    force_close: bool,
+) -> KillCodexProcessesResult {
+    let targeted_count = pids.len();
+    let mut killed_pids = Vec::new();
+    let mut failed_pids = Vec::new();
+
+    let snapshot = processes.snapshot.as_ref();
+
+    let targets = desktop_close_targets(pids, snapshot);
 
     #[cfg(target_os = "macos")]
     let desktop_processes = if force_close {
@@ -333,12 +401,12 @@ fn terminate_codex_processes(
     }
 
     let reopen_token = desktop_reopen::remember_closed_desktops(desktops, &killed_pids);
-    Ok(KillCodexProcessesResult {
+    KillCodexProcessesResult {
         targeted_count,
         killed_pids,
         failed_pids,
         reopen_token,
-    })
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -583,19 +651,18 @@ fn close_process(pid: u32, force: bool) -> bool {
         if !session.is_ok_and(|session| {
             super::windows_native::process_session_id(pid).ok() == Some(session)
         }) {
-            return !process_exists(pid);
+            return false;
         }
         let mut command = Command::new("taskkill");
         command.creation_flags(CREATE_NO_WINDOW);
         if force {
             command.arg("/F");
         }
-        let killed = command
+        return command
             .args(["/PID", &pid.to_string()])
             .status()
             .map(|status| status.success())
             .unwrap_or(false);
-        return killed || !process_exists(pid);
     }
 
     #[allow(unreachable_code)]
@@ -611,6 +678,7 @@ fn request_macos_codex_quit() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn wait_for_processes_to_exit(pids: &[u32], timeout: Duration) {
     let started = Instant::now();
     while pids.iter().any(|pid| process_exists(*pid)) && started.elapsed() < timeout {
@@ -636,35 +704,20 @@ fn current_unix_uid() -> Option<u32> {
         })
 }
 
+#[cfg(unix)]
 fn process_exists(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        return Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .args(["-o", "pid="])
-            .output()
-            .map(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .split_whitespace()
-                        .any(|value| value == pid.to_string())
-            })
-            .unwrap_or(false);
-    }
-
-    #[cfg(windows)]
-    {
-        return Command::new("tasklist")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-            .unwrap_or(false);
-    }
-
-    #[allow(unreachable_code)]
-    false
+    Command::new("ps")
+        .arg("-p")
+        .arg(pid.to_string())
+        .args(["-o", "pid="])
+        .output()
+        .map(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .any(|value| value == pid.to_string())
+        })
+        .unwrap_or(false)
 }
 
 fn find_codex_processes() -> anyhow::Result<CodexProcesses> {
@@ -1269,6 +1322,57 @@ mod tests {
         classify_windows_codex_processes, is_windows_codex_root_process,
         parse_windows_codex_processes, WindowsCodexProcess,
     };
+
+    #[test]
+    fn windows_failed_force_close_captures_desktop_after_delayed_exit() {
+        let mut probes = 0;
+        let result = super::terminate_windows_desktops(
+            1,
+            &[101],
+            vec![super::desktop_reopen::test_captured_desktop(101)],
+            true,
+            |pid, force| {
+                assert_eq!(pid, 101);
+                assert!(force);
+                false
+            },
+            || {
+                probes += 1;
+                Ok(if probes == 1 {
+                    vec![windows_process("Codex.exe", 101, 0, "", "", "")]
+                } else {
+                    vec![]
+                })
+            },
+            super::Duration::from_secs(8),
+        );
+        assert_eq!(probes, 2);
+        assert_eq!(result.killed_pids, vec![101]);
+        assert!(result.failed_pids.is_empty());
+        assert!(result.reopen_token.is_some());
+    }
+
+    #[test]
+    fn windows_successful_force_close_requires_verified_exit() {
+        for snapshot in [
+            Ok(vec![windows_process("Codex.exe", 101, 0, "", "", "")]),
+            Err(anyhow::anyhow!("snapshot failed")),
+        ] {
+            let mut snapshot = Some(snapshot);
+            let result = super::terminate_windows_desktops(
+                1,
+                &[101],
+                vec![super::desktop_reopen::test_captured_desktop(101)],
+                true,
+                |_, _| true,
+                || snapshot.take().unwrap(),
+                super::Duration::ZERO,
+            );
+            assert!(result.killed_pids.is_empty());
+            assert_eq!(result.failed_pids, vec![101]);
+            assert!(result.reopen_token.is_none());
+        }
+    }
 
     #[test]
     fn transient_auth_blocker_uses_the_whole_fresh_snapshot() {
@@ -1917,15 +2021,56 @@ mod tests {
     }
 
     #[test]
+    fn automatic_close_rechecks_new_independent_clients_and_rejects_changed_login() {
+        for independent_client in [true, false] {
+            let mut scans = 0;
+            let error = super::close_codex_processes_with(
+                true,
+                false,
+                true,
+                || {
+                    scans += 1;
+                    Ok(super::CodexProcesses {
+                        desktop_pids: vec![101],
+                        independent_auth: independent_client && scans > 1,
+                        ..Default::default()
+                    })
+                },
+                |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
+                || {
+                    assert!(!independent_client);
+                    Err("Source changed before closing".into())
+                },
+                |_, _, _, _| {
+                    panic!("A changed login or process snapshot must abort before termination")
+                },
+            )
+            .unwrap_err();
+            assert_eq!(scans, 2);
+            assert!(error.contains(if independent_client {
+                "IDE app-server"
+            } else {
+                "Source changed"
+            }));
+        }
+    }
+
+    #[test]
     fn automatic_close_rejects_mixed_desktop_and_terminal_sessions_before_termination() {
         let mut terminated = false;
         let err = super::close_codex_processes_with(
             true,
             false,
             true,
-            || Ok(vec![101, 202]),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101, 202],
+                    ..Default::default()
+                })
+            },
             |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
-            |_, _, _| {
+            || Ok(()),
+            |_, _, _, _| {
                 terminated = true;
                 panic!("mixed sessions must not terminate any process")
             },
@@ -1938,9 +2083,15 @@ mod tests {
             true,
             false,
             true,
-            || Ok(vec![101]),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101],
+                    ..Default::default()
+                })
+            },
             |_| Err("desktop inspection failed".into()),
-            |_, _, _| panic!("capture failure must abort automatic close"),
+            || Ok(()),
+            |_, _, _, _| panic!("capture failure must abort automatic close"),
         )
         .unwrap_err();
         assert_eq!(err, "desktop inspection failed");
@@ -1949,20 +2100,24 @@ mod tests {
             true,
             false,
             true,
-            || Ok(vec![101, 102]),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101, 102],
+                    ..Default::default()
+                })
+            },
             |_| {
                 Ok(vec![
                     super::desktop_reopen::test_captured_desktop(101),
                     super::desktop_reopen::test_captured_desktop(102),
                 ])
             },
-            |pids, desktops, force| {
-                Ok(super::KillCodexProcessesResult {
-                    targeted_count: pids.len(),
-                    killed_pids: pids.to_vec(),
-                    failed_pids: if force { vec![1] } else { vec![] },
-                    reopen_token: (desktops.len() == 2).then(|| "token".into()),
-                })
+            || Ok(()),
+            |_, pids, desktops, force| super::KillCodexProcessesResult {
+                targeted_count: pids.len(),
+                killed_pids: pids.to_vec(),
+                failed_pids: if force { vec![1] } else { vec![] },
+                reopen_token: (desktops.len() == 2).then(|| "token".into()),
             },
         )
         .unwrap();
@@ -1973,15 +2128,19 @@ mod tests {
             true,
             false,
             false,
-            || Ok(vec![101, 202]),
-            |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
-            |pids, desktops, _| {
-                Ok(super::KillCodexProcessesResult {
-                    targeted_count: pids.len(),
-                    killed_pids: pids.to_vec(),
-                    failed_pids: vec![],
-                    reopen_token: (desktops.len() == 1).then(|| "manual-token".into()),
+            || {
+                Ok(super::CodexProcesses {
+                    desktop_pids: vec![101, 202],
+                    ..Default::default()
                 })
+            },
+            |_| Ok(vec![super::desktop_reopen::test_captured_desktop(101)]),
+            || Ok(()),
+            |_, pids, desktops, _| super::KillCodexProcessesResult {
+                targeted_count: pids.len(),
+                killed_pids: pids.to_vec(),
+                failed_pids: vec![],
+                reopen_token: (desktops.len() == 1).then(|| "manual-token".into()),
             },
         )
         .unwrap();

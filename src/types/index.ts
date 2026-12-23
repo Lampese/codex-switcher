@@ -11,12 +11,14 @@ export interface AccountInfo {
   subscription_expires_at: string | null;
   auth_mode: AuthMode;
   is_active: boolean;
+  credential_revision: string | null;
   created_at: string;
   last_used_at: string | null;
 }
 
 export interface UsageInfo {
   account_id: string;
+  credential_revision?: string | null;
   plan_type: string | null;
   primary_used_percent: number | null;
   primary_window_minutes: number | null;
