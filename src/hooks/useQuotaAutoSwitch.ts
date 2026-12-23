@@ -1,72 +1,105 @@
 import { useEffect, useRef, useState } from "react";
-import type { AccountInfo } from "../types";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
-import { AUTO_SWITCH_COOLDOWN_MS, AUTO_SWITCH_INTERVAL_MS, checkQuotaAutoSwitch } from "../lib/quotaAutoSwitch";
+import {
+  AUTO_SWITCH_COOLDOWN_MS, AUTO_SWITCH_INTERVAL_MS, checkQuotaAutoSwitch,
+  type AutoSwitchPool, type ReadUsage, type AuthFailureObservation,
+} from "../lib/quotaAutoSwitch";
 
 export function useQuotaAutoSwitch(options: {
   enabled: boolean;
+  pool: AutoSwitchPool;
+  observation: AuthFailureObservation;
   blocked: () => boolean;
-  switchAccount: (target: AccountInfo, sourceId: string, reopen: boolean) => Promise<void>;
+  isEnabled: () => boolean;
+  readUsage: ReadUsage;
+  switchAccount: Parameters<typeof checkQuotaAutoSwitch>[0]["switchAccount"];
 }) {
   const latest = useRef(options);
   latest.current = options;
   const inFlight = useRef(false);
-  // Manual switching stays available during quota checks; only the switch itself blocks it.
   const switching = useRef(false);
   const cancelRequested = useRef(false);
-  const nextAttempt = useRef(0);
+  const quotaCooldownUntil = useRef(0);
+  const retrySwitchAfter = useRef(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Monitoring quota while Codex Switcher is running.");
 
-  // Synchronous: a manual choice must win before React re-renders `blocked`.
   const cancelCheck = () => {
     cancelRequested.current = true;
-    nextAttempt.current = Math.max(nextAttempt.current, Date.now() + AUTO_SWITCH_INTERVAL_MS);
+    retrySwitchAfter.current = Math.max(retrySwitchAfter.current, Date.now() + AUTO_SWITCH_INTERVAL_MS);
   };
 
   useEffect(() => {
+    setBusy(false);
     if (!options.enabled || !isTauriRuntime()) return;
     let disposed = false;
+    const pool = options.pool;
+    const observation = options.observation;
+    const active = () => !disposed && latest.current.pool === pool && latest.current.isEnabled();
+    const cancelled = () => cancelRequested.current || !active() || latest.current.blocked();
     const check = async () => {
-      if (disposed || !latest.current.enabled || inFlight.current || latest.current.blocked() || Date.now() < nextAttempt.current) return;
-      inFlight.current = true;
+      if (inFlight.current || Date.now() < retrySwitchAfter.current) return;
       cancelRequested.current = false;
-      setStatus("Checking account quota…");
+      if (cancelled()) return;
+      inFlight.current = true;
+      setStatus("Checking account availability…");
+      let switchAttempted = false;
       try {
         const result = await checkQuotaAutoSwitch({
           invoke: async <T,>(command: string, args?: Record<string, unknown>) => {
-            // Only read commands use this timeout; account switching must finish.
+            // Usage can wait for a serialized credential renewal. The backend
+            // bounds OAuth and the usage request separately.
+            if (command === "get_usage") return invokeBackend<T>(command, args);
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
               return await Promise.race([
                 invokeBackend<T>(command, args),
-                new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Quota check timed out")), 15_000); }),
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => reject(new Error("Quota check timed out")), 15_000);
+                }),
               ]);
-            } finally { if (timer) clearTimeout(timer); }
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
           },
-          cancelled: () => cancelRequested.current || disposed || !latest.current.enabled || latest.current.blocked(),
-          switchAccount: async (...args) => {
+          active, cancelled, observation, pool,
+          readUsage: latest.current.readUsage,
+          allowQuotaSwitch: Date.now() >= quotaCooldownUntil.current,
+          onAttempt: () => { switchAttempted = true; },
+          switchAccount: async (target, selection, reopen, reason, validate) => {
+            if (cancelled()) return { switched: false, message: "Auto-switch was cancelled." };
             switching.current = true;
             setBusy(true);
-            setStatus("Quota exhausted. Switching accounts…");
-            await latest.current.switchAccount(...args);
+            setStatus(reason === "auth" ? "Sign-in unavailable. Switching accounts…" : "Quota exhausted. Switching accounts…");
+            return latest.current.switchAccount(target, selection, reopen, reason, validate);
           },
         });
-        setStatus(result.message);
-        if (result.switched) nextAttempt.current = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
+        if (result.switched) quotaCooldownUntil.current = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
+        if (active()) {
+          if (switchAttempted && !result.switched) retrySwitchAfter.current = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
+          setStatus(result.message);
+        }
       } catch (error) {
-        setStatus(`Auto-switch paused: ${String(error)}. Retrying in five minutes.`);
-        nextAttempt.current = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
+        if (active()) {
+          if (switchAttempted) retrySwitchAfter.current = Date.now() + AUTO_SWITCH_COOLDOWN_MS;
+          setStatus(switchAttempted
+            ? `Auto-switch paused. ${String(error)}`
+            : `Auto-switch check failed. ${String(error)}`);
+        }
       } finally {
         inFlight.current = false;
         switching.current = false;
-        setBusy(false);
+        if (!disposed) setBusy(false);
       }
     };
+    setStatus("Monitoring quota while Codex Switcher is running.");
     void check();
     const timer = window.setInterval(() => void check(), AUTO_SWITCH_INTERVAL_MS);
-    return () => { disposed = true; window.clearInterval(timer); };
-  }, [options.enabled]);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [options.enabled, options.pool, options.observation]);
 
   return { busy, switching, cancelCheck, status };
 }

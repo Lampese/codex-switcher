@@ -9,9 +9,12 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
-use crate::auth::{ensure_chatgpt_tokens_fresh, refresh_chatgpt_tokens};
+use crate::auth::{
+    account_credential_revision, account_for_passive_access, account_for_usage,
+    ensure_chatgpt_tokens_fresh, refresh_chatgpt_tokens,
+};
 use crate::types::{
     AuthData, CreditStatusDetails, RateLimitDetails, RateLimitStatusPayload, RateLimitWindow,
     StoredAccount, UsageInfo,
@@ -66,9 +69,21 @@ struct AccountsCheckEntitlement {
 
 /// Get usage information for an account
 pub async fn get_account_usage(account: &StoredAccount) -> Result<UsageInfo> {
+    get_account_usage_with_renewal(account, true).await
+}
+
+pub(crate) async fn get_account_usage_passive(account: &StoredAccount) -> Result<UsageInfo> {
+    get_account_usage_with_renewal(account, false).await
+}
+
+async fn get_account_usage_with_renewal(
+    account: &StoredAccount,
+    allow_renewal: bool,
+) -> Result<UsageInfo> {
     match &account.auth_data {
         AuthData::ApiKey { .. } => Ok(UsageInfo {
             account_id: account.id.clone(),
+            credential_revision: None,
             plan_type: Some("api_key".to_string()),
             primary_used_percent: None,
             primary_window_minutes: None,
@@ -81,15 +96,15 @@ pub async fn get_account_usage(account: &StoredAccount) -> Result<UsageInfo> {
             credits_balance: None,
             error: Some("Usage info not available for API key accounts".to_string()),
         }),
-        AuthData::ChatGPT { .. } => get_usage_with_chatgpt_auth(account).await,
+        AuthData::ChatGPT { .. } => get_usage_with_chatgpt_auth(account, allow_renewal).await,
     }
 }
 
 /// Send a minimal authenticated request to warm up account traffic paths.
-pub async fn warmup_account(account: &StoredAccount) -> Result<()> {
+pub async fn warmup_account(account: &StoredAccount, allow_refresh: bool) -> Result<()> {
     match &account.auth_data {
         AuthData::ApiKey { key } => warmup_with_api_key(key).await,
-        AuthData::ChatGPT { .. } => warmup_with_chatgpt_auth(account).await,
+        AuthData::ChatGPT { .. } => warmup_with_chatgpt_auth(account, allow_refresh).await,
     }
 }
 
@@ -103,7 +118,6 @@ pub async fn fetch_chatgpt_account_metadata(
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
         if status == StatusCode::FORBIDDEN {
             anyhow::bail!(
                 "Accounts check API returned 403 Forbidden. \
@@ -111,7 +125,7 @@ pub async fn fetch_chatgpt_account_metadata(
                  This is a transient network issue — please try again in a moment."
             );
         }
-        anyhow::bail!("Accounts check API error: {status} - {body}");
+        anyhow::bail!("Accounts check API error: {status}");
     }
 
     let payload: AccountsCheckResponse = response
@@ -137,32 +151,29 @@ pub async fn fetch_chatgpt_account_metadata(
     })
 }
 
-async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInfo> {
-    let fresh_account = ensure_chatgpt_tokens_fresh(account).await?;
-    let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&fresh_account)?;
-
-    let response = send_chatgpt_usage_request(access_token, chatgpt_account_id).await?;
-
-    // 401 means the token is genuinely expired — refresh and retry once.
-    // 403 is a Cloudflare challenge or permissions error; refreshing the token
-    // would burn the refresh token unnecessarily (refresh_token_reused error).
-    if response.status() == StatusCode::UNAUTHORIZED {
-        println!(
-            "[Usage] Unauthorized for account {}, refreshing token and retrying once",
-            fresh_account.name
-        );
-        let refreshed_account = refresh_chatgpt_tokens(&fresh_account).await?;
-        let (retry_token, retry_account_id) = extract_chatgpt_auth(&refreshed_account)?;
-        let retry_response = send_chatgpt_usage_request(retry_token, retry_account_id).await?;
-        return parse_usage_response(
-            &refreshed_account.id,
-            &refreshed_account.name,
-            retry_response,
-        )
-        .await;
+async fn get_usage_with_chatgpt_auth(
+    account: &StoredAccount,
+    allow_renewal: bool,
+) -> Result<UsageInfo> {
+    let current = if allow_renewal {
+        account_for_usage(account).await?
+    } else {
+        account_for_passive_access(account)?
+    };
+    let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&current)?;
+    let fetch_usage = async {
+        let response = send_chatgpt_usage_request(access_token, chatgpt_account_id).await?;
+        let mut usage = parse_usage_response(&current.id, &current.name, response).await?;
+        usage.credential_revision = account_credential_revision(&current);
+        Ok(usage)
+    };
+    if allow_renewal {
+        tokio::time::timeout(Duration::from_secs(15), fetch_usage)
+            .await
+            .context("Quota check timed out")?
+    } else {
+        fetch_usage.await
     }
-
-    parse_usage_response(&fresh_account.id, &fresh_account.name, response).await
 }
 
 async fn parse_usage_response(
@@ -193,8 +204,12 @@ async fn parse_usage_response(
     Ok(usage)
 }
 
-async fn warmup_with_chatgpt_auth(account: &StoredAccount) -> Result<()> {
-    let fresh_account = ensure_chatgpt_tokens_fresh(account).await?;
+async fn warmup_with_chatgpt_auth(account: &StoredAccount, allow_refresh: bool) -> Result<()> {
+    let fresh_account = if allow_refresh {
+        ensure_chatgpt_tokens_fresh(account).await?
+    } else {
+        account_for_passive_access(account)?
+    };
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&fresh_account)?;
 
     let mut response = send_chatgpt_warmup_request(access_token, chatgpt_account_id, true).await?;
@@ -202,7 +217,7 @@ async fn warmup_with_chatgpt_auth(account: &StoredAccount) -> Result<()> {
     // Only refresh tokens on 401 (genuinely expired). A 403 is a Cloudflare
     // challenge and does not indicate stale tokens — refreshing on 403 burns
     // the refresh token and causes a refresh_token_reused error on the next call.
-    if response.status() == StatusCode::UNAUTHORIZED {
+    if allow_refresh && response.status() == StatusCode::UNAUTHORIZED {
         println!(
             "[Warmup] Unauthorized for account {}, refreshing token and retrying once",
             fresh_account.name
@@ -214,8 +229,6 @@ async fn warmup_with_chatgpt_auth(account: &StoredAccount) -> Result<()> {
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        println!("[Warmup] ChatGPT warm-up error response: {body}");
         anyhow::bail!("ChatGPT warm-up failed with status {status}");
     }
 
@@ -483,6 +496,7 @@ fn convert_payload_to_usage_info(account_id: &str, payload: RateLimitStatusPaylo
 
     UsageInfo {
         account_id: account_id.to_string(),
+        credential_revision: None,
         plan_type: Some(payload.plan_type),
         primary_used_percent: primary.as_ref().map(|w| w.used_percent),
         primary_window_minutes: primary
@@ -539,10 +553,21 @@ fn extract_credits(credits: Option<CreditStatusDetails>) -> Option<CreditStatusD
 
 /// Refresh all account usage
 pub async fn refresh_all_usage(accounts: &[StoredAccount]) -> Vec<UsageInfo> {
+    refresh_all_usage_with_renewal(accounts, true).await
+}
+
+pub(crate) async fn refresh_all_usage_passive(accounts: &[StoredAccount]) -> Vec<UsageInfo> {
+    refresh_all_usage_with_renewal(accounts, false).await
+}
+
+async fn refresh_all_usage_with_renewal(
+    accounts: &[StoredAccount],
+    allow_renewal: bool,
+) -> Vec<UsageInfo> {
     let concurrency = accounts.len().min(10).max(1);
     let results: Vec<UsageInfo> = stream::iter(accounts.iter().cloned())
         .map(|account| async move {
-            match get_account_usage(&account).await {
+            match get_account_usage_with_renewal(&account, allow_renewal).await {
                 Ok(info) => info,
                 Err(e) => {
                     println!("[Usage] Error for {}: {}", account.name, e);

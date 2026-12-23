@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
-import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
+import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch, type AuthFailureObservation, type AutoSwitchPool, type SwitchOutcome } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
@@ -53,10 +53,12 @@ const AUTO_WARMUP_RETRY_BACKOFF_MS = 60 * 1000;
 const LIMIT_FULL_THRESHOLD = 99.5;
 const ACCOUNT_SEARCH_THRESHOLD = 8;
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
+const CODEX_DESKTOP_SWITCH_BLOCK = "Cannot switch accounts while ";
 const CLOSE_BEHAVIOR_REQUESTED_EVENT = "close-behavior-requested";
 interface SwitchAccountBlockedPayload {
   accountId?: string;
   error?: string;
+  canCloseDesktop?: boolean;
 }
 interface CloseBehaviorRequestedPayload {
   requestId?: number;
@@ -183,6 +185,11 @@ function matchesAccountSearch(
 }
 
 function App() {
+  const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
+  const { pool: autoSwitchPool, observation: authFailureObservation } = useMemo(
+    (): { pool: AutoSwitchPool; observation: AuthFailureObservation } => ({ pool: new Map(), observation: { current: null } }),
+    [autoSwitchEnabled],
+  );
   const {
     accounts,
     loading,
@@ -190,6 +197,7 @@ function App() {
     loadAccounts,
     refreshUsage,
     refreshSingleUsage,
+    pollUsage,
     warmupAccount,
     warmupAllAccounts,
     switchAccount,
@@ -203,10 +211,10 @@ function App() {
     cancelOAuthLogin,
     loadMaskedAccountIds,
     saveMaskedAccountIds,
-  } = useAccounts();
+  } = useAccounts(isTauriRuntime() && autoSwitchEnabled ? autoSwitchPool : undefined, authFailureObservation);
 
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [reloginAccount, setReloginAccount] = useState<AccountInfo | null>(null);
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
     "slim_export"
@@ -268,7 +276,6 @@ function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [autoResumeSessions, setAutoResumeSessions] = useState(() => readAutoResumeSessions());
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
-  const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(readAutoSwitchEnabled);
   const autoSwitchEnabledRef = useRef(autoSwitchEnabled);
   autoSwitchEnabledRef.current = autoSwitchEnabled;
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
@@ -467,6 +474,7 @@ function App() {
           prev &&
           prev.can_switch === info.can_switch &&
           prev.count === info.count &&
+          prev.blocked_reason === info.blocked_reason &&
           prev.background_count === info.background_count &&
           prev.pids.length === info.pids.length &&
           prev.pids.every((pid, index) => pid === info.pids[index])
@@ -594,27 +602,22 @@ function App() {
     autoSwitcher.cancelCheck();
     try {
       setSwitchingId(accountId);
-      const latestProcessInfo = await checkProcesses();
-      if (!latestProcessInfo) {
-        showWarmupToast("Could not check running Codex processes. Try again.", true);
-        return;
-      }
-      if (!latestProcessInfo.can_switch) {
-        setPendingSwitchAccountId(accountId);
-        setForceCloseConfirmOpen(true);
-        return;
-      }
-
       await switchAccount(accountId);
     } catch (err) {
-      console.error("Failed to switch account:", err);
-      const latestProcessInfo = await checkProcesses();
-      if (latestProcessInfo && !latestProcessInfo.can_switch) {
-        setPendingSwitchAccountId(accountId);
-        setForceCloseConfirmOpen(true);
-      } else {
-        showWarmupToast(`Switch failed: ${formatWarmupError(err)}`, true);
+      const message = formatWarmupError(err);
+      if (message.startsWith(CODEX_DESKTOP_SWITCH_BLOCK)) {
+        const latestProcessInfo = await checkProcesses();
+        if (latestProcessInfo?.blocked_reason) {
+          showWarmupToast(latestProcessInfo.blocked_reason, true);
+          return;
+        }
+        if (latestProcessInfo && latestProcessInfo.count > 0) {
+          setPendingSwitchAccountId(accountId);
+          setForceCloseConfirmOpen(true);
+          return;
+        }
       }
+      showWarmupToast(`Switch failed: ${message}`, true);
     } finally {
       setSwitchingId(null);
     }
@@ -729,10 +732,18 @@ function App() {
             return;
           }
           autoSwitcher.cancelCheck();
+          if (!event.payload?.canCloseDesktop) {
+            showWarmupToast(event.payload?.error || "Account switch failed.", true);
+            return;
+          }
           const latestProcessInfo = await checkProcesses();
-          const accountId = event.payload?.accountId;
+          const accountId = event.payload.accountId;
+          if (latestProcessInfo?.blocked_reason) {
+            showWarmupToast(latestProcessInfo.blocked_reason, true);
+            return;
+          }
 
-          if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
+          if (accountId && latestProcessInfo && latestProcessInfo.count > 0) {
             setPendingSwitchAccountId(accountId);
             setForceCloseConfirmOpen(true);
             return;
@@ -825,6 +836,15 @@ function App() {
     let closeStarted = false;
     setIsCompletingForceClose(true);
     try {
+      const latestProcessInfo = await checkProcesses();
+      if (!latestProcessInfo || latestProcessInfo.blocked_reason) {
+        setForceCloseConfirmOpen(false);
+        showWarmupToast(
+          latestProcessInfo?.blocked_reason || "Could not check running Codex processes. Try again.",
+          true,
+        );
+        return;
+      }
       if (accountId && autoResumeSessions && shouldReopen) {
         preparedRecoveryCount = await invokeBackend<number>("prepare_codex_session_recovery");
       }
@@ -841,6 +861,9 @@ function App() {
       closeStarted = true;
       const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
       if (!result?.processInfo?.can_switch) {
+        if (result?.processInfo?.blocked_reason) {
+          showWarmupToast(result.processInfo.blocked_reason, true);
+        }
         if (preparedRecoveryCount > 0) {
           await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
         }
@@ -899,25 +922,33 @@ function App() {
 
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
+    pool: autoSwitchPool,
+    observation: authFailureObservation,
+    isEnabled: () => autoSwitchEnabledRef.current,
+    readUsage: pollUsage,
     blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || isAddModalOpen || reloginAccount !== null || loading,
-    switchAccount: async (target, sourceId, reopen) => {
+    switchAccount: async (target, selection, reopen, _reason, validate) => {
+      const activate = async () => {
+        setSwitchingId(target.id);
+        const outcome = await invokeBackend<SwitchOutcome>("switch_account_if_current", selection);
+        if (outcome.status === "committed") void loadAccounts(true);
+        return outcome;
+      };
       if (reopen) {
         if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
         forceCloseInFlightRef.current = true;
         setIsCompletingForceClose(true);
         try {
-          await runAutomaticDesktopSwitch({
+          return await runAutomaticDesktopSwitch({
             accountId: target.id,
-            sourceId,
             forceClose: codexClose.preference === "force",
             autoResumeSessions,
             isAutoSwitchEnabled: () => autoSwitchEnabledRef.current,
+            validate,
             invoke: invokeBackend,
-            closeProcesses: closeCodexProcesses,
-            switchAccount: async (accountId, expectedActiveId) => {
-              setSwitchingId(accountId);
-              await switchAccount(accountId, expectedActiveId);
-            },
+            closeProcesses: (reopen, force, requireAllDesktops) =>
+              closeCodexProcesses(reopen, force, requireAllDesktops, selection),
+            switchAccount: activate,
             onRecoveryStateChange: setRecoveryState,
             showToast: showWarmupToast,
             formatError: formatWarmupError,
@@ -928,14 +959,17 @@ function App() {
           forceCloseInFlightRef.current = false;
           void checkProcesses();
         }
-      } else {
-        setSwitchingId(target.id);
-        try {
-          const current = await invokeBackend<AccountInfo | null>("get_live_active_account_info");
-          if (current?.id !== sourceId) throw new Error("The active account changed before switching");
-          if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
-          await switchAccount(target.id, sourceId);
-        } finally { setSwitchingId(null); }
+      }
+      try {
+        const beforeSwitch = await validate();
+        if (!autoSwitchEnabledRef.current) throw new Error("Auto-switch was turned off");
+        beforeSwitch?.();
+        const outcome = await activate();
+        return outcome.status === "committed"
+          ? { switched: true, message: "Account switched automatically." }
+          : { switched: false, message: outcome.message };
+      } finally {
+        setSwitchingId(null);
       }
     },
   });
@@ -1099,7 +1133,7 @@ function App() {
         const window = getDueAutoWarmupForAccount(accountId, freshUsage);
         if (!window) return;
 
-        await warmupAccount(accountId);
+        await warmupAccount(accountId, true);
         markSuccessfulWarmup(accountId, Date.now(), window);
         const modeLabel = window.kind === "session" ? "5h" : "weekly";
         showWarmupToast(`Auto ${modeLabel} warm-up sent for ${accountName}`);
@@ -1230,7 +1264,7 @@ function App() {
       let failed = 0;
       for (const account of targets) {
         try {
-          await warmupAccount(account.id);
+          await warmupAccount(account.id, true);
           markSuccessfulWarmup(account.id, warmedAt);
           warmed += 1;
         } catch (err) {
@@ -2032,7 +2066,7 @@ function App() {
                   <AccountCard
                     account={activeAccount}
                     onRelogin={() => setReloginAccount(activeAccount)}
-                    onSwitch={() => { }}
+                    onSwitch={() => handleSwitch(activeAccount.id)}
                     onWarmup={() =>
                       handleWarmupAccount(activeAccount.id, activeAccount.name)
                     }
