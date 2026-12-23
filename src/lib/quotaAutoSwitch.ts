@@ -126,17 +126,13 @@ export async function runAutomaticDesktopSwitch(options: {
       },
       async (token) => {
         pendingReopenToken = null;
-        try {
-          await invoke("reopen_closed_codex_desktop", {
-            ...desktopReopenArgs(token),
-            recoverGoals: preparedRecoveryCount > 0,
-            expectedAccountId: accountId,
-          });
-          reopened = true;
-          showToast("Account switched. Codex desktop reopened.");
-        } catch (err) {
-          showToast(`Codex closed and account switched, but reopening failed: ${formatError(err)}`, true);
-        }
+        await invoke("reopen_closed_codex_desktop", {
+          ...desktopReopenArgs(token),
+          recoverGoals: preparedRecoveryCount > 0,
+          expectedAccountId: accountId,
+        });
+        reopened = true;
+        showToast("Account switched. Codex desktop reopened.");
       },
     );
     // A tray switch can land before the desktop is back: keep that choice, but

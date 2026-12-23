@@ -173,6 +173,12 @@ async function failingRun(options: {
   return { events, message: error.message };
 }
 
+test("a failed helper exit remains visible after recovery cleanup without retrying reopen", async () => {
+  const { events, message } = await failingRun({ reopenFails: true });
+  assert.equal(message, "launch failed");
+  assert.equal(events.filter((event) => event === "reopen_closed_codex_desktop").length, 1);
+});
+
 test("failures after closing reopen the desktop once and never claim which account is active", async () => {
   const failed = await failingRun({ switchFails: true });
   assert.equal(failed.message, "token refresh failed. Codex desktop was reopened");

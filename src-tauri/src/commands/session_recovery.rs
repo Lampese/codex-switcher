@@ -95,6 +95,7 @@ enum GoalTurnEvidence {
 
 #[derive(Default)]
 struct PendingRecovery {
+    skipped: Vec<String>,
     sessions: Vec<StoppedSession>,
     goals: HashMap<String, GoalRecovery>,
 }
@@ -103,7 +104,7 @@ static PENDING_RECOVERY: LazyLock<Mutex<PendingRecovery>> =
     LazyLock::new(|| Mutex::new(PendingRecovery::default()));
 static RECOVERY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct SessionRecoveryReport {
     pub resumed: Vec<String>,
     pub skipped: Vec<String>,
@@ -152,7 +153,7 @@ fn store_pending_sessions(sessions: Vec<StoppedSession>) -> Result<usize, String
         .map_err(|_| "Conversation recovery is already running")?;
     *PENDING_RECOVERY.lock().map_err(|error| error.to_string())? = PendingRecovery {
         sessions,
-        goals: HashMap::new(),
+        ..Default::default()
     };
     Ok(count)
 }
@@ -178,8 +179,17 @@ async fn resume_pending_sessions(
     on_progress: impl Fn(RecoveryProgress),
 ) -> Result<SessionRecoveryReport, String> {
     let _guard = RECOVERY_LOCK.lock().await;
-    let PendingRecovery { sessions, goals } =
-        std::mem::take(&mut *PENDING_RECOVERY.lock().map_err(|error| error.to_string())?);
+    let PendingRecovery {
+        sessions,
+        goals,
+        skipped,
+    } = std::mem::take(&mut *PENDING_RECOVERY.lock().map_err(|error| error.to_string())?);
+    if !skipped.is_empty() {
+        return Ok(SessionRecoveryReport {
+            skipped,
+            ..Default::default()
+        });
+    }
     let home = crate::auth::get_codex_home().map_err(|error| error.to_string())?;
     Ok(recover_sessions(
         sessions,
@@ -194,7 +204,7 @@ async fn resume_pending_sessions(
 }
 
 async fn recover_sessions<F, Fut>(
-    sessions: Vec<StoppedSession>,
+    mut sessions: Vec<StoppedSession>,
     mut goals: HashMap<String, GoalRecovery>,
     home: &Path,
     binary: &Path,
@@ -206,13 +216,9 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    let mut report = SessionRecoveryReport {
-        resumed: Vec::new(),
-        skipped: Vec::new(),
-        failed: Vec::new(),
-        unconfirmed: Vec::new(),
-        timed_out: false,
-    };
+    let mut report = SessionRecoveryReport::default();
+    // Waiting for two Goal turns can consume the entire shared deadline.
+    sessions.sort_by_key(|session| matches!(goals.get(&session.id), Some(GoalRecovery::Open(_))));
     let deadline = tokio::time::Instant::now() + budget;
     let total = sessions.len();
     for (index, session) in sessions.into_iter().enumerate() {
@@ -345,10 +351,18 @@ fn codex_binary() -> PathBuf {
 
 // Run while Desktop is closed so it can acquire the rollout writer on launch.
 pub(super) async fn prepare_reopen_recovery(verified_account: bool) -> Result<(), String> {
-    if !verified_account {
-        return cancel_codex_session_recovery().await;
-    }
     let _guard = RECOVERY_LOCK.lock().await;
+    if !verified_account {
+        // Discard all recovery work, keeping only the IDs for the one-shot report.
+        let mut pending = PENDING_RECOVERY.lock().map_err(|e| e.to_string())?;
+        pending.skipped = pending
+            .sessions
+            .drain(..)
+            .map(|session| session.id)
+            .collect();
+        pending.goals.clear();
+        return Ok(());
+    }
     let mut candidates = PENDING_RECOVERY
         .lock()
         .map_err(|e| e.to_string())?
@@ -1474,9 +1488,69 @@ mod tests {
             path: home.join("session.jsonl"),
             running: None,
         };
-        assert_eq!(super::store_pending_sessions(vec![session]).unwrap(), 1);
+        let mut other = session.clone();
+        other.id = uuid::Uuid::new_v4().to_string();
+        let ids = [session.id.clone(), other.id.clone()];
+        assert_eq!(
+            super::store_pending_sessions(vec![session, other]).unwrap(),
+            2
+        );
         super::prepare_reopen_recovery(false).await.unwrap();
         assert!(super::PENDING_RECOVERY.lock().unwrap().sessions.is_empty());
+        let report = super::resume_pending_sessions(|_| {}).await.unwrap();
+        assert_eq!(report.skipped, ids);
+        assert!(report.resumed.is_empty());
+        assert!(super::resume_pending_sessions(|_| {})
+            .await
+            .unwrap()
+            .skipped
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_chats_are_attempted_before_waiting_for_goal_confirmation() {
+        let _fixture = crate::auth::test_support::TestHome::new();
+        let home = crate::auth::get_codex_home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let sessions = ["first", "second", "ordinary"].map(|id| {
+            let path = home.join(format!("{id}.jsonl"));
+            std::fs::write(&path, quota_failure()).unwrap();
+            super::StoppedSession {
+                id: id.into(),
+                path,
+                running: None,
+            }
+        });
+        let goals = ["first", "second"]
+            .map(|id| {
+                (
+                    id.into(),
+                    super::GoalRecovery::Open(super::GoalReopen {
+                        offset: 0,
+                        active_confirmed: false,
+                    }),
+                )
+            })
+            .into_iter()
+            .collect();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let report = super::recover_sessions(
+            sessions.into(),
+            goals,
+            &home,
+            &home.join("missing-codex.exe"),
+            |_| async { Ok(()) },
+            |progress| {
+                if let Some(id) = progress.current_session_id {
+                    attempts.borrow_mut().push(id);
+                }
+            },
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(attempts.borrow().first().unwrap(), "ordinary");
+        assert_eq!(report.unconfirmed.len(), 2);
+        assert!(report.timed_out);
     }
 
     #[tokio::test]
