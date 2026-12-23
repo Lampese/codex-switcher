@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,7 @@ use crate::types::UsageInfo;
 const DEFAULT_SESSION_WINDOW_MINUTES: i64 = 5 * 60;
 const DEFAULT_WEEKLY_WINDOW_MINUTES: i64 = 7 * 24 * 60;
 const FULL_WINDOW_SLACK_MINUTES: i64 = 5;
-const LIMIT_FULL_THRESHOLD: f64 = 99.5;
+pub(crate) const LIMIT_FULL_THRESHOLD: f64 = 99.5;
 const MIN_SUCCESS_INTERVAL_MS: i64 = 60 * 60 * 1000;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(60);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
@@ -242,12 +241,10 @@ pub fn due_window(
 // Persistent state (~/.codex-switcher/auto-warmup.json)
 // ============================================================================
 
-fn state_file() -> Result<PathBuf> {
-    Ok(get_config_dir()?.join("auto-warmup.json"))
-}
+const STATE_FILE: &str = "auto-warmup.json";
 
-fn read_state() -> Result<AutoWarmupState> {
-    let path = state_file()?;
+fn read_state(file: &str) -> Result<AutoWarmupState> {
+    let path = get_config_dir()?.join(file);
     if !path.exists() {
         return Ok(AutoWarmupState::default());
     }
@@ -274,8 +271,8 @@ fn read_state() -> Result<AutoWarmupState> {
 
 /// Write to a sibling temp file, flush it, then rename it over the old file,
 /// so an interrupted write leaves the previous state rather than a torn one.
-fn write_state(state: &AutoWarmupState) -> Result<()> {
-    let path = state_file()?;
+fn write_state(file: &str, state: &AutoWarmupState) -> Result<()> {
+    let path = get_config_dir()?.join(file);
     let parent = path
         .parent()
         .context("State file path has no parent directory")?;
@@ -298,20 +295,31 @@ fn write_state(state: &AutoWarmupState) -> Result<()> {
 }
 
 fn update_state<T>(change: impl FnOnce(&mut AutoWarmupState) -> T) -> Result<T> {
+    update_state_file(STATE_FILE, change)
+}
+
+pub(crate) fn update_state_file<T>(
+    file: &str,
+    change: impl FnOnce(&mut AutoWarmupState) -> T,
+) -> Result<T> {
     let _guard = STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = read_state()?;
+    let mut state = read_state(file)?;
     let result = change(&mut state);
-    write_state(&state)?;
+    write_state(file, &state)?;
     Ok(result)
 }
 
 pub fn load_state() -> Result<AutoWarmupState> {
+    load_state_file(STATE_FILE)
+}
+
+pub(crate) fn load_state_file(file: &str) -> Result<AutoWarmupState> {
     let _guard = STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    read_state()
+    read_state(file)
 }
 
 /// Store the toggles chosen in the UI. `None` leaves a field unchanged.
@@ -669,7 +677,7 @@ mod tests {
         set_config(Some(true), None, None).unwrap();
         record_warmup("a", NOW_MS, None).unwrap();
 
-        let path = state_file().unwrap();
+        let path = get_config_dir().unwrap().join(STATE_FILE);
         let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(|entry| entry.ok())
@@ -686,7 +694,7 @@ mod tests {
     #[test]
     fn torn_state_file_is_moved_aside_and_scheduler_recovers() {
         let _home = crate::auth::test_support::TestHome::new();
-        let path = state_file().unwrap();
+        let path = get_config_dir().unwrap().join(STATE_FILE);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, br#"{"enabledAll": true, "ledger": {"a": {"lastSucc"#).unwrap();
 

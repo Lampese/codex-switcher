@@ -100,8 +100,8 @@ function formatTime(date: Date): string {
 }
 
 /**
- * True once per scheduled minute and day. A time missed while asleep is
- * skipped, the same as for Codex.
+ * True once per scheduled time and day, also when the clock is set back for
+ * winter. A time missed while asleep is skipped, the same as for Codex.
  */
 export function claimTimedWarmup(
   times: readonly string[],
@@ -111,9 +111,21 @@ export function claimTimedWarmup(
 ): boolean {
   const time = formatTime(now);
   if (!times.includes(time)) return false;
-  const slot = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()} ${time}`;
+  const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
   const key = timedKey(TIMED_WARMUP_LEDGER_STORAGE_KEY, provider);
-  if (storage.getItem(key) === slot) return false;
-  storage.setItem(key, slot);
+  const lastDays = readLastDays(storage.getItem(key));
+  if (lastDays[time] === day) return false;
+  storage.setItem(key, JSON.stringify({ ...lastDays, [time]: day }));
   return true;
+}
+
+function readLastDays(stored: string | null): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(stored ?? "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }

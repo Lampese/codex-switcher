@@ -380,7 +380,7 @@ impl AccountInfo {
     }
 }
 
-/// A single rate-limit window (used for multi-window providers like Antigravity's 4 Pro limits)
+/// A single rate-limit window (for providers with more than two)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageWindow {
     pub id: String,

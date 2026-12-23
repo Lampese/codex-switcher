@@ -20,8 +20,8 @@ use commands::{
     get_masked_account_ids, get_usage, hide_tray_window, import_accounts_full_encrypted_file,
     import_accounts_slim_text, kill_codex_processes, list_accounts,
     open_codex_recovery_conversation, open_main_window, prepare_codex_session_recovery,
-    provider_check_processes, provider_clear_auth, provider_delete_account, provider_get_usage,
-    provider_import_current, provider_import_file, provider_kill_processes,
+    provider_auto_warmup, provider_check_processes, provider_clear_auth, provider_delete_account,
+    provider_get_usage, provider_import_current, provider_import_file, provider_kill_processes,
     provider_list_accounts, provider_open_app, provider_rename_account, provider_switch_account,
     provider_warmup_account, provider_warmup_all_accounts, quit_app, refresh_account_metadata,
     refresh_all_accounts_usage, rename_account, report_usage, resume_codex_session_recovery,
@@ -44,6 +44,7 @@ pub fn run() {
                 app_menu::setup(app.handle())?;
                 tray::setup(app.handle())?;
                 auto_warmup::spawn_scheduler(app.handle().clone());
+                providers::claude::auto::spawn_scheduler(app.handle().clone());
             }
             Ok(())
         })
@@ -119,7 +120,7 @@ pub fn run() {
             set_dock_display_mode,
             complete_close_behavior,
             ack_close_behavior_prompt,
-            // Multi-provider (Antigravity & Claude)
+            // Claude
             provider_list_accounts,
             provider_import_current,
             provider_import_file,
@@ -130,6 +131,7 @@ pub fn run() {
             provider_get_usage,
             provider_warmup_account,
             provider_warmup_all_accounts,
+            provider_auto_warmup,
             provider_check_processes,
             provider_kill_processes,
             provider_open_app,

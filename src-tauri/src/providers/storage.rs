@@ -1,108 +1,186 @@
-//! Storage helpers for Antigravity and Claude account stores
+//! Storage helpers for the account stores of other providers
 
-use std::fs;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::fs::{self, File, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use anyhow::{Context, Result};
-use chrono::Utc;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
 
 use crate::auth::get_config_dir;
-use crate::providers::types::{
-    ProviderAccountsStore, ProviderCredentials, ProviderKind, ProviderStoredAccount,
-};
+use crate::providers::types::{ProviderAccountsStore, ProviderKind, ProviderStoredAccount};
 
 pub fn get_provider_store_path(provider: ProviderKind) -> Result<PathBuf> {
     Ok(get_config_dir()?.join(provider.store_filename()))
 }
 
-pub fn load_provider_accounts(provider: ProviderKind) -> Result<ProviderAccountsStore> {
+/// Serializes read-modify-write cycles on the store files.
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held until this app quits, by the folder they are in.
+static CLAIMS: Mutex<Option<HashMap<PathBuf, File>>> = Mutex::new(None);
+
+/// Only one running Codex Switcher may work with these accounts: two would use
+/// up each other's tokens and undo each other's switches. Codex is not affected.
+pub fn claim_accounts() -> Result<()> {
+    let dir = get_config_dir()?;
+    let mut claims = CLAIMS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let claims = claims.get_or_insert_default();
+    if !claims.contains_key(&dir) {
+        let file = lock_file(&dir)?;
+        claims.insert(dir, file);
+    }
+    Ok(())
+}
+
+fn lock_file(dir: &Path) -> Result<File> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join("provider-accounts.lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("Could not open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            bail!("Another Codex Switcher is running and manages these accounts. Quit one of them")
+        }
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("Could not lock {}", path.display()))
+        }
+    }
+}
+
+/// serde's own message repeats the value it did not expect, and here that can
+/// be a token.
+pub(crate) fn parse_private<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
+    serde_json::from_slice(data).map_err(|error| {
+        anyhow!(
+            "unexpected content in line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+/// Account ids name folders that are deleted, so nothing else may pass for one.
+pub(crate) fn check_account_id(id: &str) -> Result<()> {
+    if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+        bail!("Damaged account id");
+    }
+    Ok(())
+}
+
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".codex-switcher-tmp");
+    PathBuf::from(name)
+}
+
+/// Replace a file in one step. Only the user may read it.
+pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let tmp = temp_path(path);
+    let result = (|| -> std::io::Result<()> {
+        // One left by a crash would keep its own permissions.
+        match fs::remove_file(&tmp) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("Failed to write {}", path.display()))
+}
+
+fn read_store(provider: ProviderKind) -> Result<ProviderAccountsStore> {
     let path = get_provider_store_path(provider)?;
     if !path.exists() {
         return Ok(ProviderAccountsStore::default());
     }
-    let content = fs::read_to_string(&path)
+    let content = fs::read(&path)
         .with_context(|| format!("Failed to read {} accounts store", provider.display_name()))?;
-    let store: ProviderAccountsStore = serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse {} accounts store", provider.display_name()))?;
-    Ok(store)
+    parse_private(&content)
+        .and_then(|store: ProviderAccountsStore| {
+            for account in &store.accounts {
+                check_account_id(&account.id)?;
+            }
+            Ok(store)
+        })
+        .with_context(|| {
+            format!(
+                "Failed to parse the {} accounts in {}. Move that file away to start with a new list",
+                provider.display_name(),
+                path.display()
+            )
+        })
 }
 
-pub fn save_provider_accounts(
+fn write_store(provider: ProviderKind, store: &ProviderAccountsStore) -> Result<()> {
+    let content = serde_json::to_vec_pretty(store).context("Failed to serialize provider store")?;
+    write_private_file(&get_provider_store_path(provider)?, &content)
+}
+
+/// Change the store under one lock, so that no other change is lost. It is
+/// written only when `change` succeeds and did change something.
+pub fn update_provider_store<T>(
     provider: ProviderKind,
-    store: &ProviderAccountsStore,
-) -> Result<()> {
-    let path = get_provider_store_path(provider)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!("Failed to create config directory: {}", parent.display_name_or_display())
-        })?;
+    change: impl FnOnce(&mut ProviderAccountsStore) -> Result<T>,
+) -> Result<T> {
+    claim_accounts()?;
+    let _guard = STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut store = read_store(provider)?;
+    let before = serde_json::to_value(&store)?;
+    let result = change(&mut store)?;
+    if serde_json::to_value(&store)? != before {
+        write_store(provider, &store)?;
     }
-    let content =
-        serde_json::to_string_pretty(store).context("Failed to serialize provider store")?;
-    fs::write(&path, content)
-        .with_context(|| format!("Failed to write {} accounts store", provider.display_name()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-
-    Ok(())
+    Ok(result)
 }
 
-trait PathDisplayExt {
-    fn display_name_or_display(&self) -> String;
+pub fn load_provider_accounts(provider: ProviderKind) -> Result<ProviderAccountsStore> {
+    claim_accounts()?;
+    let _guard = STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    read_store(provider)
 }
 
-impl PathDisplayExt for std::path::Path {
-    fn display_name_or_display(&self) -> String {
-        self.display().to_string()
+/// `base`, or `base (2)` and so on when it is taken.
+pub fn unique_account_name(store: &ProviderAccountsStore, base: &str) -> String {
+    let taken = |name: &str| store.accounts.iter().any(|account| account.name == name);
+    if !taken(base) {
+        return base.to_string();
     }
-}
-
-pub fn add_provider_account(
-    provider: ProviderKind,
-    mut account: ProviderStoredAccount,
-    set_active_if_first: bool,
-) -> Result<ProviderStoredAccount> {
-    let mut store = load_provider_accounts(provider)?;
-
-    // Deduplicate name by appending a counter if needed when importing current session
-    let base_name = account.name.clone();
-    if store.accounts.iter().any(|a| a.name == account.name) {
-        let mut suffix = 2usize;
-        while store
-            .accounts
-            .iter()
-            .any(|a| a.name == format!("{base_name} ({suffix})"))
-        {
-            suffix += 1;
-        }
-        account.name = format!("{base_name} ({suffix})");
-    }
-
-    let created = account.clone();
-    store.accounts.push(account);
-    if set_active_if_first && store.active_account_id.is_none() {
-        store.active_account_id = Some(created.id.clone());
-    }
-    save_provider_accounts(provider, &store)?;
-    Ok(created)
-}
-
-pub fn remove_provider_account(provider: ProviderKind, account_id: &str) -> Result<()> {
-    let mut store = load_provider_accounts(provider)?;
-    let before = store.accounts.len();
-    store.accounts.retain(|a| a.id != account_id);
-    if store.accounts.len() == before {
-        anyhow::bail!("Account not found: {account_id}");
-    }
-    if store.active_account_id.as_deref() == Some(account_id) {
-        store.active_account_id = store.accounts.first().map(|a| a.id.clone());
-    }
-    save_provider_accounts(provider, &store)?;
-    Ok(())
+    (2..)
+        .map(|suffix| format!("{base} ({suffix})"))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| base.to_string())
 }
 
 pub fn rename_provider_account(
@@ -114,23 +192,18 @@ pub fn rename_provider_account(
     if trimmed.is_empty() {
         anyhow::bail!("Account name cannot be empty");
     }
-    let mut store = load_provider_accounts(provider)?;
-    if store
-        .accounts
-        .iter()
-        .any(|a| a.id != account_id && a.name == trimmed)
-    {
-        anyhow::bail!("An account with name '{trimmed}' already exists");
-    }
-    let account = store
-        .accounts
-        .iter_mut()
-        .find(|a| a.id == account_id)
-        .context("Account not found")?;
-    account.name = trimmed;
-    let updated = account.clone();
-    save_provider_accounts(provider, &store)?;
-    Ok(updated)
+    update_provider_store(provider, |store| {
+        if store
+            .accounts
+            .iter()
+            .any(|a| a.id != account_id && a.name == trimmed)
+        {
+            anyhow::bail!("An account with name '{trimmed}' already exists");
+        }
+        let account = find_account(store, account_id)?;
+        account.name = trimmed;
+        Ok(account.clone())
+    })
 }
 
 pub fn get_provider_account(
@@ -141,53 +214,75 @@ pub fn get_provider_account(
     Ok(store.accounts.into_iter().find(|a| a.id == account_id))
 }
 
-pub fn set_active_provider_account(provider: ProviderKind, account_id: &str) -> Result<()> {
-    let mut store = load_provider_accounts(provider)?;
-    let Some(account) = store.accounts.iter_mut().find(|a| a.id == account_id) else {
-        anyhow::bail!("Account not found: {account_id}");
-    };
-    account.last_used_at = Some(Utc::now());
-    store.active_account_id = Some(account_id.to_string());
-    save_provider_accounts(provider, &store)?;
-    Ok(())
-}
-
-pub fn update_provider_account_credentials(
-    provider: ProviderKind,
+pub fn find_account<'a>(
+    store: &'a mut ProviderAccountsStore,
     account_id: &str,
-    credentials: ProviderCredentials,
-    email: Option<String>,
-    plan_type: Option<String>,
-) -> Result<ProviderStoredAccount> {
-    let mut store = load_provider_accounts(provider)?;
-    let account = store
+) -> Result<&'a mut ProviderStoredAccount> {
+    store
         .accounts
         .iter_mut()
         .find(|a| a.id == account_id)
-        .context("Account not found")?;
-    account.credentials = credentials;
-    if let Some(e) = email {
-        account.email = Some(e);
-    }
-    if let Some(p) = plan_type {
-        account.plan_type = Some(p);
-    }
-    let updated = account.clone();
-    save_provider_accounts(provider, &store)?;
-    Ok(updated)
+        .with_context(|| format!("Account not found: {account_id}"))
 }
 
-pub fn update_provider_account_plan(
-    provider: ProviderKind,
-    account_id: &str,
-    plan_type: String,
-) -> Result<()> {
-    let mut store = load_provider_accounts(provider)?;
-    if let Some(account) = store.accounts.iter_mut().find(|a| a.id == account_id) {
-        if account.plan_type.as_deref() != Some(plan_type.as_str()) {
-            account.plan_type = Some(plan_type);
-            save_provider_accounts(provider, &store)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_are_managed_by_one_app_at_a_time() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let dir = get_config_dir().unwrap();
+        let other_app = lock_file(&dir).unwrap();
+        assert!(load_provider_accounts(ProviderKind::Claude).is_err());
+        assert!(update_provider_store(ProviderKind::Claude, |_| Ok(())).is_err());
+        drop(other_app);
+        load_provider_accounts(ProviderKind::Claude).unwrap();
+        assert!(lock_file(&dir).is_err());
+    }
+
+    #[test]
+    fn damaged_store_is_refused_without_repeating_its_content() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let path = get_provider_store_path(ProviderKind::Claude).unwrap();
+        let account = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","provider":"claude","name":"a","email":null,"plan_type":null,
+                "credentials":{{"type":"claude","account_uuid":"a","organization_uuid":"o"}},
+                "created_at":"2026-12-13T18:00:00Z","last_used_at":null}}"#
+            )
+        };
+        let id = "0b0f1a52-6a43-4c5c-9b0e-3f0a5f1c2d3e";
+        for (accounts, is_valid) in [
+            (account(id), true),
+            (account(""), false),
+            (account("/Users"), false),
+            (account(&format!("../{id}")), false),
+            (r#""sk-ant-secret""#.to_string(), false),
+        ] {
+            let store =
+                format!(r#"{{"version":1,"accounts":[{accounts}],"active_account_id":null}}"#);
+            write_private_file(&path, store.as_bytes()).unwrap();
+            match load_provider_accounts(ProviderKind::Claude) {
+                Ok(store) => assert!(is_valid && store.accounts.len() == 1),
+                Err(error) => assert!(!is_valid && !format!("{error:#}").contains("secret")),
+            }
         }
     }
-    Ok(())
+
+    #[cfg(unix)]
+    #[test]
+    fn leftover_temporary_file_does_not_open_a_private_one_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::auth::test_support::TestHome::new();
+        let path = get_config_dir().unwrap().join("secret.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(temp_path(&path), b"old").unwrap();
+        fs::set_permissions(temp_path(&path), fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

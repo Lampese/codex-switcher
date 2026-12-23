@@ -132,8 +132,8 @@ export interface ImportAccountsSummary {
   skipped_count: number;
 }
 
-// Multi-provider types (Antigravity & Claude)
-export type ExternalProvider = "antigravity" | "claude";
+// Providers besides Codex whose accounts can be switched
+export type ExternalProvider = "claude";
 export type ProviderTab = "codex" | ExternalProvider;
 
 export interface ProviderAccountInfo {
@@ -145,6 +145,29 @@ export interface ProviderAccountInfo {
   is_active: boolean;
   created_at: string;
   last_used_at: string | null;
+  /** Claude only: its desktop app and the terminal are signed in separately. */
+  desktop?: SignInState;
+  terminal?: SignInState;
+}
+
+export type SignInState = "active" | "saved" | "missing" | "unknown";
+export type WarmupOutcome =
+  | "started"
+  | "already_open"
+  | "open"
+  | "unconfirmed"
+  | "weekly_limit";
+
+export interface ProviderWarmupSummary extends WarmupSummary {
+  /** Sent, but Claude did not say that a window is open. */
+  unconfirmed_accounts: number;
+  /** Nothing was sent: the window was open already, or the week is used up. */
+  skipped_accounts: number;
+}
+
+export interface ProviderAutoWarmup {
+  enabled_all: boolean;
+  account_ids: string[];
 }
 
 export interface ProviderAccountWithUsage extends ProviderAccountInfo {

@@ -3,6 +3,7 @@ import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
 import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useProviderAccounts } from "./hooks/useProviderAccounts";
+import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
@@ -12,9 +13,10 @@ import { desktopReopenArgs, finishForceClose, type DesktopReopenPreference } fro
 import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
+import { BetaBadge } from "./components/BetaBadge";
 import { ProviderTabView } from "./components/ProviderTabView";
 import { WarmupActions } from "./components/WarmupActions";
-import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, ExternalProvider, ProviderTab, UsageInfo, WarmupSummary } from "./types";
+import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, ExternalProvider, ProviderTab, ProviderWarmupSummary, UsageInfo, WarmupOutcome } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -47,6 +49,7 @@ import {
   type AutoWarmupWindow,
   type AutoWarmupWindowKind,
 } from "./lib/autoWarmupPolicy";
+import { readProviderMaskedIds, toggleAllMasks, writeProviderMaskedIds } from "./lib/providerMasks";
 import { getTauriWindow } from "./lib/tauriWindow";
 import { finishSessionRecovery, readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState } from "./lib/sessionRecovery";
 import "./App.css";
@@ -98,6 +101,25 @@ function readStoredStringArray(key: string): string[] {
   } catch {
     return [];
   }
+}
+
+const PROVIDER_AUTO_WARMUP_FINISHED_EVENT = "provider-auto-warmup-finished";
+interface ProviderAutoWarmupFinishedPayload {
+  provider: ExternalProvider;
+  accountId: string;
+  accountName: string;
+  outcome: WarmupOutcome | null;
+  error: string | null;
+}
+
+const isLinux = typeof navigator !== "undefined" && /Linux/i.test(navigator.userAgent);
+
+function describeDetails(summary: ProviderWarmupSummary): string {
+  const { unconfirmed_accounts: unconfirmed, skipped_accounts: skipped } = summary;
+  return (
+    (unconfirmed > 0 ? `, ${unconfirmed} without a confirmed window` : "") +
+    (skipped > 0 ? `, ${skipped} skipped (window already open or week used up)` : "")
+  );
 }
 
 function readStoredAutoWarmupLedger(): AutoWarmupLedger {
@@ -209,9 +231,11 @@ function App() {
   } = useAccounts();
 
   const [activeProvider, setActiveProvider] = useState<ProviderTab>("codex");
-  const activeExternalProvider = activeProvider === "codex" ? null : activeProvider;
+  const activeExternalProvider = activeProvider === "claude" ? activeProvider : null;
   const providerState = useProviderAccounts(activeExternalProvider);
-  const [providerMaskedIds, setProviderMaskedIds] = useState<Set<string>>(new Set());
+  const claudeAuto = useClaudeAutoWarmup(activeProvider === "claude");
+  const [providerMaskedIds, setProviderMaskedIds] = useState(readProviderMaskedIds);
+  useEffect(() => writeProviderMaskedIds(providerMaskedIds), [providerMaskedIds]);
   const [providerAddOpen, setProviderAddOpen] = useState(false);
   const [providerCloseOpen, setProviderCloseOpen] = useState(false);
   const [providerPendingSwitchId, setProviderPendingSwitchId] = useState<string | null>(null);
@@ -972,11 +996,14 @@ function App() {
         showWarmupToast("No accounts available for warm-up", true);
       } else if (summary.failed_account_ids.length === 0) {
         showWarmupToast(
-          `Warm-up sent for all ${summary.warmed_accounts} account${summary.warmed_accounts === 1 ? "" : "s"}`
+          summary.warmed_accounts === 0
+            ? `Nothing sent${describeDetails(summary)}`
+            : `Warm-up sent for ${summary.warmed_accounts} account${summary.warmed_accounts === 1 ? "" : "s"}${describeDetails(summary)}`,
+          summary.unconfirmed_accounts > 0
         );
       } else {
         showWarmupToast(
-          `Warmed ${summary.warmed_accounts}/${summary.total_accounts}. Failed: ${summary.failed_account_ids.length}`,
+          `Warmed ${summary.warmed_accounts}/${summary.total_accounts}. Failed: ${summary.failed_account_ids.length}${describeDetails(summary)}`,
           true
         );
       }
@@ -987,24 +1014,69 @@ function App() {
     }
   };
 
+  const refreshProviderUsage = providerState.refreshUsage;
   const handleProviderTimedWarmup = useCallback(
-    (provider: ExternalProvider, summary: WarmupSummary | null) => {
-      const label = provider === "antigravity" ? "Antigravity" : "Claude";
+    (provider: ExternalProvider, summary: ProviderWarmupSummary | null) => {
+      if (summary?.warmed_accounts && activeExternalProvider === provider) {
+        void refreshProviderUsage();
+      }
       if (!summary) {
-        showWarmupToast(`Timed ${label} warm-up failed`, true);
+        showWarmupToast("Timed Claude warm-up failed", true);
       } else if (summary.total_accounts > 0) {
         const failed = summary.failed_account_ids.length;
         showWarmupToast(
-          `Timed ${label} warm-up: ${summary.warmed_accounts} ok${failed ? `, ${failed} failed` : ""}`,
-          failed > 0
+          `Timed Claude warm-up: ${summary.warmed_accounts} ok${failed ? `, ${failed} failed` : ""}${describeDetails(summary)}`,
+          failed > 0 || summary.unconfirmed_accounts > 0
         );
       }
     },
-    [showWarmupToast]
+    [activeExternalProvider, refreshProviderUsage, showWarmupToast]
   );
+  const changeClaudeAuto = (next: { enabledAll?: boolean; accountIds?: string[] }) =>
+    claudeAuto
+      .change(next)
+      .catch((err) =>
+        showWarmupToast(`Could not change auto warm-up: ${formatWarmupError(err)}`, true)
+      );
+  const refreshProviderAccount = providerState.refreshSingleUsage;
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      const stop = await listen<ProviderAutoWarmupFinishedPayload>(
+        PROVIDER_AUTO_WARMUP_FINISHED_EVENT,
+        ({ payload }) => {
+          const name = readProviderMaskedIds().has(payload.accountId)
+            ? "a hidden account"
+            : payload.accountName;
+          if (payload.error) {
+            showWarmupToast(
+              `Auto warm-up failed for ${name}: ${payload.error}`,
+              true
+            );
+            return;
+          }
+          const isUnconfirmed = payload.outcome === "unconfirmed";
+          showWarmupToast(
+            `Auto 5h warm-up sent for ${name}${isUnconfirmed ? ", without a confirmed window" : ""}`,
+            isUnconfirmed
+          );
+          if (activeExternalProvider === payload.provider) {
+            void refreshProviderAccount(payload.accountId).catch(() => {});
+          }
+        }
+      );
+      if (disposed) stop();
+      else unlisten = stop;
+    })().catch((err) => console.error("Failed to listen for Claude auto warm-ups:", err));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [activeExternalProvider, refreshProviderAccount, showWarmupToast]);
   const claudeTimer = useProviderTimedWarmup("claude", handleProviderTimedWarmup);
-  const antigravityTimer = useProviderTimedWarmup("antigravity", handleProviderTimedWarmup);
-  const providerTimers = { claude: claudeTimer, antigravity: antigravityTimer };
 
   const handleWarmupAll = async () => {
     try {
@@ -1616,8 +1688,9 @@ function App() {
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100 tracking-tight">
-                    Codex Switcher
+                    {activeProvider === "claude" ? "Claude Switcher" : "Codex Switcher"}
                   </h1>
+                  {activeExternalProvider && <BetaBadge />}
                   {activeProvider === "codex" && processInfo && (
                     <div className="inline-flex items-center gap-1">
                       <span
@@ -1662,7 +1735,7 @@ function App() {
                     </button>
                   )}
                   {activeExternalProvider && providerState.processInfo && (() => {
-                    const appLabel = activeExternalProvider === "antigravity" ? "Antigravity" : "Claude";
+                    const appLabel = "Claude";
                     const pRunning = providerState.processInfo.count > 0;
                     return (
                       <>
@@ -1696,7 +1769,7 @@ function App() {
                             </button>
                           )}
                         </div>
-                        {isTauriRuntime() && !pRunning && (
+                        {isTauriRuntime() && !isLinux && !pRunning && (
                           <button
                             onClick={async () => {
                               setProviderOpeningApp(true);
@@ -1786,12 +1859,9 @@ function App() {
                   <>
                     <button
                       onClick={() => {
-                        setProviderMaskedIds((prev) => {
-                          const shouldMask = !providerState.accounts.every((a) => prev.has(a.id));
-                          return shouldMask
-                            ? new Set(providerState.accounts.map((a) => a.id))
-                            : new Set();
-                        });
+                        setProviderMaskedIds((prev) =>
+                          toggleAllMasks(prev, providerState.accounts.map((a) => a.id))
+                        );
                       }}
                       className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
                       title={pAllMasked ? "Show all account names and emails" : "Hide all account names and emails"}
@@ -1811,7 +1881,7 @@ function App() {
                       onClick={async () => {
                         setProviderRefreshing(true);
                         try {
-                          await providerState.refreshUsage();
+                          if (!(await providerState.refreshUsage())) return;
                           setRefreshSuccess(true);
                           setTimeout(() => setRefreshSuccess(false), 2000);
                         } finally {
@@ -1878,10 +1948,10 @@ function App() {
           {/* Provider Switcher Tabs */}
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
             <div className="flex items-center gap-1.5">
-            {(
+            {/* The browser version only serves Codex */}
+            {isTauriRuntime() && (
               [
                 { id: "codex", label: "Codex" },
-                { id: "antigravity", label: "Antigravity" },
                 { id: "claude", label: "Claude" },
               ] as const
             ).map((tab) => {
@@ -1909,18 +1979,24 @@ function App() {
                   warmingAll={providerWarmingAll}
                   warmupDisabled={providerState.accounts.length === 0}
                   onWarmupAll={() => void handleProviderWarmupAll()}
-                  autoLabel="Auto: off"
-                  autoEnabled={false}
-                  autoDisabled
-                  autoTitle="Auto warm-up is not available for this provider yet"
-                  onToggleAuto={() => {}}
-                  timerEnabled={providerTimers[activeExternalProvider].enabled}
-                  timerRunning={providerTimers[activeExternalProvider].running}
-                  timerTimes={providerTimers[activeExternalProvider].times}
-                  onTimerEnabledChange={providerTimers[activeExternalProvider].setEnabled}
-                  onTimerTimesChange={providerTimers[activeExternalProvider].setTimes}
+                  autoLabel={
+                    claudeAuto.config?.enabled_all || claudeAuto.config?.account_ids.length
+                      ? "Auto: on"
+                      : "Auto: off"
+                  }
+                  autoEnabled={!!claudeAuto.config?.enabled_all}
+                  autoDisabled={!claudeAuto.config || providerState.accounts.length === 0}
+                  autoTitle="Warm up every account when a new limit window opens"
+                  onToggleAuto={() =>
+                    void changeClaudeAuto({ enabledAll: !claudeAuto.config?.enabled_all })
+                  }
+                  timerEnabled={claudeTimer.enabled}
+                  timerRunning={claudeTimer.running}
+                  timerTimes={claudeTimer.times}
+                  onTimerEnabledChange={claudeTimer.setEnabled}
+                  onTimerTimesChange={claudeTimer.setTimes}
                 />
-              ) : (
+              ) : activeProvider === "codex" && (
                 <WarmupActions
                   key="codex"
                   warmingAll={isWarmingAll}
@@ -2051,9 +2127,25 @@ function App() {
             onDeleteAccount={providerState.deleteAccount}
             onRenameAccount={providerState.renameAccount}
             onWarmupAccount={providerState.warmupAccount}
+            autoWarmup={
+              claudeAuto.config
+                ? {
+                    isAllEnabled: claudeAuto.config.enabled_all,
+                    accountIds: claudeAuto.config.account_ids,
+                    onToggle: (id) => {
+                      const ids = claudeAuto.config?.account_ids ?? [];
+                      void changeClaudeAuto({
+                        accountIds: ids.includes(id)
+                          ? ids.filter((other) => other !== id)
+                          : [...ids, id],
+                      });
+                    },
+                  }
+                : undefined
+            }
             showToast={showWarmupToast}
           />
-        ) : (
+        ) : activeProvider === "codex" && (
         <>
         {autoSwitchEnabled && (
           <section aria-label="Automatic account switching" className="mb-4 rounded-xl border border-gray-200 bg-white p-4 text-sm dark:border-gray-700 dark:bg-gray-900">

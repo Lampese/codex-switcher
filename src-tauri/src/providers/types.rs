@@ -1,4 +1,4 @@
-//! Core types for multi-provider account switching (Antigravity & Claude)
+//! Core types for account switching of providers besides Codex
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -7,21 +7,18 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    Antigravity,
     Claude,
 }
 
 impl ProviderKind {
     pub fn display_name(&self) -> &'static str {
         match self {
-            ProviderKind::Antigravity => "Antigravity",
             ProviderKind::Claude => "Claude",
         }
     }
 
     pub fn store_filename(&self) -> &'static str {
         match self {
-            ProviderKind::Antigravity => "antigravity_accounts.json",
             ProviderKind::Claude => "claude_accounts.json",
         }
     }
@@ -32,6 +29,9 @@ pub struct ProviderAccountsStore {
     pub version: u32,
     pub accounts: Vec<ProviderStoredAccount>,
     pub active_account_id: Option<String>,
+    /// Accounts the user removed. They are not picked up again on their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed: Vec<String>,
 }
 
 impl Default for ProviderAccountsStore {
@@ -40,6 +40,7 @@ impl Default for ProviderAccountsStore {
             version: 1,
             accounts: Vec::new(),
             active_account_id: None,
+            dismissed: Vec::new(),
         }
     }
 }
@@ -47,26 +48,32 @@ impl Default for ProviderAccountsStore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProviderCredentials {
-    Antigravity {
-        /// Full JSON object from Keychain (`gemini`/`antigravity`) or `~/.gemini/jetski-standalone-oauth-token`
-        payload: serde_json::Value,
-    },
     Claude {
-        /// Optional `claudeAiOauth` object from `~/.claude/.credentials.json` or Keychain `Claude Code-credentials`
+        /// Claude Code's credential entries of this account (`claudeAiOauth` and related keys)
         #[serde(default)]
-        claude_ai_oauth: Option<serde_json::Value>,
-        /// Optional `oauthAccount` object from `~/.claude.json`
+        terminal: Option<serde_json::Map<String, serde_json::Value>>,
+        /// `oauthAccount` object from `~/.claude.json`
         #[serde(default)]
         oauth_account: Option<serde_json::Value>,
-        /// Optional Claude Desktop account UUID (`lastKnownAccountUuid` from `config.json`)
+        /// Newer terminal sign-ins found under this account's name, the newest
+        /// last, of which Claude did not say yet whose they are. Until then
+        /// nothing is signed in with them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unconfirmed: Vec<crate::providers::claude::SignIn>,
+        /// Whether `terminal` has to be renewed before Claude Code is signed in
+        /// with it, because Claude refused it or a newer one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_unproven: bool,
+        /// Whether Claude Desktop was signed in with this account. Its sign-in is
+        /// kept in `~/.codex-switcher/claude_desktop_profiles/<id>/`.
         #[serde(default)]
-        desktop_account_uuid: Option<String>,
-        /// Optional snapshot of Claude Desktop `config.json` auth fields (`oauth:tokenCache`, `bootSideSessions`, etc.)
-        #[serde(default)]
-        desktop_config_fields: Option<serde_json::Value>,
-        /// Whether a Claude Desktop `Cookies` snapshot is stored under `~/.codex-switcher/claude_desktop_profiles/<id>/`
-        #[serde(default)]
-        has_desktop_cookies: bool,
+        desktop: bool,
+        account_uuid: String,
+        organization_uuid: String,
+        /// Hashes of refresh tokens this app used up. Claude Code may still hold
+        /// one of them; it must not replace the newer sign-in saved here.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spent_refresh_tokens: Vec<String>,
     },
 }
 
@@ -122,6 +129,38 @@ pub struct ProviderAccountInfo {
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
+    /// Claude keeps one sign-in for its desktop app and one for the terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<SignInState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<SignInState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInState {
+    Active,
+    /// Saved and ready to switch to.
+    Saved,
+    /// Known, but it has to be signed in once more before it can be switched to.
+    Missing,
+    /// Claude's sign-in could not be read, so this is not known right now.
+    Unknown,
+}
+
+/// What a warm-up did to the account's session window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmupOutcome {
+    /// The window was closed before and is open now.
+    Started,
+    AlreadyOpen,
+    /// The window is open; whether this warm-up opened it is not known.
+    Open,
+    /// The message was accepted, but nothing says that a window is open.
+    Unconfirmed,
+    /// Nothing was sent: the week is used up.
+    WeeklyLimit,
 }
 
 impl ProviderAccountInfo {
@@ -135,6 +174,8 @@ impl ProviderAccountInfo {
             is_active: active_id == Some(&account.id),
             created_at: account.created_at,
             last_used_at: account.last_used_at,
+            desktop: None,
+            terminal: None,
         }
     }
 }

@@ -33,6 +33,7 @@
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
 - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
 - **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS and Windows chats interrupted by account switching
+- **Claude Accounts (Beta)** – Switch, monitor and warm up Claude accounts in a tab of their own, see [Claude Accounts](#claude-accounts-beta)
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
 
 ## Installation
@@ -130,6 +131,27 @@ Codex Switcher shows two kinds of account usage information:
 
 The tray popup also includes compact active-account stats for today and
 the last 7 days, while keeping the normal rate-limit refresh flow separate.
+
+## Claude Accounts (Beta)
+
+The **Claude** tab manages the accounts of Claude Desktop (macOS and Windows) and
+of Claude Code in the terminal. It is new, so please report what does not work.
+
+- **Adding accounts** – an account that is signed in to Claude Desktop or Claude
+  Code on this computer shows up on its own. To add another one, sign in to it
+  there once. A Claude Code credentials file can be imported too. Its sign-in is
+  renewed right away, so the file may stop working and another computer that uses
+  it may have to sign in again. Keep the file as safe as a password.
+- **Switching** – changes the sign-in of Claude Desktop, of Claude Code, or of
+  both, depending on what is saved for the account. Claude Desktop has to be
+  closed only when its own sign-in changes, and the main window offers to close
+  and reopen it. Running Claude Code sessions are not closed.
+- **Quota** – the 5-hour and weekly limits are read about every five minutes while
+  the tab is open, and when a 5-hour window resets.
+- **Warm-up** – by hand, automatically after each 5-hour window, or at set times.
+  It sends one short message with the account's own sign-in, which counts towards
+  its limits. Nothing is sent when the latest reading shows an open window or a
+  used-up week.
 
 ## Safe Account Switching
 

@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AccountInfo,
   AccountUsageStats,
   DockDisplayMode,
   ExternalProvider,
   ProviderAccountInfo,
-  ProviderTab,
   UsageInfo,
 } from "./types";
+import { BetaBadge } from "./components/BetaBadge";
+import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
+import { readProviderMaskedIds } from "./lib/providerMasks";
+import { describeSides, describeSwitchTargets } from "./lib/providerSides";
 import {
   applyTheme,
   syncThemeFromStorage,
@@ -133,7 +136,7 @@ function retainUsageForAccounts<T extends { id: string }>(
 }
 
 function TrayMenu() {
-  const [activeTab, setActiveTab] = useState<ProviderTab>("codex");
+  const [activeTab, setActiveTab] = useState<"codex" | ExternalProvider>("codex");
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [providerAccounts, setProviderAccounts] = useState<ProviderAccountInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -145,6 +148,12 @@ function TrayMenu() {
   const [refreshing, setRefreshing] = useState(false);
   const [autoWarmupAllEnabled, setAutoWarmupAllEnabled] = useState(readAutoWarmupAllEnabled);
   const [dockDisplayMode, setDockDisplayMode] = useState<DockDisplayMode | null>(null);
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const providerRequestRef = useRef(0);
+  const [maskedIds, setMaskedIds] = useState(readProviderMaskedIds);
+  const claudeAuto = useClaudeAutoWarmup(activeTab === "claude");
 
   const loadUsage = useCallback(async (list: AccountInfo[]) => {
     await Promise.all(
@@ -282,28 +291,41 @@ function TrayMenu() {
     } catch (err) {
       setError(formatError(err));
     } finally {
-      setLoading(false);
+      if (activeTabRef.current === "codex") setLoading(false);
     }
   }, [loadActiveStats, loadDockDisplayMode, loadUsage]);
 
+  /** Returns null when the tab changed or a newer list was asked for meanwhile. */
+  const fetchProviderAccounts = useCallback(async (provider: ExternalProvider) => {
+    const request = ++providerRequestRef.current;
+    const isCurrent = () =>
+      request === providerRequestRef.current && activeTabRef.current === provider;
+    try {
+      const list = await invokeBackend<ProviderAccountInfo[]>("provider_list_accounts", {
+        provider,
+      });
+      if (!isCurrent()) return null;
+      setMaskedIds(readProviderMaskedIds());
+      setProviderAccounts(list);
+      setProviderUsageById((prev) => retainUsageForAccounts(prev, list));
+      setError(null);
+      return list;
+    } catch (err) {
+      if (isCurrent()) setError(formatError(err));
+      return null;
+    }
+  }, []);
+
   const loadProvider = useCallback(
     async (provider: ExternalProvider) => {
-      try {
-        setLoading(true);
-        const list = await invokeBackend<ProviderAccountInfo[]>("provider_list_accounts", {
-          provider,
-        });
-        setProviderAccounts(list);
-        setProviderUsageById((prev) => retainUsageForAccounts(prev, list));
-        setError(null);
-        void loadProviderUsage(provider, list);
-      } catch (err) {
-        setError(formatError(err));
-      } finally {
-        setLoading(false);
-      }
+      // A switch can end after another tab was opened
+      if (activeTabRef.current !== provider) return;
+      setLoading(true);
+      const list = await fetchProviderAccounts(provider);
+      if (list) void loadProviderUsage(provider, list);
+      if (activeTabRef.current === provider) setLoading(false);
     },
-    [loadProviderUsage]
+    [fetchProviderAccounts, loadProviderUsage]
   );
 
   const load = useCallback(async () => {
@@ -328,20 +350,15 @@ function TrayMenu() {
         setError(null);
         await Promise.all([loadUsage(list), loadActiveStats(list)]);
       } else {
-        const list = await invokeBackend<ProviderAccountInfo[]>("provider_list_accounts", {
-          provider: activeTab,
-        });
-        setProviderAccounts(list);
-        setProviderUsageById((prev) => retainUsageForAccounts(prev, list));
-        setError(null);
-        await loadProviderUsage(activeTab, list);
+        const list = await fetchProviderAccounts(activeTab);
+        if (list) await loadProviderUsage(activeTab, list);
       }
     } catch (err) {
       setError(formatError(err));
     } finally {
       setRefreshing(false);
     }
-  }, [activeTab, loadActiveStats, loadProviderUsage, loadUsage]);
+  }, [activeTab, fetchProviderAccounts, loadActiveStats, loadProviderUsage, loadUsage]);
 
   const handleAutoWarmupToggle = useCallback(async () => {
     const next = !autoWarmupAllEnabled;
@@ -380,39 +397,43 @@ function TrayMenu() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlistenRefresh: (() => void) | undefined;
-    let unlistenChanged: (() => void) | undefined;
-    let unlistenTheme: (() => void) | undefined;
-    let unlistenAutoWarmup: (() => void) | undefined;
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
 
     void (async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      unlistenRefresh = await listen(TRAY_REFRESH_EVENT, () => {
-        syncThemeFromStorage();
-        setAutoWarmupAllEnabled(readAutoWarmupAllEnabled());
-        void load();
-      });
-      unlistenChanged = await listen(ACCOUNTS_CHANGED_EVENT, () => void load());
-      unlistenTheme = await listen<ThemeMode>(THEME_CHANGED_EVENT, ({ payload }) => {
-        if (payload === "light" || payload === "dark") {
-          applyTheme(payload);
-        }
-      });
-      unlistenAutoWarmup = await listen<boolean>(
-        AUTO_WARMUP_ALL_CHANGED_EVENT,
-        ({ payload }) => {
+      // The tab can change while a listener is still being set up
+      const keep = (unlisten: () => void) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      };
+      keep(
+        await listen(TRAY_REFRESH_EVENT, () => {
+          syncThemeFromStorage();
+          setAutoWarmupAllEnabled(readAutoWarmupAllEnabled());
+          void load();
+        })
+      );
+      keep(await listen(ACCOUNTS_CHANGED_EVENT, () => void load()));
+      keep(
+        await listen<ThemeMode>(THEME_CHANGED_EVENT, ({ payload }) => {
+          if (payload === "light" || payload === "dark") {
+            applyTheme(payload);
+          }
+        })
+      );
+      keep(
+        await listen<boolean>(AUTO_WARMUP_ALL_CHANGED_EVENT, ({ payload }) => {
           if (typeof payload === "boolean") {
             setAutoWarmupAllEnabled(payload);
           }
-        }
+        })
       );
     })();
 
     return () => {
-      unlistenRefresh?.();
-      unlistenChanged?.();
-      unlistenTheme?.();
-      unlistenAutoWarmup?.();
+      disposed = true;
+      unlisteners.forEach((unlisten) => unlisten());
     };
   }, [load]);
 
@@ -454,11 +475,15 @@ function TrayMenu() {
       try {
         setSwitchingId(account.id);
         setError(null);
-        await invokeBackend("provider_switch_account", {
+        const note = await invokeBackend<string | null>("provider_switch_account", {
           provider,
           accountId: account.id,
         });
         await loadProvider(provider);
+        if (note) {
+          setError(note);
+          return;
+        }
         void invokeBackend("hide_tray_window");
       } catch (err) {
         const message = formatError(err);
@@ -518,7 +543,10 @@ function TrayMenu() {
         <div className="flex h-6 w-6 items-center justify-center rounded-md bg-black text-xs font-bold text-white">
           C
         </div>
-        <span className="text-sm font-semibold">Codex Switcher</span>
+        <span className="text-sm font-semibold">
+          {activeTab === "claude" ? "Claude Switcher" : "Codex Switcher"}
+        </span>
+        {activeTab !== "codex" && <BetaBadge />}
         {activeTab === "codex" && (
           <button
             onClick={() => void handleAutoWarmupToggle()}
@@ -537,11 +565,33 @@ function TrayMenu() {
             Auto: {autoWarmupAllEnabled ? "on" : "off"}
           </button>
         )}
+        {activeTab === "claude" && claudeAuto.config && (
+          <button
+            onClick={() =>
+              void claudeAuto
+                .change({ enabledAll: !claudeAuto.config?.enabled_all })
+                .catch((err) => setError(formatError(err)))
+            }
+            disabled={providerAccounts.length === 0}
+            title={
+              claudeAuto.config.enabled_all
+                ? "Disable auto warm-up for all accounts"
+                : "Enable auto warm-up for all accounts"
+            }
+            className={`ml-auto rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+              claudeAuto.config.enabled_all
+                ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:text-emerald-300 dark:hover:bg-emerald-900/30"
+                : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
+            }`}
+          >
+            Auto: {claudeAuto.config.enabled_all ? "on" : "off"}
+          </button>
+        )}
         <button
           onClick={() => void handleRefresh()}
           disabled={refreshing}
           title="Refresh usage"
-          className={`${activeTab !== "codex" ? "ml-auto" : ""} flex h-6 w-6 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100`}
+          className={`${activeTab === "codex" || (activeTab === "claude" && claudeAuto.config) ? "" : "ml-auto"} flex h-6 w-6 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100`}
         >
           <span className={`text-base leading-none ${refreshing ? "inline-block animate-spin" : ""}`}>
             ↻
@@ -549,12 +599,11 @@ function TrayMenu() {
         </button>
       </div>
 
-      {/* 3-Tab Provider Bar */}
+      {/* Provider tabs */}
       <div className="flex items-center gap-1 border-b border-gray-100 px-2 py-1.5 dark:border-gray-800">
         {(
           [
             { id: "codex", label: "Codex" },
-            { id: "antigravity", label: "Antigravity" },
             { id: "claude", label: "Claude" },
           ] as const
         ).map((tab) => {
@@ -564,7 +613,10 @@ function TrayMenu() {
               key={tab.id}
               type="button"
               onClick={() => {
+                if (selected) return;
                 setError(null);
+                // The other provider's accounts must not show under this tab
+                setProviderAccounts([]);
                 setActiveTab(tab.id);
               }}
               className={`flex-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
@@ -691,15 +743,17 @@ function TrayMenu() {
           )
         ) : providerAccounts.length === 0 ? (
           <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
-            No {activeTab === "antigravity" ? "Antigravity" : "Claude"} accounts saved
+            No Claude accounts saved
           </div>
         ) : (
           providerAccounts.map((account) => {
+            const masked = maskedIds.has(account.id) ? "blur-sm select-none" : "";
+            const sides = describeSides(account);
+            const switchTargets = describeSwitchTargets(account);
             const plan = formatPlan(account.plan_type);
             const usage = providerUsageById[account.id];
-            const primaryLabel = activeTab === "antigravity" ? "Gemini" : "Session";
-            const secondaryLabel =
-              activeTab === "antigravity" ? "Claude & GPT" : "Weekly";
+            const primaryLabel = "Session";
+            const secondaryLabel = "Weekly";
             const windows =
               usage && !usage.error
                 ? usage.windows && usage.windows.length > 0
@@ -759,7 +813,7 @@ function TrayMenu() {
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5">
                     <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                      {account.name}
+                      <span className={masked}>{account.name}</span>
                     </span>
                     {plan && (
                       <span className="shrink-0 rounded bg-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-gray-700 dark:bg-gray-700 dark:text-gray-200">
@@ -769,11 +823,21 @@ function TrayMenu() {
                   </span>
                   {windows.length > 0 ? (
                     renderWindowBars(windows)
+                  ) : usage?.error ? (
+                    <span className="block truncate text-xs text-red-500 dark:text-red-400">
+                      Usage unavailable
+                    </span>
                   ) : account.email ? (
                     <span className="block truncate text-xs text-gray-500 dark:text-gray-400">
-                      {account.email}
+                      <span className={masked}>{account.email}</span>
                     </span>
                   ) : null}
+                  {sides && (
+                    <span className="mt-1 block text-[11px] text-gray-500 dark:text-gray-400">
+                      {sides}
+                      {switchTargets && ` (click to switch ${switchTargets})`}
+                    </span>
+                  )}
                 </span>
                 {switchingId === account.id && (
                   <span className="shrink-0 text-xs text-gray-400">...</span>

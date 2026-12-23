@@ -1,6 +1,5 @@
-//! Multi-provider switching support for Antigravity and Claude
+//! Accounts of providers besides Codex
 
-pub mod antigravity;
 pub mod claude;
 pub mod storage;
 pub mod types;

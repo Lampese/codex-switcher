@@ -5,10 +5,15 @@ import type {
   ProviderAccountInfo,
   ProviderAccountWithUsage,
   ProviderProcessInfo,
+  ProviderWarmupSummary,
   UsageInfo,
-  WarmupSummary,
+  WarmupOutcome,
 } from "../types";
 import { invokeBackend } from "../lib/platform";
+import { createUsageReader, keepValidUsage } from "../lib/usageSchedule";
+
+/** While the tab is open: how often to look for new accounts and for quotas that are due. */
+const DISCOVERY_INTERVAL_MS = 30_000;
 
 export function useProviderAccounts(provider: ExternalProvider | null) {
   const [accounts, setAccounts] = useState<ProviderAccountWithUsage[]>([]);
@@ -16,6 +21,16 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
   const [error, setError] = useState<string | null>(null);
   const [processInfo, setProcessInfo] = useState<ProviderProcessInfo | null>(null);
   const accountsRef = useRef<ProviderAccountWithUsage[]>([]);
+  // An answer counts only while its provider is shown and no newer one was asked for.
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
+  const listRequestRef = useRef(0);
+  const processRequestRef = useRef(0);
+  const [claudeUsage] = useState(() =>
+    createUsageReader((accountId) =>
+      invokeBackend<UsageInfo>("provider_get_usage", { provider: "claude", accountId })
+    )
+  );
 
   useEffect(() => {
     accountsRef.current = accounts;
@@ -40,62 +55,54 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
     []
   );
 
-  const loadAccounts = useCallback(
-    async (preserveUsage = false) => {
-      if (!provider) return [];
-      try {
-        setLoading(true);
-        setError(null);
-        const list = await invokeBackend<ProviderAccountInfo[]>(
-          "provider_list_accounts",
-          { provider }
-        );
-        if (preserveUsage) {
-          setAccounts((prev) => {
-            const map = new Map(
-              prev.map((a) => [a.id, { usage: a.usage, usageLoading: a.usageLoading }])
-            );
-            return list.map((a) => ({
-              ...a,
-              usage: map.get(a.id)?.usage,
-              usageLoading: map.get(a.id)?.usageLoading,
-            }));
-          });
-        } else {
-          setAccounts(list.map((a) => ({ ...a, usageLoading: false })));
-        }
-        return list;
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-        return [];
-      } finally {
-        setLoading(false);
-      }
-    },
-    [provider]
+  const readUsage = useCallback(
+    (accountId: string, isFresh: boolean) =>
+      provider === "claude"
+        ? claudeUsage.read(accountId, isFresh)
+        : invokeBackend<UsageInfo>("provider_get_usage", { provider, accountId }),
+    [claudeUsage, provider]
   );
 
-  const syncAccountsSilently = useCallback(async () => {
-    if (!provider) return;
-    try {
-      const list = await invokeBackend<ProviderAccountInfo[]>(
-        "provider_list_accounts",
-        { provider }
-      );
+  const fetchAccounts = useCallback(async () => {
+    if (!provider) return [];
+    // A call left over from another tab must not outdate this tab's requests.
+    const request =
+      providerRef.current === provider ? ++listRequestRef.current : null;
+    const list = await invokeBackend<ProviderAccountInfo[]>("provider_list_accounts", {
+      provider,
+    });
+    if (request === listRequestRef.current && providerRef.current === provider) {
       setAccounts((prev) => {
-        const map = new Map(
-          prev.map((a) => [a.id, { usage: a.usage, usageLoading: a.usageLoading }])
-        );
+        const known = new Map(prev.map((a) => [a.id, a]));
         return list.map((a) => ({
           ...a,
-          usage: map.get(a.id)?.usage,
-          usageLoading: map.get(a.id)?.usageLoading,
+          usage: known.get(a.id)?.usage,
+          usageLoading: known.get(a.id)?.usageLoading,
         }));
       });
-    } catch {
-      // Best-effort active checksum sync during refresh
     }
+    return list;
   }, [provider]);
+
+  const loadAccounts = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError(null);
+      return await fetchAccounts();
+    } catch (err) {
+      if (providerRef.current === provider) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      return [];
+    } finally {
+      if (providerRef.current === provider) setLoading(false);
+    }
+  }, [fetchAccounts, provider]);
+
+  const syncAccountsSilently = useCallback(async () => {
+    // Best effort: the accounts shown stay as they are
+    await fetchAccounts().catch(() => {});
+  }, [fetchAccounts]);
 
   const refreshSingleUsage = useCallback(
     async (accountId: string) => {
@@ -104,10 +111,7 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
         prev.map((a) => (a.id === accountId ? { ...a, usageLoading: true } : a))
       );
       try {
-        const usage = await invokeBackend<UsageInfo>("provider_get_usage", {
-          provider,
-          accountId,
-        });
+        const usage = await readUsage(accountId, true);
         setAccounts((prev) =>
           prev.map((a) =>
             a.id === accountId
@@ -139,39 +143,43 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
         throw err;
       }
     },
-    [buildUsageError, provider, syncAccountsSilently]
+    [buildUsageError, provider, readUsage, syncAccountsSilently]
   );
 
+  /** Returns whether every account's quota could be read. */
   const refreshUsage = useCallback(
-    async (list?: ProviderAccountInfo[] | ProviderAccountWithUsage[]) => {
-      if (!provider) return;
+    async (
+      list?: ProviderAccountInfo[] | ProviderAccountWithUsage[],
+      isAutomatic = false
+    ) => {
+      if (!provider) return false;
       const targets = list ?? accountsRef.current;
-      if (targets.length === 0) return;
+      if (targets.length === 0) return false;
 
+      const shown = (before: UsageInfo | undefined, after: UsageInfo) =>
+        isAutomatic ? keepValidUsage(before, after, Date.now()) : after;
       const targetIds = new Set(targets.map((a) => a.id));
       setAccounts((prev) =>
         prev.map((a) => (targetIds.has(a.id) ? { ...a, usageLoading: true } : a))
       );
 
-      await Promise.allSettled(
+      const results = await Promise.all(
         targets.map(async (account) => {
           try {
-            const usage = await invokeBackend<UsageInfo>("provider_get_usage", {
-              provider,
-              accountId: account.id,
-            });
+            const usage = await readUsage(account.id, !isAutomatic);
             setAccounts((prev) =>
               prev.map((a) =>
                 a.id === account.id
                   ? {
                       ...a,
                       plan_type: usage.plan_type ?? a.plan_type,
-                      usage,
+                      usage: shown(a.usage, usage),
                       usageLoading: false,
                     }
                   : a
               )
             );
+            return !usage.error;
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             setAccounts((prev) =>
@@ -179,28 +187,37 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
                 a.id === account.id
                   ? {
                       ...a,
-                      usage: buildUsageError(account.id, message, a.plan_type ?? null),
+                      usage: shown(
+                        a.usage,
+                        buildUsageError(account.id, message, a.plan_type ?? null)
+                      ),
                       usageLoading: false,
                     }
                   : a
               )
             );
+            return false;
           }
         })
       );
-      await syncAccountsSilently();
+      if (providerRef.current === provider) await syncAccountsSilently();
+      return results.every(Boolean);
     },
-    [buildUsageError, provider, syncAccountsSilently]
+    [buildUsageError, provider, readUsage, syncAccountsSilently]
   );
 
   const checkProcesses = useCallback(async () => {
     if (!provider) return null;
+    const request =
+      providerRef.current === provider ? ++processRequestRef.current : null;
     try {
       const info = await invokeBackend<ProviderProcessInfo>(
         "provider_check_processes",
         { provider }
       );
-      setProcessInfo(info);
+      if (request === processRequestRef.current && providerRef.current === provider) {
+        setProcessInfo(info);
+      }
       return info;
     } catch (err) {
       console.error(`Failed to check ${provider} processes:`, err);
@@ -232,13 +249,13 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
   }, [checkProcesses, provider]);
 
   const importCurrent = useCallback(
-    async (name: string) => {
+    async (name: string, isDesktopExpected = false) => {
       if (!provider) throw new Error("No provider selected");
       const created = await invokeBackend<ProviderAccountInfo>(
         "provider_import_current",
-        { provider, name }
+        { provider, name, isDesktopExpected }
       );
-      await loadAccounts(true);
+      await loadAccounts();
       void refreshSingleUsage(created.id).catch(() => {});
       return created;
     },
@@ -252,18 +269,23 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
         "provider_import_file",
         { provider, path, name }
       );
-      await loadAccounts(true);
+      await loadAccounts();
       void refreshSingleUsage(created.id).catch(() => {});
       return created;
     },
     [loadAccounts, provider, refreshSingleUsage]
   );
 
+  /** Returns what did not switch, if anything. */
   const switchAccount = useCallback(
     async (accountId: string) => {
-      if (!provider) return;
-      await invokeBackend("provider_switch_account", { provider, accountId });
-      await loadAccounts(true);
+      if (!provider) return null;
+      const note = await invokeBackend<string | null>("provider_switch_account", {
+        provider,
+        accountId,
+      });
+      await loadAccounts();
+      return note;
     },
     [loadAccounts, provider]
   );
@@ -271,14 +293,14 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
   const clearAuth = useCallback(async () => {
     if (!provider) throw new Error("No provider selected");
     await invokeBackend("provider_clear_auth", { provider });
-    await loadAccounts(true);
+    await loadAccounts();
   }, [loadAccounts, provider]);
 
   const deleteAccount = useCallback(
     async (accountId: string) => {
       if (!provider) return;
       await invokeBackend("provider_delete_account", { provider, accountId });
-      await loadAccounts(true);
+      await loadAccounts();
     },
     [loadAccounts, provider]
   );
@@ -291,25 +313,35 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
         accountId,
         newName,
       });
-      await loadAccounts(true);
+      await loadAccounts();
     },
     [loadAccounts, provider]
   );
 
   const warmupAccount = useCallback(
     async (accountId: string) => {
-      if (!provider) return;
-      await invokeBackend("provider_warmup_account", { provider, accountId });
+      if (!provider) throw new Error("No provider selected");
+      const outcome = await invokeBackend<WarmupOutcome>("provider_warmup_account", {
+        provider,
+        accountId,
+      });
       await refreshSingleUsage(accountId).catch(() => {});
+      return outcome;
     },
     [provider, refreshSingleUsage]
   );
 
   const warmupAllAccounts = useCallback(async () => {
     if (!provider) {
-      return { total_accounts: 0, warmed_accounts: 0, failed_account_ids: [] };
+      return {
+        total_accounts: 0,
+        warmed_accounts: 0,
+        failed_account_ids: [],
+        unconfirmed_accounts: 0,
+        skipped_accounts: 0,
+      };
     }
-    const summary = await invokeBackend<WarmupSummary>("provider_warmup_all_accounts", {
+    const summary = await invokeBackend<ProviderWarmupSummary>("provider_warmup_all_accounts", {
       provider,
     });
     if (summary.warmed_accounts > 0) {
@@ -329,17 +361,38 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
 
     setAccounts([]);
     setProcessInfo(null);
+    // A list that arrives after the tab was left starts no quota reads
+    let isLeft = false;
     void loadAccounts().then((list) => {
-      if (list.length > 0) {
-        void refreshUsage(list);
-      }
+      if (isLeft) return;
+      const known = new Map(
+        provider === "claude" ? list.map((a) => [a.id, claudeUsage.last(a.id)]) : []
+      );
+      setAccounts((prev) => prev.map((a) => ({ ...a, usage: a.usage ?? known.get(a.id) })));
+      const due = list.filter((a) => !known.get(a.id) || claudeUsage.isDue(a.id));
+      if (due.length > 0) void refreshUsage(due, true);
     });
     void checkProcesses();
     const procInterval = setInterval(() => {
       void checkProcesses();
     }, 5000);
-    return () => clearInterval(procInterval);
-  }, [checkProcesses, loadAccounts, provider, refreshUsage]);
+    const discoveryInterval =
+      provider === "claude"
+        ? setInterval(() => {
+            void fetchAccounts()
+              .then((list) => {
+                if (isLeft) return;
+                return refreshUsage(list.filter((a) => claudeUsage.isDue(a.id)), true);
+              })
+              .catch(() => {});
+          }, DISCOVERY_INTERVAL_MS)
+        : undefined;
+    return () => {
+      isLeft = true;
+      clearInterval(procInterval);
+      clearInterval(discoveryInterval);
+    };
+  }, [checkProcesses, claudeUsage, fetchAccounts, loadAccounts, provider, refreshUsage]);
 
   return {
     accounts,
