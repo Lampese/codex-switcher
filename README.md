@@ -146,6 +146,14 @@ of Claude Code in the terminal. It is new, so please report what does not work.
   both, depending on what is saved for the account. Claude Desktop has to be
   closed only when its own sign-in changes, and the main window offers to close
   and reopen it. Running Claude Code sessions are not closed.
+- **Claude Code chats** – Claude Desktop keeps the chat list of its Code tab per
+  account. Switching Claude Desktop copies it to the account you switch to, so you
+  can go on with the same chats. Titles, project paths and the conversations on
+  this computer are then available there, from all saved accounts. An account you
+  just added gets them the next time you switch to it. Deleting a chat only deletes
+  it in that account, and a chat stopped by the switch does not go on by itself.
+  Projects and scheduled tasks are not copied. This can be turned off in the
+  settings, which leaves the chats that were copied before.
 - **Quota** – the 5-hour and weekly limits are read about every five minutes while
   the tab is open, and when a 5-hour window resets.
 - **Warm-up** – by hand, automatically after each 5-hour window, or at set times.

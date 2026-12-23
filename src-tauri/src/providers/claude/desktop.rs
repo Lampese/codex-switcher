@@ -100,6 +100,11 @@ impl Desktop {
         desktop.config_path().exists().then_some(desktop)
     }
 
+    /// The entries of the Code tab's chats, see `chats`.
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.dir.join("claude-code-sessions")
+    }
+
     fn config_path(&self) -> PathBuf {
         self.dir.join("config.json")
     }

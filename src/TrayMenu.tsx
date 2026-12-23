@@ -9,6 +9,7 @@ import type {
 } from "./types";
 import { BetaBadge } from "./components/BetaBadge";
 import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
+import { readCarryChats } from "./lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
 import { readProviderMaskedIds } from "./lib/providerMasks";
 import { describeSides, describeSwitchTargets } from "./lib/providerSides";
@@ -478,6 +479,7 @@ function TrayMenu() {
         const note = await invokeBackend<string | null>("provider_switch_account", {
           provider,
           accountId: account.id,
+          carryChats: readCarryChats(),
         });
         await loadProvider(provider);
         if (note) {

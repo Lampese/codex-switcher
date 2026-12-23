@@ -57,14 +57,16 @@ pub struct ProviderWarmupSummary {
     skipped_accounts: usize,
 }
 
-/// Switch to an account. The text returned, if any, says what did not switch.
+/// Switch to an account, with the Claude Code chats of the other ones if
+/// `carry_chats`. The text returned, if any, says what did not work.
 #[tauri::command]
 pub async fn provider_switch_account(
     provider: ProviderKind,
     account_id: String,
+    carry_chats: bool,
 ) -> Result<Option<String>, String> {
     match provider {
-        ProviderKind::Claude => claude::switch_account(account_id)
+        ProviderKind::Claude => claude::switch_account(account_id, carry_chats)
             .await
             .map_err(|e| format!("{e:#}")),
     }

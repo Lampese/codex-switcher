@@ -5,6 +5,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -86,15 +87,25 @@ pub(crate) fn temp_path(path: &Path) -> PathBuf {
 
 /// Replace a file in one step. Only the user may read it.
 pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    replace_private_file(path, data, None, || Ok(()))
+}
+
+/// `check` can still stop it when all is ready, right before the file is replaced.
+pub(crate) fn replace_private_file(
+    path: &Path,
+    data: &[u8],
+    modified: Option<SystemTime>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
     let tmp = temp_path(path);
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> Result<()> {
         // One left by a crash would keep its own permissions.
         match fs::remove_file(&tmp) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
         let mut options = fs::OpenOptions::new();
@@ -106,9 +117,13 @@ pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
         }
         let mut file = options.open(&tmp)?;
         file.write_all(data)?;
+        if let Some(modified) = modified {
+            file.set_modified(modified)?;
+        }
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        check()?;
+        Ok(fs::rename(&tmp, path)?)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

@@ -9,6 +9,7 @@ import type {
   UsageInfo,
   WarmupOutcome,
 } from "../types";
+import { readCarryChats } from "../lib/claudeChats";
 import { invokeBackend } from "../lib/platform";
 import { createUsageReader, keepValidUsage } from "../lib/usageSchedule";
 
@@ -283,6 +284,7 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
       const note = await invokeBackend<string | null>("provider_switch_account", {
         provider,
         accountId,
+        carryChats: readCarryChats(),
       });
       await loadAccounts();
       return note;

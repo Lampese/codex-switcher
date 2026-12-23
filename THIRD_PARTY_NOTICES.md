@@ -2,8 +2,9 @@
 
 ## Claude Account Switcher
 
-The way Claude Desktop's and Claude Code's sign-ins are saved and swapped
-(`src-tauri/src/providers/claude/desktop.rs`,
+The way Claude Desktop's and Claude Code's sign-ins are saved and swapped and
+chats are carried over (`src-tauri/src/providers/claude/chats.rs`,
+`src-tauri/src/providers/claude/desktop.rs`,
 `src-tauri/src/providers/claude/terminal.rs` and `end_session` in
 `src-tauri/src/commands/windows_native.rs`) is derived from Claude Account
 Switcher v0.7.2, https://github.com/SnlperStripes/claude-account-switcher.

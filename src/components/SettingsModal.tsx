@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { KEEP_MINIMIZED_STORAGE_KEY, readKeepMinimized, type DesktopReopenPreference } from "../lib/desktopReopen";
 import type { CodexClosePreference } from "../lib/codexClosePreference";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
+import { readCarryChats, writeCarryChats } from "../lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import type { DockDisplayMode } from "../types";
 
@@ -40,6 +41,8 @@ export function SettingsModal({
   const [error, setError] = useState<string | null>(null);
   const [keepMinimized, setKeepMinimized] = useState(readKeepMinimized);
   const [minimizedError, setMinimizedError] = useState(false);
+  const [carryChats, setCarryChats] = useState(readCarryChats);
+  const [carryChatsError, setCarryChatsError] = useState(false);
   const requestId = useRef(0);
   const desktop = isTauriRuntime();
 
@@ -60,6 +63,16 @@ export function SettingsModal({
       setMinimizedError(false);
     } catch {
       setMinimizedError(true);
+    }
+  };
+
+  const saveCarryChats = (enabled: boolean) => {
+    try {
+      writeCarryChats(enabled);
+      setCarryChats(enabled);
+      setCarryChatsError(false);
+    } catch {
+      setCarryChatsError(true);
     }
   };
 
@@ -236,6 +249,19 @@ export function SettingsModal({
           <p className="text-sm text-gray-500 dark:text-gray-400">
             While Switcher is running, check once a minute and use the next saved ChatGPT account with confirmed quota. When only supported desktop sessions are running, automatically close and reopen Codex (even if manual reopening is off) and resume interrupted conversations when enabled above. Use graceful closing unless force close is selected above; unsaved work may be lost. Codex extensions in VS Code and Antigravity are also interrupted after a switch. Pause five minutes after a switch or error.
           </p>
+          {desktop && (
+            <>
+              <div className="border-t border-gray-100 dark:border-gray-800" />
+              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                <input type="checkbox" checked={carryChats} onChange={(event) => saveCarryChats(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />
+                Keep Claude Code chats when switching Claude accounts
+              </label>
+              <p className="text-sm text-gray-500 dark:text-gray-400">
+                Switching Claude Desktop copies the Code tab's chat list to the account you switch to. Chat titles, project paths and the conversations on this computer from all saved accounts, also of other organizations, are then available there. Turning this off stops further copies and leaves the existing ones.
+              </p>
+              {carryChatsError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the Claude chat preference.</p>}
+            </>
+          )}
         </div>
         <div className="flex justify-end p-5 border-t border-gray-100 dark:border-gray-800">
           <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 disabled:opacity-50">Done</button>

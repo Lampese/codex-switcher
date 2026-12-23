@@ -1,6 +1,7 @@
 //! Claude Desktop & Claude Code accounts: discovery, switching, quota & warmup
 
 pub mod auto;
+mod chats;
 mod desktop;
 mod terminal;
 
@@ -376,7 +377,12 @@ fn is_placeholder(name: &str) -> bool {
         let number = rest
             .strip_prefix(" (")
             .and_then(|rest| rest.strip_suffix(')'));
-        rest.is_empty() || number.is_some_and(|number| number.parse::<u32>().is_ok())
+        let is_generated = |number: &str| {
+            number
+                .parse::<u32>()
+                .is_ok_and(|parsed| parsed >= 2 && parsed.to_string() == number)
+        };
+        rest.is_empty() || number.is_some_and(is_generated)
     })
 }
 
@@ -839,7 +845,7 @@ fn tokens_in_file(file: &Value) -> Result<(Value, String, String)> {
 
 /// Sign Claude in with this account wherever the account has a sign-in: in
 /// Claude Desktop, in the terminal, or in both. Returns what is left to tell.
-pub async fn switch_account(account_id: String) -> Result<Option<String>> {
+pub async fn switch_account(account_id: String, carry_chats: bool) -> Result<Option<String>> {
     let _guard = SIGN_IN_LOCK.lock().await;
     let mut live = observe().await?;
     let account = get_provider_account(ProviderKind::Claude, &account_id)?
@@ -865,8 +871,23 @@ pub async fn switch_account(account_id: String) -> Result<Option<String>> {
 
         match (info.desktop, &live.desktop) {
             (Some(SignInState::Saved), _) => {
-                swap_desktop(&store, &live, Some(account))?;
+                let desktop = swap_desktop(&store, &live, Some(account))?;
                 done.push("Claude Desktop");
+                if let Some(target) = Identity::of(account).filter(|_| carry_chats) {
+                    let accounts: Vec<Identity> =
+                        store.accounts.iter().filter_map(Identity::of).collect();
+                    // The account is switched all the same.
+                    if let Err(error) = chats::carry_over(
+                        &desktop.sessions_dir(),
+                        &accounts,
+                        &target,
+                        &desktop_is_closed,
+                    ) {
+                        problems.push(format!(
+                            "Not all Claude Code chats were carried over: {error:#}"
+                        ));
+                    }
+                }
             }
             (Some(SignInState::Missing), _) => problems.push(
                 "Claude Desktop has no saved sign-in for this account, sign in there once"
@@ -915,15 +936,17 @@ pub async fn clear_live_auth() -> Result<()> {
     }
     let _guard = SIGN_IN_LOCK.lock().await;
     let live = observe().await?;
-    blocking(move || swap_desktop(&load_provider_accounts(ProviderKind::Claude)?, &live, None))
-        .await
+    blocking(move || {
+        swap_desktop(&load_provider_accounts(ProviderKind::Claude)?, &live, None).map(|_| ())
+    })
+    .await
 }
 
 fn swap_desktop(
     store: &ProviderAccountsStore,
     live: &Live,
     target: Option<&ProviderStoredAccount>,
-) -> Result<()> {
+) -> Result<Desktop> {
     let saved_at = |account: &ProviderStoredAccount| -> Result<(Identity, PathBuf)> {
         let identity = Identity::of(account).context("Not a Claude account")?;
         Ok((identity, desktop_profile_dir(&account.id)?))
@@ -939,14 +962,14 @@ fn swap_desktop(
         Seen::Unclear(reason) => bail!("{reason}"),
     };
     let target = target.map(saved_at).transpose()?;
-    Desktop::locate()
-        .context("Claude Desktop is not set up here")?
-        .swap_sign_in(
-            &get_config_dir()?,
-            current.as_ref().map(|(who, dir)| (who, dir.as_path())),
-            target.as_ref().map(|(who, dir)| (who, dir.as_path())),
-            &desktop_is_closed,
-        )
+    let desktop = Desktop::locate().context("Claude Desktop is not set up here")?;
+    desktop.swap_sign_in(
+        &get_config_dir()?,
+        current.as_ref().map(|(who, dir)| (who, dir.as_path())),
+        target.as_ref().map(|(who, dir)| (who, dir.as_path())),
+        &desktop_is_closed,
+    )?;
+    Ok(desktop)
 }
 
 fn swap_terminal(account: &ProviderStoredAccount) -> Result<()> {
