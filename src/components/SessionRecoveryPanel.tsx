@@ -9,6 +9,8 @@ export function SessionRecoveryPanel({ state, onDismiss }: {
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const report = state.status === "complete" ? state.report : null;
+  const unconfirmed = report?.unconfirmed ?? [];
+  const notices = [...(report?.failed ?? []), ...unconfirmed];
 
   const openConversation = async (sessionId: string) => {
     setOpeningId(sessionId);
@@ -43,21 +45,22 @@ export function SessionRecoveryPanel({ state, onDismiss }: {
         {state.status === "error" && <p className="text-red-600 dark:text-red-300">{state.message}</p>}
         {report && (
           <>
-            <p>{report.resumed.length + report.skipped.length + report.failed.length === 0
+            <p>{report.resumed.length + report.skipped.length + notices.length === 0
               ? "No conversations needing recovery were found."
-              : `Started continuation for ${report.resumed.length} conversation${report.resumed.length === 1 ? "" : "s"}. ${report.skipped.length} no longer need recovery. ${report.failed.length} need attention.`}</p>
+              : `Started continuation for ${report.resumed.length} conversation${report.resumed.length === 1 ? "" : "s"}. Skipped ${report.skipped.length}. ${report.failed.length} need attention.`}</p>
+            {!!unconfirmed.length && <p className="mt-2 text-amber-700 dark:text-amber-300">Goal turn unconfirmed for {unconfirmed.length} conversation{unconfirmed.length === 1 ? "" : "s"}.</p>}
             {report.timed_out && <p className="mt-2 text-amber-700 dark:text-amber-300">The two-minute recovery limit was reached. Any pending messages and their receipts were kept; opening a conversation may start its queued continuation.</p>}
           </>
         )}
       </div>
-      {!!report?.failed.length && (
+      {!!notices.length && (
         <ul className="mt-3 max-h-72 space-y-3 overflow-y-auto">
-          {report.failed.map((failure) => (
-            <li key={failure.session_id} className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-800">
-              <p className="break-all font-mono text-xs">{failure.session_id}</p>
-              <p className="mt-1 whitespace-pre-wrap break-words text-gray-600 dark:text-gray-300">{failure.reason}</p>
-              <button onClick={() => void openConversation(failure.session_id)} disabled={openingId !== null} className="mt-2 rounded-md border border-gray-300 px-3 py-1.5 font-medium hover:bg-gray-100 disabled:opacity-50 dark:border-gray-600 dark:hover:bg-gray-700">
-                {openingId === failure.session_id ? "Opening…" : "Open conversation"}
+          {notices.map((notice) => (
+            <li key={notice.session_id} className="rounded-lg bg-gray-50 p-3 text-sm dark:bg-gray-800">
+              <p className="break-all font-mono text-xs">{notice.session_id}</p>
+              <p className="mt-1 whitespace-pre-wrap break-words text-gray-600 dark:text-gray-300">{notice.reason}</p>
+              <button onClick={() => void openConversation(notice.session_id)} disabled={openingId !== null} className="mt-2 rounded-md border border-gray-300 px-3 py-1.5 font-medium hover:bg-gray-100 disabled:opacity-50 dark:border-gray-600 dark:hover:bg-gray-700">
+                {openingId === notice.session_id ? "Opening…" : "Open conversation"}
               </button>
             </li>
           ))}

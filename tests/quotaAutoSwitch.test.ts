@@ -147,6 +147,7 @@ async function failingRun(options: {
       if (command === "reopen_closed_codex_desktop") {
         assert.equal(args?.token, "reopen-1");
         assert.equal(args?.keepMinimized, false);
+        assert.equal(args?.recoverGoals, options.switchFails || options.closeUnverified ? undefined : true);
         if (options.reopenFails) throw new Error("launch failed");
         if (options.trayChoice) active = "tray-choice";
       }
@@ -171,6 +172,12 @@ async function failingRun(options: {
   assert.ok(!events.includes("resume_codex_session_recovery"));
   return { events, message: error.message };
 }
+
+test("a failed helper exit remains visible after recovery cleanup without retrying reopen", async () => {
+  const { events, message } = await failingRun({ reopenFails: true });
+  assert.equal(message, "launch failed");
+  assert.equal(events.filter((event) => event === "reopen_closed_codex_desktop").length, 1);
+});
 
 test("failures after closing reopen the desktop once and never claim which account is active", async () => {
   const failed = await failingRun({ switchFails: true });
@@ -225,8 +232,7 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
       if (command === "get_live_active_account_info") return account(active) as T;
       if (command === "prepare_codex_session_recovery") return 2 as T;
       if (command === "reopen_closed_codex_desktop") {
-        assert.equal(args?.token, "reopen-1");
-        assert.equal(args?.keepMinimized, true);
+        assert.deepEqual(args, { token: "reopen-1", keepMinimized: true, recoverGoals: true, expectedAccountId: "next" });
         return undefined as T;
       }
       if (command === "resume_codex_session_recovery") {
