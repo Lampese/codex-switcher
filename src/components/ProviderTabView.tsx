@@ -11,6 +11,7 @@ import type {
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { describeSides, describeSwitch, findActive, isTerminalSwitch, needsSignIn } from "../lib/providerSides";
+import { RUNNING_GUARD_PREFIX } from "../lib/providers";
 import { AccountCard } from "./AccountCard";
 import { AccountList, type AccountSort } from "./AccountList";
 import { CloseAppDialog } from "./CloseAppDialog";
@@ -36,7 +37,7 @@ export interface ProviderTabViewProps {
   onRefreshSingle: (accountId: string) => Promise<UsageInfo | null>;
   onCheckProcesses: () => Promise<ProviderProcessInfo | null>;
   onKillProcesses: (forceClose: boolean) => Promise<KillProviderProcessesResult>;
-  onOpenApp: () => Promise<void>;
+  onOpenApp: (isIntactRequired?: boolean) => Promise<void>;
   onImportCurrent: (name: string, isDesktopExpected?: boolean) => Promise<ProviderAccountInfo>;
   onImportFile: (path: string, name: string) => Promise<ProviderAccountInfo>;
   onClearAuth: () => Promise<void>;
@@ -180,7 +181,9 @@ export function ProviderTabView({
       ? `Could not check whether ${meta.appName} is running. Cancel and try again.`
       : `Checking whether ${meta.appName} is running...`
     : pendingSwitchId === null || pendingAccount
-      ? undefined
+      ? pendingAccount && needsSignIn(pendingAccount)
+        ? `Sign in to this account once in ${meta.appName}, then it can be switched to.`
+        : undefined
       : loading
         ? "Loading the account..."
         : "The account to switch to was not found.";
@@ -193,16 +196,17 @@ export function ProviderTabView({
     const accountId = account.id;
     setSwitchingId(accountId);
     try {
-      const latest = isTerminalSwitch(account) ? null : await onCheckProcesses();
-      if (latest && !latest.can_switch) {
+      // Tried first, so that the app is not closed for a switch that cannot work
+      const note = await onSwitchAccount(accountId);
+      showToast(note ?? `Switched ${meta.label} account.`, note !== null);
+    } catch (err) {
+      const message = fmtErr(err);
+      if (message.startsWith(RUNNING_GUARD_PREFIX)) {
         setPendingSwitchId(accountId);
         setCloseModalOpen(true);
         return;
       }
-      const note = await onSwitchAccount(accountId);
-      showToast(note ?? `Switched ${meta.label} account.`, note !== null);
-    } catch (err) {
-      showToast(`Switch failed: ${fmtErr(err)}`, true);
+      showToast(`Switch failed: ${message}`, true);
     } finally {
       switchInFlightRef.current = false;
       setSwitchingId(null);
@@ -240,9 +244,25 @@ export function ProviderTabView({
         return;
       }
 
-      const note = pendingSwitchId ? await onSwitchAccount(pendingSwitchId) : null;
+      const shouldReopen = reopen.available && reopen.reopen;
+      let note: string | null = null;
+      try {
+        if (pendingSwitchId) note = await onSwitchAccount(pendingSwitchId);
+      } catch (err) {
+        if (!shouldReopen) throw err;
+        let message = `Switch failed: ${fmtErr(err)}`;
+        try {
+          await onOpenApp(true);
+        } catch (openErr) {
+          message += `. ${meta.appName} was not reopened: ${fmtErr(openErr)}`;
+        }
+        showToast(message, true);
+        setCloseModalOpen(false);
+        setPendingSwitchId(null);
+        return;
+      }
 
-      if (reopen.available && reopen.reopen) {
+      if (shouldReopen) {
         try {
           await onOpenApp();
           showToast(
@@ -385,6 +405,16 @@ export function ProviderTabView({
   };
 
   const renderCard = (account: ProviderAccountWithUsage) => {
+    // The email comes with the first quota, so a name is asked for only after it
+    const isNameAsked =
+      account.is_name_missing &&
+      account.usage &&
+      !account.usageLoading &&
+      !maskedIds.has(account.id);
+    const details = [
+      describeSides(account),
+      isNameAsked && "No email known, click the name to change it",
+    ].filter(Boolean);
     const isAuto =
       !!autoWarmup && (autoWarmup.isAllEnabled || autoWarmup.accountIds.includes(account.id));
     return (
@@ -394,7 +424,7 @@ export function ProviderTabView({
         account={account}
         isCurrent={account === activeAccount}
         appName={meta.appName}
-        details={describeSides(account)}
+        details={details.join(" · ") || null}
         switchLabel={describeSwitch(account)}
         needsSignIn={needsSignIn(account)}
         // Only a switch of the desktop app has to close it
@@ -486,7 +516,7 @@ export function ProviderTabView({
                   type="text"
                   value={addName}
                   onChange={(e) => setAddName(e.target.value)}
-                  placeholder="Leave blank to use email"
+                  placeholder="Leave blank to use the email, if Claude tells it"
                   className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none focus:border-gray-400"
                 />
               </div>

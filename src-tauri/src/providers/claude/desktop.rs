@@ -31,6 +31,11 @@ const KEPT_BACKUPS: usize = 10;
 const SIGN_IN_AGAIN: &str =
     "Sign out in Claude Desktop, leave this app open for a minute, then sign in there again";
 
+/// Part of an error that is gone once Claude is closed.
+pub const QUIT_CLAUDE: &str = "Quit Claude";
+/// The app and the tray offer to close Claude on this error.
+pub const RUNNING: &str = "Cannot switch accounts while Claude Desktop is running";
+
 const STARTED_AGAIN: &str = "Claude was started again or saved its settings during the switch, so nothing was changed. Try again";
 
 /// A file and what it holds. `None` means that it does not exist.
@@ -338,7 +343,7 @@ impl Desktop {
         // Undoing a swap must not depend on files that never changed.
         if !same_files(start) {
             if !is_closed {
-                bail!("A switch of Claude Desktop was interrupted. Quit Claude so that it can be undone");
+                bail!("A switch of Claude Desktop was interrupted. {QUIT_CLAUDE} so that it can be undone");
             }
             self.write_sign_in(start)
                 .and_then(|()| {
@@ -569,7 +574,11 @@ fn identity_of(config: &Map<String, Value>) -> Result<Option<Identity>> {
         .map(|(org, _, _)| org)
         .collect();
     let org = match config.get("lastActiveOrgUuid").and_then(Value::as_str) {
-        Some(active) => orgs.get(active).copied(),
+        Some(active) if orgs.contains(active) => Some(active),
+        // An organization without Claude Code may only get a token of the older kind.
+        Some(active) => token_entries(&token_cache(config, "oauth:tokenCache")?, account)
+            .any(|(org, _, _)| org == active)
+            .then_some(active),
         None if orgs.len() == 1 => orgs.first().copied(),
         None => None,
     };
@@ -738,7 +747,7 @@ fn tokens_of(config: &Map<String, Value>) -> Result<Vec<DesktopToken>> {
 
 fn ensure_closed(is_closed: &dyn Fn() -> bool) -> Result<()> {
     if !is_closed() {
-        bail!("Cannot switch accounts while Claude Desktop is running");
+        bail!(RUNNING);
     }
     Ok(())
 }
@@ -862,7 +871,7 @@ fn data_dir() -> Option<PathBuf> {
         .into_iter()
         .filter(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("Claude_"))
+                .is_some_and(|name| super::is_claude_package(&name.to_string_lossy()))
         })
         .map(|path| path.join("LocalCache").join("Roaming").join("Claude"))
         .collect();
@@ -886,10 +895,23 @@ fn data_dir() -> Option<PathBuf> {
     None
 }
 
-/// Whether the sign-in read and switched here is the one of the Store version.
+/// The package family whose sign-in is read and switched here, if it is the
+/// Store version's.
 #[cfg(target_os = "windows")]
-pub fn is_store_version() -> bool {
-    data_dir().is_some_and(|dir| dir.components().any(|part| part.as_os_str() == "Packages"))
+pub fn store_package() -> Option<String> {
+    package_of(&data_dir()?)
+}
+
+/// Both `Packages` and `Claude-Data` have a folder named after the package.
+#[cfg(any(target_os = "windows", test))]
+fn package_of(data_dir: &Path) -> Option<String> {
+    let folder = data_dir.ancestors().find(|dir| {
+        dir.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "Packages" || name == "Claude-Data")
+    })?;
+    let name = folder.file_name()?.to_string_lossy().into_owned();
+    super::is_claude_package(&name).then_some(name)
 }
 
 /// The key Claude encrypts its tokens with. It is read once per run and data
@@ -1026,6 +1048,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn the_data_folder_tells_which_windows_package_is_used() {
+        let local = Path::new("/Users/claude_x/AppData/Local");
+        for (folder, package) in [
+            (
+                "Claude-Data/anthropicpbc.claude_fnn82j28hfe8t",
+                Some("anthropicpbc.claude_fnn82j28hfe8t"),
+            ),
+            (
+                "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude",
+                Some("Claude_pzs8sxrjxfjjc"),
+            ),
+            ("Claude-Data/other", None),
+            ("Claude", None),
+        ] {
+            assert_eq!(package_of(&local.join(folder)).as_deref(), package);
+        }
+    }
 
     fn identity(who: &str) -> Identity {
         Identity {
@@ -1503,6 +1544,61 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.live(), (Some(identity("b")), "b-cookies".into()));
         assert!(has_saved_profile(&home, &work));
+    }
+
+    /// An account without Claude Code: it has no newer token for its organization.
+    fn config_with_older_token(who: &str, org: &str, newer: &[&str]) -> Value {
+        let mut config = signed_in_config(who);
+        config["oauth:tokenCache"] = json!(token_cache_of(who, &[org]));
+        config["oauth:tokenCacheV2"] = json!(token_cache_of(who, newer));
+        config
+    }
+
+    #[test]
+    fn account_with_only_an_older_token_is_switched_like_any_other() {
+        for newer in [&[][..], &["other"]] {
+            let fixture = Fixture::new();
+            fixture.write_config(&config_with_older_token("c", "c-org", newer));
+            fixture.write_cookies("c-cookies");
+            assert_eq!(fixture.live().0, Some(identity("c")));
+            assert!(fixture.desktop.tokens().unwrap().is_empty());
+
+            fixture.swap(Some("c"), Some("a")).unwrap();
+            assert_eq!(fixture.live(), (Some(identity("a")), "a-cookies".into()));
+            assert!(has_saved_profile(&identity("c"), &fixture.profile("c")));
+            assert!(profile_tokens(&fixture.profile("c")).unwrap().is_empty());
+
+            fixture.swap(Some("a"), Some("c")).unwrap();
+            assert_eq!(fixture.live(), (Some(identity("c")), "c-cookies".into()));
+        }
+    }
+
+    #[test]
+    fn unreadable_older_tokens_do_not_matter_next_to_a_newer_one() {
+        let mut config = signed_in_config("b");
+        config["oauth:tokenCache"] = json!("???");
+        let of = |config: &Value| identity_of(config.as_object().unwrap());
+        assert_eq!(of(&config).unwrap(), Some(identity("b")));
+        config["oauth:tokenCacheV2"] = json!(token_cache_of("b", &["other"]));
+        assert!(of(&config).is_err());
+    }
+
+    #[test]
+    fn organization_without_a_token_of_the_account_stays_unclear() {
+        // c only has tokens for another organization, or the token is b's. What
+        // the cookies say does not count: they can still be b's.
+        let mut foreign = config_with_older_token("b", "b-org", &[]);
+        foreign["lastKnownAccountUuid"] = json!("c");
+        let mut elsewhere = config_with_older_token("c", "other", &["other"]);
+        elsewhere["lastActiveOrgUuid"] = json!("b-org");
+        for config in [foreign, elsewhere] {
+            let fixture = Fixture::new();
+            fixture.write_config(&config);
+            fixture.write_cookies("b-unsaved");
+            assert!(fixture.desktop.identity().is_err());
+            assert!(fixture.swap(Some("c"), Some("a")).is_err());
+            assert!(!fixture.profile("c").exists());
+        }
     }
 
     #[test]

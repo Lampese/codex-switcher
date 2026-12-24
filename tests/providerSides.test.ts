@@ -47,4 +47,8 @@ test("a sign-in is needed only when there is nothing to switch", () => {
   assert.equal(needsSignIn(account("a", "missing")), true);
   assert.equal(needsSignIn(account("a", "missing", "saved")), false);
   assert.equal(needsSignIn(account("a", "missing", "active", true)), false);
+  // No sign-in is left on either side
+  assert.equal(needsSignIn(account("a")), true);
+  assert.equal(needsSignIn(account("a", undefined, "saved")), false);
+  assert.equal(needsSignIn(account("a", "unknown")), false);
 });

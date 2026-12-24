@@ -166,6 +166,8 @@ export interface ProviderAccountInfo {
   id: string;
   provider: ExternalProvider;
   name: string;
+  /** The name is a made-up one, because no email is known. */
+  is_name_missing?: boolean;
   email: string | null;
   plan_type: string | null;
   is_active: boolean;

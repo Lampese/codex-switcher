@@ -128,7 +128,7 @@ function describeDetails(summary: ProviderWarmupSummary): string {
   const { unconfirmed_accounts: unconfirmed, skipped_accounts: skipped } = summary;
   return (
     (unconfirmed > 0 ? `, ${unconfirmed} without a confirmed window` : "") +
-    (skipped > 0 ? `, ${skipped} skipped (window already open or week used up)` : "")
+    (skipped > 0 ? `, ${skipped} skipped (window already open, week used up or no Claude Code)` : "")
   );
 }
 

@@ -82,7 +82,8 @@ pub struct ProviderWarmupSummary {
     summary: WarmupSummary,
     /// Sent, but the provider did not say that a window is open.
     unconfirmed_accounts: usize,
-    /// Nothing was sent: the window was open already, or the week is used up.
+    /// Nothing was sent: the window was open already, the week is used up, or the
+    /// account has no Claude Code.
     skipped_accounts: usize,
 }
 
@@ -240,6 +241,7 @@ pub async fn provider_warmup_all_accounts(
                 warmed_accounts += 1;
                 unconfirmed_accounts += usize::from(outcome == WarmupOutcome::Unconfirmed);
             }
+            Err(error) if error.contains(claude::NO_CLAUDE_CODE) => skipped_accounts += 1,
             Err(_) => failed_account_ids.push(id),
         }
     }
@@ -282,9 +284,14 @@ pub async fn provider_kill_processes(
 }
 
 #[tauri::command]
-pub async fn provider_open_app(provider: ProviderKind) -> Result<(), String> {
+pub async fn provider_open_app(
+    provider: ProviderKind,
+    is_intact_required: bool,
+) -> Result<(), String> {
     match provider {
-        ProviderKind::Claude => claude::open_app().await.map_err(|e| format!("{e:#}")),
+        ProviderKind::Claude => claude::open_app(is_intact_required)
+            .await
+            .map_err(|e| format!("{e:#}")),
     }
 }
 

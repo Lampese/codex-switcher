@@ -11,7 +11,7 @@ import type {
   UsageInfo,
 } from "./types";
 import { BetaBadge } from "./components/BetaBadge";
-import { PROVIDER_LABELS, PROVIDER_TABS } from "./lib/providers";
+import { PROVIDER_LABELS, PROVIDER_TABS, RUNNING_GUARD_PREFIX } from "./lib/providers";
 import { allowQuotaReads, antigravityUsage, readsQuotaAlone } from "./lib/antigravity";
 import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
@@ -35,8 +35,6 @@ import {
 const TRAY_REFRESH_EVENT = "tray-refresh";
 const ACCOUNTS_CHANGED_EVENT = "accounts-changed";
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
-// Mirrors the backend guard message in process.rs (ensure_codex_not_running).
-const RUNNING_GUARD_PREFIX = "Cannot switch accounts while";
 
 function formatError(err: unknown): string {
   if (!err) return "Unknown error";
