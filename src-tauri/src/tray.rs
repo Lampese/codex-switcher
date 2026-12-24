@@ -391,12 +391,16 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
                 .build(app)?,
         )?;
     } else {
-        for account in &store.accounts {
-            let label = format!("{}{}", account.name, usage_suffix(&account.id));
-            let item =
-                CheckMenuItemBuilder::with_id(account_menu_id(&account.id), menu_label(&label))
-                    .checked(store.active_account_id.as_deref() == Some(&account.id))
-                    .build(app)?;
+        for (index, account) in store.accounts.iter().enumerate() {
+            let label = account_menu_label(
+                &account.name,
+                index,
+                store.masked_account_ids.contains(&account.id),
+                &usage_suffix(&account.id),
+            );
+            let item = CheckMenuItemBuilder::with_id(account_menu_id(&account.id), label)
+                .checked(store.active_account_id.as_deref() == Some(&account.id))
+                .build(app)?;
             menu.append(&item)?;
         }
     }
@@ -790,6 +794,14 @@ fn account_menu_id(account_id: &str) -> String {
     format!("{ACCOUNT_ITEM_PREFIX}{account_id}")
 }
 
+fn account_menu_label(name: &str, index: usize, masked: bool, usage: &str) -> String {
+    if masked {
+        format!("Hidden account {}{usage}", index + 1)
+    } else {
+        menu_label(&format!("{name}{usage}"))
+    }
+}
+
 fn menu_label(label: &str) -> String {
     label.replace('&', "&&")
 }
@@ -999,6 +1011,16 @@ mod tests {
     #[test]
     fn account_ids_are_namespaced_for_tray_events() {
         assert_eq!(account_menu_id("abc-123"), "account:abc-123");
+    }
+
+    #[test]
+    fn masked_tray_items_keep_usage_without_exposing_the_name() {
+        let name = "test@example.invalid";
+        assert_eq!(
+            account_menu_label(name, 1, true, " 72%"),
+            "Hidden account 2 72%"
+        );
+        assert_eq!(account_menu_label(name, 1, false, ""), name);
     }
 
     #[test]
