@@ -49,10 +49,29 @@ fn app_pids(list: &str) -> Vec<u32> {
 
 #[cfg(windows)]
 fn find_processes() -> Result<Vec<u32>> {
+    let mut found = find_installed()?;
+    found.retain(|it| is_app_command(&it.command_line));
+    Ok(found.iter().map(|process| process.process_id).collect())
+}
+
+/// The scripts left without the app. While it runs, they belong to it.
+#[cfg(windows)]
+fn find_left_scripts() -> Result<Vec<u32>> {
+    let mut found = find_installed()?;
+    if found.iter().any(|it| is_app_command(&it.command_line)) {
+        return Ok(Vec::new());
+    }
+    found.retain(|it| is_script_command(&it.command_line));
+    Ok(found.iter().map(|process| process.process_id).collect())
+}
+
+/// Every process of the installed app's program.
+#[cfg(windows)]
+fn find_installed() -> Result<Vec<crate::commands::windows_native::NativeProcess>> {
     let installed = installed_apps();
     let mut found = crate::commands::windows_native::processes_named(&["antigravity.exe"])?;
-    found.retain(|it| is_windows_app(&it.executable_path, &it.command_line, &installed));
-    Ok(found.iter().map(|process| process.process_id).collect())
+    found.retain(|it| is_installed(&it.executable_path, &installed));
+    Ok(found)
 }
 
 /// Where the installer puts the app, for this user or for all.
@@ -69,23 +88,46 @@ fn installed_apps() -> Vec<String> {
     folders.into_iter().flatten().map(app).collect()
 }
 
-/// Another program can have the same name, and the app's helpers do. Besides
-/// Chromium's (`--type=`), these are Node scripts run with the app's own program.
+/// Another program can have the same name.
 #[cfg(any(windows, test))]
-fn is_windows_app(path: &str, command: &str, installed: &[String]) -> bool {
+fn is_installed(path: &str, installed: &[String]) -> bool {
     let path = path.trim_start_matches(r"\\?\");
-    let is_installed = installed.iter().any(|it| it.eq_ignore_ascii_case(path));
-    // shortcut: knows Node scripts by `--import`, look at the parents if others show up.
-    let is_script = command
+    installed.iter().any(|it| it.eq_ignore_ascii_case(path))
+}
+
+/// The app itself, and not one of Chromium's helpers or a script.
+#[cfg(any(windows, test))]
+fn is_app_command(command: &str) -> bool {
+    !command.contains("--type=") && !is_script_command(command)
+}
+
+/// A Node script that Antigravity runs with its own program.
+#[cfg(any(windows, test))]
+fn is_script_command(command: &str) -> bool {
+    // shortcut: knows them by `--import`, look at the parents if others show up.
+    command
         .split([' ', '='])
-        .any(|argument| argument.trim_matches('"') == "--import");
-    is_installed && !command.contains("--type=") && !is_script
+        .any(|argument| argument.trim_matches('"') == "--import")
+}
+
+#[cfg(windows)]
+fn taskkill(pids: &[u32], force: bool) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(force.then_some("/F"))
+        .args(
+            pids.iter()
+                .flat_map(|pid| ["/PID".to_string(), pid.to_string()]),
+        )
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .status();
 }
 
 /// Ask the app to quit, or end it when `force` is set.
 pub fn close(#[cfg_attr(target_os = "linux", allow(unused_variables))] force: bool) -> Result<()> {
     let pids = find_processes()?;
-    if pids.is_empty() {
+    // On Windows its scripts can be left without it.
+    if pids.is_empty() && !(cfg!(windows) && force) {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -101,18 +143,13 @@ pub fn close(#[cfg_attr(target_os = "linux", allow(unused_variables))] force: bo
     }?;
     #[cfg(windows)]
     for pid in pids {
-        use std::os::windows::process::CommandExt;
         // Ending the main process ends the others, and then their numbers may be
         // another program's.
         if !find_processes()?.contains(&pid) {
             continue;
         }
         // Without /F it is a plain close request, which the app may answer with a question.
-        let _ = std::process::Command::new("taskkill")
-            .args(force.then_some("/F"))
-            .args(["/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
+        taskkill(&[pid], force);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     bail!("Closing Antigravity is supported on macOS and Windows");
@@ -123,6 +160,22 @@ pub fn close(#[cfg_attr(target_os = "linux", allow(unused_variables))] force: bo
         let wait = if force { FORCE_WAIT } else { QUIT_WAIT };
         while start.elapsed() < wait && !find_processes()?.is_empty() {
             std::thread::sleep(Duration::from_millis(300));
+        }
+        // The scripts end with the app only when it quits by itself.
+        #[cfg(windows)]
+        if force {
+            let start = std::time::Instant::now();
+            loop {
+                let scripts = find_left_scripts()?;
+                if scripts.is_empty() {
+                    break;
+                }
+                if start.elapsed() >= FORCE_WAIT {
+                    bail!("Antigravity closed, but some of its background processes still run. Try again");
+                }
+                taskkill(&scripts, true);
+                std::thread::sleep(Duration::from_millis(300));
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -190,7 +243,8 @@ mod tests {
     fn a_windows_program_of_the_same_name_is_not_the_app() {
         let app = r"C:\Users\a\AppData\Local\Programs\Antigravity\Antigravity.exe";
         let installed = [app.to_string()];
-        let is_app = |path: &str, command: &str| is_windows_app(path, command, &installed);
+        let is_app =
+            |path: &str, command: &str| is_installed(path, &installed) && is_app_command(command);
         assert!(is_app(app, app));
         assert!(is_app(&app.to_lowercase(), ""));
         assert!(!is_app(app, &format!("{app} --type=renderer")));
@@ -198,8 +252,10 @@ mod tests {
             let command =
                 format!(r#""{app}" --import file:///C:/a/register_loader.js C:\a\{script}"#);
             assert!(!is_app(app, &command), "{command}");
+            assert!(is_script_command(&command), "{command}");
         }
         assert!(is_app(app, &format!(r#""{app}" C:\work\my--import"#)));
+        assert!(!is_script_command(&format!("{app} --type=renderer")));
         assert!(!is_app(r"C:\Tools\Antigravity.exe", ""));
         assert!(!is_app("", ""));
     }
