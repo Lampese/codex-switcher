@@ -575,11 +575,8 @@ impl Agy {
 async fn stop(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let _ = Command::new("kill")
-            .arg("-9")
-            .arg(format!("-{pid}"))
-            .output()
-            .await;
+        // Not the `kill` program: some on Linux end their caller's group instead.
+        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
     }
     #[cfg(windows)]
     if let Some(pid) = child.id() {
@@ -1243,11 +1240,14 @@ esac
         assert_eq!(fake.warmup().await, [GroupOutcome::Failed; 2]);
         assert_eq!((fake.calls("-p"), fake.calls("usage")), (1, 1));
         let helper = fs::read_to_string(fake.workspace.0.join("helper")).unwrap();
-        let alive = Command::new("kill")
-            .args(["-0", helper.trim()])
-            .output()
-            .await
-            .unwrap();
-        assert!(!alive.status.success());
+        let helper: libc::pid_t = helper.trim().parse().unwrap();
+        // It counts as alive until the system has cleared it away.
+        for _ in 0..100 {
+            if unsafe { libc::kill(helper, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the helper is still running");
     }
 }

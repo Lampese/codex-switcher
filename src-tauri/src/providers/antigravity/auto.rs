@@ -323,12 +323,21 @@ mod tests {
         run_if_due(|| Ok(fake.agy.clone())).await.unwrap()
     }
 
-    /// Runs and changes the settings once `agy` was called like this.
-    async fn run_and_change(fake: &Fake, call: &str, change: impl FnOnce()) {
-        let watch = async {
+    async fn wait_for_call(fake: &Fake, call: &str) {
+        let called = async {
             while fake.calls(call) == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        };
+        let limit = Duration::from_secs(20);
+        let result = tokio::time::timeout(limit, called).await;
+        assert!(result.is_ok(), "agy was not called with {call}");
+    }
+
+    /// Runs and changes the settings once `agy` was called like this.
+    async fn run_and_change(fake: &Fake, call: &str, change: impl FnOnce()) {
+        let watch = async {
+            wait_for_call(fake, call).await;
             change();
         };
         let _ = tokio::join!(run(fake), watch);
@@ -430,9 +439,7 @@ mod tests {
         fake.set("slow-models", "");
         choose("a@example.com");
         let watch = async {
-            while fake.calls("models") == 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_for_call(&fake, "models").await;
             without();
         };
         let _ = tokio::join!(timed(&fake), watch);
