@@ -1,21 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ExternalProvider, ProviderWarmupSummary } from "../types";
 import {
   claimTimedWarmup,
   readTimedWarmupEnabled,
   readTimedWarmupTimes,
   writeTimedWarmupEnabled,
   writeTimedWarmupTimes,
+  type TimedProvider,
 } from "../lib/autoWarmup";
-import { invokeBackend } from "../lib/platform";
 
 const CHECK_INTERVAL_MS = 30_000;
 
-/** Timed warm-up of one provider. It runs whichever tab is open. */
-export function useProviderTimedWarmup(
-  provider: ExternalProvider,
-  onDone: (provider: ExternalProvider, summary: ProviderWarmupSummary | null) => void
-) {
+/** Timed warm-up of one provider. It runs whichever tab is open. `warmUp` reports its own result. */
+export function useProviderTimedWarmup(provider: TimedProvider, warmUp: () => Promise<void>) {
   const [enabled, setEnabledState] = useState(() => readTimedWarmupEnabled(provider));
   const [times, setTimesState] = useState(() => readTimedWarmupTimes(provider));
   const [running, setRunning] = useState(false);
@@ -44,13 +40,7 @@ export function useProviderTimedWarmup(
       runningRef.current = true;
       setRunning(true);
       try {
-        onDone(
-          provider,
-          await invokeBackend<ProviderWarmupSummary>("provider_warmup_all_accounts", { provider })
-        );
-      } catch (err) {
-        console.error(`Timed ${provider} warm-up failed:`, err);
-        onDone(provider, null);
+        await warmUp();
       } finally {
         runningRef.current = false;
         setRunning(false);
@@ -60,7 +50,7 @@ export function useProviderTimedWarmup(
     void check();
     const interval = window.setInterval(() => void check(), CHECK_INTERVAL_MS);
     return () => window.clearInterval(interval);
-  }, [enabled, onDone, provider, times]);
+  }, [enabled, provider, times, warmUp]);
 
   return { enabled, times, running, setEnabled, setTimes };
 }

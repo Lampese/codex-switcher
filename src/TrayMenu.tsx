@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  AntigravityAuto,
+  AntigravityQuota,
   AccountInfo,
   AccountUsageStats,
   DockDisplayMode,
@@ -9,6 +11,8 @@ import type {
   UsageInfo,
 } from "./types";
 import { BetaBadge } from "./components/BetaBadge";
+import { PROVIDER_LABELS } from "./lib/providers";
+import { allowQuotaReads, antigravityUsage, readsQuotaAlone } from "./lib/antigravity";
 import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
 import { readCarryChats } from "./lib/claudeChats";
@@ -194,6 +198,11 @@ function TrayMenu() {
   const providerRequestRef = useRef(0);
   const [maskedIds, setMaskedIds] = useState(readProviderMaskedIds);
   const claudeAuto = useClaudeAutoWarmup(activeTab === "claude");
+  const [antigravityQuota, setAntigravityQuota] = useState<AntigravityQuota | null>(null);
+  /** Another account may be signed in since the last reading. */
+  const [isAntigravityCurrent, setIsAntigravityCurrent] = useState(false);
+  const antigravityLoadRef = useRef(0);
+  const [antigravityAuto, setAntigravityAuto] = useState<AntigravityAuto | null>(null);
 
   const loadUsage = useCallback(async (list: AccountInfo[]) => {
     await Promise.all(
@@ -368,13 +377,41 @@ function TrayMenu() {
     [fetchProviderAccounts, loadProviderUsage]
   );
 
+  /** Runs Google's agy, so without a click only once the user has read the usage before. */
+  const loadAntigravity = useCallback(async (isAsked: boolean) => {
+    const request = ++antigravityLoadRef.current;
+    // An older answer can come in after a newer one
+    const isLatest = () => request === antigravityLoadRef.current;
+    const isShown = () => isLatest() && activeTabRef.current === "antigravity";
+    setMaskedIds(readProviderMaskedIds());
+    setIsAntigravityCurrent(false);
+    try {
+      const auto = await invokeBackend<AntigravityAuto>("antigravity_auto");
+      if (!isLatest()) return;
+      setAntigravityAuto(auto);
+      if (!isAsked && (!isShown() || !readsQuotaAlone())) return;
+      if (isAsked) allowQuotaReads();
+      const quota = await invokeBackend<AntigravityQuota>("antigravity_read_quota", { isAsked });
+      if (!isLatest()) return;
+      setAntigravityQuota(quota);
+      setIsAntigravityCurrent(true);
+      if (isShown()) setError(null);
+    } catch (err) {
+      if (isShown()) setError(formatError(err));
+    } finally {
+      if (isShown()) setLoading(false);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     if (activeTab === "codex") {
       await loadCodex();
+    } else if (activeTab === "antigravity") {
+      await loadAntigravity(false);
     } else {
       await loadProvider(activeTab);
     }
-  }, [activeTab, loadCodex, loadProvider]);
+  }, [activeTab, loadAntigravity, loadCodex, loadProvider]);
 
   useEffect(() => {
     void load();
@@ -386,15 +423,20 @@ function TrayMenu() {
     setError(null);
     // The other provider's accounts must not show under this tab
     setProviderAccounts([]);
+    if (tab === "antigravity") setLoading(true);
     setActiveTab(tab);
   }, []);
 
   /** The tab comes first: loading Claude's can make macOS ask for its keychain entries. */
   const handleOpened = useCallback(async () => {
     const opening = ++openingsRef.current;
+    antigravityLoadRef.current++;
+    setIsAntigravityCurrent(false);
     const picks = tabPicksRef.current;
     const shownTab = activeTabRef.current;
-    const tab = await invokeBackend<ProviderTab | null>("get_only_app_tab").catch(() => null);
+    const tab = await invokeBackend<ProviderTab | null>("get_only_app_tab", {
+      usesAntigravity: readsQuotaAlone(),
+    }).catch(() => null);
     if (opening !== openingsRef.current) return;
     const isPicked = picks !== tabPicksRef.current;
     if (!isPicked && tab && tab !== shownTab) openTab(tab);
@@ -410,6 +452,8 @@ function TrayMenu() {
         setUsageById((prev) => retainUsageForAccounts(prev, list));
         setError(null);
         await Promise.all([loadUsage(list), loadActiveStats(list)]);
+      } else if (activeTab === "antigravity") {
+        await loadAntigravity(true);
       } else {
         const list = await fetchProviderAccounts(activeTab);
         if (list) await loadProviderUsage(activeTab, list);
@@ -419,7 +463,7 @@ function TrayMenu() {
     } finally {
       setRefreshing(false);
     }
-  }, [activeTab, fetchProviderAccounts, loadActiveStats, loadProviderUsage, loadUsage]);
+  }, [activeTab, fetchProviderAccounts, loadActiveStats, loadAntigravity, loadProviderUsage, loadUsage]);
 
   const handleAutoWarmupToggle = useCallback(async () => {
     const next = !autoWarmupAllEnabled;
@@ -481,6 +525,11 @@ function TrayMenu() {
         })
       );
       keep(
+        await listen<AntigravityAuto>("antigravity-auto-changed", ({ payload }) =>
+          setAntigravityAuto(payload)
+        )
+      );
+      keep(
         await listen<ThemeMode>(THEME_CHANGED_EVENT, ({ payload }) => {
           if (payload === "light" || payload === "dark") {
             applyTheme(payload);
@@ -504,7 +553,7 @@ function TrayMenu() {
 
   const handleSwitch = useCallback(
     async (account: { id: string; is_active: boolean }) => {
-      const provider = activeTab === "codex" ? undefined : activeTab;
+      const provider = activeTab === "claude" ? activeTab : undefined;
       if (account.is_active) {
         void invokeBackend("hide_tray_window");
         return;
@@ -690,7 +739,19 @@ function TrayMenu() {
           isDisabled: accounts.length === 0,
           onToggle: () => void handleAutoWarmupToggle(),
         }
-      : claudeAuto.config && {
+      : activeTab === "antigravity"
+        ? antigravityAuto && {
+            isOn: antigravityAuto.enabled,
+            isDisabled: !antigravityAuto.enabled && !(isAntigravityCurrent && antigravityQuota?.email),
+            onToggle: () =>
+              void invokeBackend<AntigravityAuto>("antigravity_auto", {
+                enabled: !antigravityAuto.enabled,
+                email: antigravityQuota?.email,
+              })
+                .then(setAntigravityAuto)
+                .catch((err) => setError(formatError(err))),
+          }
+        : claudeAuto.config && {
           isOn: claudeAuto.config.enabled_all,
           isDisabled: providerAccounts.length === 0,
           onToggle: () =>
@@ -710,7 +771,9 @@ function TrayMenu() {
           C
         </div>
         <span className="whitespace-nowrap text-sm font-semibold">
-          {activeTab === "claude" ? "Claude Switcher" : "Codex Switcher"}
+          {/* The whole title does not fit next to the badge and the buttons */}
+          {PROVIDER_LABELS[activeTab]}
+          {activeTab !== "antigravity" && " Switcher"}
         </span>
         {activeTab !== "codex" && <BetaBadge />}
         {auto && (
@@ -718,9 +781,7 @@ function TrayMenu() {
             onClick={auto.onToggle}
             disabled={auto.isDisabled}
             title={
-              auto.isOn
-                ? "Disable auto warm-up for all accounts"
-                : "Enable auto warm-up for all accounts"
+              `${auto.isOn ? "Disable" : "Enable"} auto warm-up${activeTab === "antigravity" ? "" : " for all accounts"}`
             }
             className={`ml-auto whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
               auto.isOn
@@ -745,25 +806,20 @@ function TrayMenu() {
 
       {/* Provider tabs */}
       <div className="flex items-center gap-1 border-b border-gray-100 px-2 py-1.5 dark:border-gray-800">
-        {(
-          [
-            { id: "codex", label: "Codex" },
-            { id: "claude", label: "Claude" },
-          ] as const
-        ).map((tab) => {
-          const selected = activeTab === tab.id;
+        {(["codex", "claude", "antigravity"] as const).map((tab) => {
+          const selected = activeTab === tab;
           return (
             <button
-              key={tab.id}
+              key={tab}
               type="button"
-              onClick={() => openTab(tab.id)}
+              onClick={() => openTab(tab)}
               className={`flex-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
                 selected
                   ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
                   : "text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
               }`}
             >
-              {tab.label}
+              {PROVIDER_LABELS[tab]}
             </button>
           );
         })}
@@ -786,6 +842,24 @@ function TrayMenu() {
                 stats: statsById[account.id],
               })
             )
+          )
+        ) : activeTab === "antigravity" ? (
+          antigravityQuota ? (
+            renderRow(
+              {
+                id: "antigravity",
+                name: antigravityQuota.email ?? "Account signed in to Antigravity",
+                email: null,
+                plan_type: null,
+                is_active: true,
+              },
+              antigravityUsage(antigravityQuota),
+              { isCurrent: true, isMasked: maskedIds.has("antigravity") }
+            )
+          ) : (
+            <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
+              Usage not read yet. Select ↻ to read it.
+            </div>
           )
         ) : providerAccounts.length === 0 ? (
           <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">

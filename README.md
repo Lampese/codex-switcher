@@ -34,6 +34,7 @@
 - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
 - **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS and Windows chats interrupted by account switching
 - **Claude Accounts (Beta)** – Switch between accounts of Claude Desktop and Claude Code, keep your Claude Code chats, watch the 5-hour and weekly limits, and warm accounts up, see [Claude Accounts](#claude-accounts-beta)
+- **Antigravity (Beta)** – Watch the limits of the account signed in to Google Antigravity and warm it up by hand, automatically or at set times. Switching accounts is not available yet, see [Antigravity](#antigravity-beta)
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
 
 ## Installation
@@ -214,6 +215,36 @@ window or a used-up week, or when its limits cannot be read.
 
 Usage stats, reset credits, switching on its own when the quota runs out, and
 continuing interrupted chats are not available for Claude accounts.
+
+## Antigravity (Beta)
+
+The **Antigravity** tab shows the limits of the account that is signed in to Google
+Antigravity and can warm it up. **Switching between Antigravity accounts is not
+available yet.** To use another account, switch in Antigravity itself.
+
+Limits and warm-up go through `agy`, Google's own Antigravity CLI, which has to be
+[installed](https://antigravity.google/docs/getting-started). The app runs it
+unmodified in its documented
+[headless mode](https://antigravity.google/docs/cli/headless), which
+[Google's terms](https://antigravity.google/terms) allow for use from other programs.
+`agy` uses its existing sign-in and contacts Google. The app itself does not. It shows
+the account's email and limits from the output of `agy`.
+
+- **Limits** – the 5-hour and weekly limits of the Gemini models, and of the Claude
+  and GPT models inside Antigravity. Nothing is read until you select **Read usage**,
+  or ↻ in the tray popup. After that they are read about every five minutes while the
+  tab is open.
+- **Warm-up** – by hand, automatically after each 5-hour window, or at the times you
+  set. It sends one short message to a Gemini model, and to a Claude or GPT model only
+  if you choose that too. Nothing is sent when the window is already open or the weekly
+  limit is used up. It needs a personal Google plan.
+- **Right after a reset**, Antigravity can show an unused window as open for a while.
+  Automatic warm-up then looks again every 15 minutes, for up to an hour.
+- **Tray** – on macOS and Windows, the popup shows the same limits, and reads them again
+  when they are older than five minutes. On macOS and Linux, the text next to the tray
+  icon includes Gemini's 5-hour limit for up to ten minutes after each reading.
+- **Close and open** – the header shows whether Antigravity is running and can close or
+  open it, on macOS and Windows.
 
 ## Safe Account Switching
 

@@ -8,6 +8,8 @@ interface CloseAppDialogProps {
   processCount: number;
   /** The account is switched once the app is closed. */
   isSwitch: boolean;
+  /** Accounts can be switched only while it is closed. */
+  blocksSwitching?: boolean;
   pendingName?: string;
   close: ReturnType<typeof useCodexClosePreference>;
   reopen: ReturnType<typeof useDesktopReopen>;
@@ -29,6 +31,7 @@ export function CloseAppDialog({
   desktopName,
   processCount,
   isSwitch,
+  blocksSwitching = true,
   pendingName,
   close,
   reopen,
@@ -53,8 +56,8 @@ export function CloseAppDialog({
         <div className="p-5 space-y-3 overflow-y-auto">
           <p className="text-sm text-gray-600 dark:text-gray-300">
             This will {close.forceClose ? "force close" : "gracefully close"} {processCount} {appName} process
-            {processCount === 1 ? "" : "es"} that currently{" "}
-            {processCount === 1 ? "blocks" : "block"} account switching.
+            {processCount === 1 ? "" : "es"}
+            {blocksSwitching && ` that currently ${processCount === 1 ? "blocks" : "block"} account switching`}.
             {closeNote && ` ${closeNote}`}
           </p>
           <div className="space-y-2 rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800">

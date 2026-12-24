@@ -134,7 +134,33 @@ export interface ImportAccountsSummary {
 
 // Providers besides Codex whose accounts can be switched
 export type ExternalProvider = "claude";
-export type ProviderTab = "codex" | ExternalProvider;
+export type ProviderTab = "codex" | "antigravity" | ExternalProvider;
+
+/** The quota of the account signed in to Antigravity, as Google's agy tells it. */
+export interface AntigravityQuota {
+  email: string | null;
+  read_at: number;
+  windows: UsageWindow[];
+}
+
+export interface AntigravityAuto {
+  enabled: boolean;
+  /** The only account whose Claude and GPT models inside Antigravity may be used. */
+  partner_email: string | null;
+  /** The only account it warms up. */
+  email: string | null;
+  next_at: number | null;
+  problem: string | null;
+}
+
+export interface AntigravityWarmup {
+  quota: AntigravityQuota;
+  groups: {
+    group: string;
+    outcome: "started" | "already_open" | "unconfirmed" | "skipped" | "failed";
+    detail: string | null;
+  }[];
+}
 
 export interface ProviderAccountInfo {
   id: string;

@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod account_stats;
+pub mod antigravity;
 pub mod oauth;
 pub mod process;
 pub mod provider;
@@ -16,6 +17,7 @@ pub(crate) mod windows_native;
 
 pub use account::*;
 pub use account_stats::*;
+pub use antigravity::*;
 pub use oauth::*;
 pub use process::*;
 pub use provider::*;

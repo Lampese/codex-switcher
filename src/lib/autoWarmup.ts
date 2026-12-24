@@ -1,4 +1,7 @@
-import type { ExternalProvider } from "../types";
+import type { ProviderTab } from "../types";
+
+/** Codex keeps its times under the plain keys. */
+export type TimedProvider = Exclude<ProviderTab, "codex">;
 
 export const AUTO_WARMUP_ALL_STORAGE_KEY = "codex-switcher-auto-warmup-all";
 export const AUTO_WARMUP_ACCOUNTS_STORAGE_KEY = "codex-switcher-auto-warmup-accounts";
@@ -10,7 +13,7 @@ export const TIMED_WARMUP_TIMES_STORAGE_KEY = "codex-switcher-timed-warmup-times
 export const TIMED_WARMUP_LEDGER_STORAGE_KEY = "codex-switcher-timed-warmup-last-fire";
 
 // Codex keeps the original keys, so existing settings survive the update.
-function timedKey(key: string, provider?: ExternalProvider): string {
+function timedKey(key: string, provider?: TimedProvider): string {
   return provider ? `${key}-${provider}` : key;
 }
 
@@ -44,7 +47,7 @@ export function normalizeTimedWarmupTimes(times: readonly string[]): string[] {
   return Array.from(valid).sort();
 }
 
-export function readTimedWarmupEnabled(provider?: ExternalProvider): boolean {
+export function readTimedWarmupEnabled(provider?: TimedProvider): boolean {
   if (typeof window === "undefined") return false;
   try {
     return (
@@ -55,12 +58,12 @@ export function readTimedWarmupEnabled(provider?: ExternalProvider): boolean {
   }
 }
 
-export function writeTimedWarmupEnabled(enabled: boolean, provider?: ExternalProvider): void {
+export function writeTimedWarmupEnabled(enabled: boolean, provider?: TimedProvider): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(timedKey(TIMED_WARMUP_ENABLED_STORAGE_KEY, provider), String(enabled));
 }
 
-export function readTimedWarmupTimes(provider?: ExternalProvider): string[] {
+export function readTimedWarmupTimes(provider?: TimedProvider): string[] {
   if (typeof window === "undefined") return [];
   try {
     const parsed = JSON.parse(
@@ -74,7 +77,7 @@ export function readTimedWarmupTimes(provider?: ExternalProvider): string[] {
 
 export function writeTimedWarmupTimes(
   times: readonly string[],
-  provider?: ExternalProvider
+  provider?: TimedProvider
 ): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(
@@ -105,7 +108,7 @@ function formatTime(date: Date): string {
  */
 export function claimTimedWarmup(
   times: readonly string[],
-  provider: ExternalProvider,
+  provider: TimedProvider,
   now = new Date(),
   storage: Pick<Storage, "getItem" | "setItem"> = window.localStorage
 ): boolean {
