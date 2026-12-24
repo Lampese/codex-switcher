@@ -12,9 +12,10 @@ use crate::types::{UsageInfo, WarmupSummary};
 
 /// The tab of the only app with saved accounts, `None` when there are several or
 /// none. Looks at our own files only, so that macOS does not ask people who only
-/// use Codex about Claude's keychain entries.
+/// use Codex about Claude's keychain entries. Antigravity's account is not saved
+/// here, so the window says whether its tab is in use.
 #[tauri::command]
-pub fn get_only_app_tab() -> Option<&'static str> {
+pub fn get_only_app_tab(uses_antigravity: Option<bool>) -> Option<&'static str> {
     let has_codex = !crate::auth::load_accounts().ok()?.accounts.is_empty();
     let has_claude = !load_provider_accounts(ProviderKind::Claude)
         .ok()?
@@ -23,6 +24,7 @@ pub fn get_only_app_tab() -> Option<&'static str> {
     match (has_codex, has_claude) {
         (true, false) => Some("codex"),
         (false, true) => Some("claude"),
+        (false, false) if uses_antigravity == Some(true) => Some("antigravity"),
         _ => None,
     }
 }
@@ -293,7 +295,8 @@ mod tests {
     #[test]
     fn only_an_app_that_is_alone_with_accounts_decides_the_tab() {
         let _home = crate::auth::test_support::TestHome::new();
-        assert_eq!(get_only_app_tab(), None);
+        assert_eq!(get_only_app_tab(None), None);
+        assert_eq!(get_only_app_tab(Some(true)), Some("antigravity"));
 
         let dir = crate::auth::get_config_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
@@ -303,15 +306,15 @@ mod tests {
             "created_at":"2026-12-13T18:00:00Z","last_used_at":null}]}"#;
         let store = dir.join("claude_accounts.json");
         std::fs::write(&store, claude).unwrap();
-        assert_eq!(get_only_app_tab(), Some("claude"));
+        assert_eq!(get_only_app_tab(Some(true)), Some("claude"));
 
         crate::auth::add_account(crate::types::StoredAccount::new_api_key(
             "b".to_string(),
             "key".to_string(),
         ))
         .unwrap();
-        assert_eq!(get_only_app_tab(), None);
+        assert_eq!(get_only_app_tab(Some(true)), None);
         std::fs::remove_file(store).unwrap();
-        assert_eq!(get_only_app_tab(), Some("codex"));
+        assert_eq!(get_only_app_tab(Some(true)), Some("codex"));
     }
 }

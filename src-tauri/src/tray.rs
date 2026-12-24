@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     LazyLock, Mutex,
 };
 use std::time::Duration;
@@ -22,7 +22,7 @@ use crate::{
         window::TRAY_WINDOW,
     },
     providers::{
-        claude,
+        antigravity, claude,
         types::{ProviderAccountInfo, SignInState},
     },
     types::{AccountsStore, TrayDisplayMode, UsageInfo},
@@ -30,6 +30,8 @@ use crate::{
 
 static TRAY_USAGE: LazyLock<Mutex<HashMap<String, UsageInfo>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Whether the title includes Antigravity.
+static IS_ANTIGRAVITY_SHOWN: AtomicBool = AtomicBool::new(false);
 /// Claude's account that the title is about.
 static CLAUDE_IN_USE: Mutex<Option<String>> = Mutex::new(None);
 static TRAY_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -476,9 +478,12 @@ fn refresh_menu_on_main_thread<R: Runtime>(app: &AppHandle<R>) {
         .map_err(|error| error.to_string())
         .and_then(|store| {
             let settings = load_app_settings().unwrap_or_default();
+            let antigravity = antigravity::last_usage();
+            IS_ANTIGRAVITY_SHOWN.store(antigravity.is_some(), Ordering::Relaxed);
             let title = tray_title(
                 codex_in_use(store.active_account_id.as_deref()),
                 claude_in_use(),
+                antigravity.map(Some),
                 settings.tray_display_mode,
             );
             let menu = build_menu(app, &store).map_err(|error| error.to_string())?;
@@ -570,24 +575,41 @@ fn claude_in_use() -> InUse {
     Some(claude::last_usage(&account_id))
 }
 
-/// With both apps in use there is only room for the session of each.
-fn tray_title(codex: InUse, claude: InUse, mode: TrayDisplayMode) -> Option<String> {
+/// With several apps in use there is only room for the session of each.
+fn tray_title(
+    codex: InUse,
+    claude: InUse,
+    antigravity: InUse,
+    mode: TrayDisplayMode,
+) -> Option<String> {
     if mode == TrayDisplayMode::Hidden {
         return None;
     }
-    let in_use = match (codex, claude) {
-        (Some(codex), Some(claude)) => {
-            let label = |usage: Option<UsageInfo>| {
-                usage
-                    .and_then(|usage| {
-                        session_remaining_title(usage.primary_used_percent, usage.error.is_some())
-                    })
-                    .unwrap_or_else(|| "--".to_string())
-            };
-            return Some(format!("Codex {} · Claude {}", label(codex), label(claude)));
-        }
-        (codex, claude) => codex.or(claude),
-    };
+    let apps = [
+        ("Codex", codex),
+        ("Claude", claude),
+        ("Antigravity", antigravity),
+    ];
+    let mut in_use: Vec<_> = apps
+        .into_iter()
+        .filter_map(|(name, usage)| Some((name, usage?)))
+        .collect();
+    if in_use.len() > 1 {
+        let label = |(name, usage): (&str, Option<UsageInfo>)| {
+            let session = usage.and_then(|usage| {
+                session_remaining_title(usage.primary_used_percent, usage.error.is_some())
+            });
+            format!("{name} {}", session.unwrap_or_else(|| "--".to_string()))
+        };
+        return Some(
+            in_use
+                .into_iter()
+                .map(label)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+    }
+    let in_use = in_use.pop().map(|(_, usage)| usage);
     match mode {
         TrayDisplayMode::IconAndSession => session_title(in_use?),
         _ => Some(in_use.map_or_else(|| "Codex".to_string(), active_usage_title)),
@@ -774,6 +796,11 @@ fn poll_claude_usage<R: Runtime>(app: AppHandle<R>) {
         std::thread::sleep(Duration::from_secs(10));
         loop {
             tauri::async_runtime::block_on(refresh_claude_usage(&app, &mut backoff));
+            // A reading of Antigravity goes away after a while.
+            let is_shown = IS_ANTIGRAVITY_SHOWN.load(Ordering::Relaxed);
+            if is_shown && antigravity::last_usage().is_none() {
+                refresh_menu(&app);
+            }
             std::thread::sleep(Duration::from_secs(60));
         }
     });
@@ -991,13 +1018,14 @@ mod tests {
 
     #[test]
     fn one_app_in_use_shows_its_whole_usage() {
-        let title = |codex, claude| tray_title(codex, claude, TrayDisplayMode::ActiveUsageText);
+        let title =
+            |codex, claude| tray_title(codex, claude, None, TrayDisplayMode::ActiveUsageText);
         for in_use in [title(used(12.0, 40.0), None), title(None, used(12.0, 40.0))] {
             assert_eq!(in_use.as_deref(), Some("5h:88% 7d:60%"));
         }
         assert_eq!(title(Some(None), None).as_deref(), Some("H:-- W:--"));
         assert_eq!(title(None, None).as_deref(), Some("Codex"));
-        let title = |codex| tray_title(codex, None, TrayDisplayMode::IconAndSession);
+        let title = |codex| tray_title(codex, None, None, TrayDisplayMode::IconAndSession);
         assert_eq!(title(used(12.0, 40.0)).as_deref(), Some("88%"));
         assert_eq!(title(Some(None)), None);
         assert_eq!(title(None), None);
@@ -1010,8 +1038,16 @@ mod tests {
             TrayDisplayMode::IconAndSession,
         ] {
             assert_eq!(
-                tray_title(used(12.0, 40.0), used(4.0, 96.0), mode).as_deref(),
+                tray_title(used(12.0, 40.0), used(4.0, 96.0), None, mode).as_deref(),
                 Some("Codex 88% · Claude 96%")
+            );
+            assert_eq!(
+                tray_title(used(12.0, 40.0), used(4.0, 96.0), used(30.0, 1.0), mode).as_deref(),
+                Some("Codex 88% · Claude 96% · Antigravity 70%")
+            );
+            assert_eq!(
+                tray_title(None, used(4.0, 96.0), used(30.0, 1.0), mode).as_deref(),
+                Some("Claude 96% · Antigravity 70%")
             );
             let weekly_only = || {
                 let mut in_use = used(0.0, 35.0);
@@ -1021,15 +1057,15 @@ mod tests {
                 in_use
             };
             assert_eq!(
-                tray_title(weekly_only(), used(4.0, 96.0), mode).as_deref(),
+                tray_title(weekly_only(), used(4.0, 96.0), None, mode).as_deref(),
                 Some("Codex -- · Claude 96%")
             );
             assert_eq!(
-                tray_title(used(12.0, 40.0), weekly_only(), mode).as_deref(),
+                tray_title(used(12.0, 40.0), weekly_only(), None, mode).as_deref(),
                 Some("Codex 88% · Claude --")
             );
             assert_eq!(
-                tray_title(used(12.0, 40.0), Some(None), mode).as_deref(),
+                tray_title(used(12.0, 40.0), Some(None), None, mode).as_deref(),
                 Some("Codex 88% · Claude --")
             );
         }
@@ -1038,7 +1074,12 @@ mod tests {
     #[test]
     fn hidden_tray_mode_has_no_title() {
         assert_eq!(
-            tray_title(used(1.0, 1.0), used(1.0, 1.0), TrayDisplayMode::Hidden),
+            tray_title(
+                used(1.0, 1.0),
+                used(1.0, 1.0),
+                None,
+                TrayDisplayMode::Hidden
+            ),
             None
         );
     }

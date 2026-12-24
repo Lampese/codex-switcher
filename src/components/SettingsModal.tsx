@@ -62,6 +62,7 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
 interface SettingsModalProps {
   codex: CloseChoices;
   claude: CloseChoices;
+  antigravity: CloseChoices;
   savePreference: (save: () => void) => void;
   autoResumeSessions: boolean;
   onAutoResumeSessionsChange: (value: boolean) => void;
@@ -73,6 +74,7 @@ interface SettingsModalProps {
 export function SettingsModal({
   codex,
   claude,
+  antigravity,
   savePreference,
   autoResumeSessions,
   onAutoResumeSessionsChange,
@@ -294,6 +296,14 @@ export function SettingsModal({
                 Switching Claude Desktop copies the Code tab's chat list to the account you switch to. Chat titles, project paths and the conversations on this computer from all saved accounts, also of other organizations, are then available there. Turning this off stops further copies and leaves the existing ones.
               </p>
               {carryChatsError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the Claude chat preference.</p>}
+              <div className="border-t border-gray-100 dark:border-gray-800" />
+              <CloseSettings
+                appName="Antigravity"
+                choices={antigravity}
+                savePreference={savePreference}
+                reopenHint="Applies when you close Antigravity from its tab."
+                canFollowCodex
+              />
             </>
           )}
         </div>

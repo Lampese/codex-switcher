@@ -5,6 +5,8 @@ interface WarmupActionsProps {
   warmingAll: boolean;
   warmupDisabled: boolean;
   onWarmupAll: () => void;
+  /** There is only one account to warm up. */
+  isSingle?: boolean;
   autoLabel: string;
   autoEnabled: boolean;
   autoDisabled: boolean;
@@ -29,6 +31,7 @@ export function WarmupActions({
   warmingAll,
   warmupDisabled,
   onWarmupAll,
+  isSingle = false,
   autoLabel,
   autoEnabled,
   autoDisabled,
@@ -69,9 +72,9 @@ export function WarmupActions({
         onClick={onWarmupAll}
         disabled={warmingAll || warmupDisabled}
         className={`${BUTTON} bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40`}
-        title={warmingAll ? "Warming up all accounts" : "Warm up all accounts"}
+        title={`${warmingAll ? "Warming" : "Warm"} up ${isSingle ? "this account" : "all accounts"}`}
       >
-        <span className={warmingAll ? "animate-pulse" : ""}>⚡ Warm up all</span>
+        <span className={warmingAll ? "animate-pulse" : ""}>⚡ Warm up{isSingle ? "" : " all"}</span>
       </button>
       <button
         type="button"

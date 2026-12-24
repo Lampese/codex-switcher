@@ -3,17 +3,21 @@ import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
 import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
 import { useProviderAccounts } from "./hooks/useProviderAccounts";
+import { useAntigravity } from "./hooks/useAntigravity";
 import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
-import { CLAUDE_REOPEN_STORAGE_KEY, desktopReopenArgs, finishForceClose } from "./lib/desktopReopen";
-import { CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY } from "./lib/codexClosePreference";
+import { readsQuotaAlone } from "./lib/antigravity";
+import { PROVIDER_LABELS } from "./lib/providers";
+import { ANTIGRAVITY_REOPEN_STORAGE_KEY, CLAUDE_REOPEN_STORAGE_KEY, desktopReopenArgs, finishForceClose } from "./lib/desktopReopen";
+import { ANTIGRAVITY_CLOSE_PREFERENCE_STORAGE_KEY, CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountList, type AccountSort } from "./components/AccountList";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
+import { AntigravityTab } from "./components/AntigravityTab";
 import { BetaBadge } from "./components/BetaBadge";
 import { CloseAppDialog } from "./components/CloseAppDialog";
 import { MaskIcon } from "./components/MaskIcon";
@@ -226,17 +230,21 @@ function App() {
   const [pickedTab, setActiveProvider] = useState<ProviderTab | null>(null);
   const activeProvider = pickedTab ?? onlyAppTab ?? "codex";
   useEffect(() => {
-    void invokeBackend<ProviderTab | null>("get_only_app_tab")
+    void invokeBackend<ProviderTab | null>("get_only_app_tab", { usesAntigravity: readsQuotaAlone() })
       .then(setOnlyAppTab)
       .catch(() => {});
   }, []);
   const activeExternalProvider = activeProvider === "claude" ? activeProvider : null;
+  // Its account is chosen in Antigravity itself, so there is no list to manage
+  const isAntigravity = activeProvider === "antigravity";
   const providerState = useProviderAccounts(activeExternalProvider);
   const claudeAuto = useClaudeAutoWarmup(activeProvider === "claude");
   const [providerMaskedIds, setProviderMaskedIds] = useState(readProviderMaskedIds);
   useEffect(() => writeProviderMaskedIds(providerMaskedIds), [providerMaskedIds]);
   const [providerAddOpen, setProviderAddOpen] = useState(false);
   const [providerCloseOpen, setProviderCloseOpen] = useState(false);
+  const [antigravityCloseOpen, setAntigravityCloseOpen] = useState(false);
+  const [antigravityOpening, setAntigravityOpening] = useState(false);
   const [providerPendingSwitchId, setProviderPendingSwitchId] = useState<string | null>(null);
   const [providerRefreshing, setProviderRefreshing] = useState(false);
   const [providerWarmingAll, setProviderWarmingAll] = useState(false);
@@ -287,10 +295,11 @@ function App() {
   const [timedWarmupRunning, setTimedWarmupRunning] = useState(false);
   const [maskedAccounts, setMaskedAccounts] = useState<Set<string>>(new Set());
   const listedCount = (activeExternalProvider ? providerState.accounts : accounts).length;
-  const isAccountSearchEnabled = listedCount >= ACCOUNT_SEARCH_THRESHOLD;
+  const isAccountSearchEnabled = !isAntigravity && listedCount >= ACCOUNT_SEARCH_THRESHOLD;
   const [listStates, setListStates] = useState<Record<ProviderTab, ListState>>({
     codex: INITIAL_LIST_STATE,
     claude: INITIAL_LIST_STATE,
+    antigravity: INITIAL_LIST_STATE,
   });
   const { searchQuery, sort } = listStates[activeProvider];
   const changeListState = useCallback(
@@ -734,6 +743,17 @@ function App() {
     CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY,
     codexClose.preference
   );
+  const antigravityReopen = useDesktopReopen(
+    antigravityCloseOpen,
+    ANTIGRAVITY_REOPEN_STORAGE_KEY,
+    !isLinux,
+    desktopReopen.preference
+  );
+  const antigravityClose = useCodexClosePreference(
+    antigravityCloseOpen,
+    ANTIGRAVITY_CLOSE_PREFERENCE_STORAGE_KEY,
+    codexClose.preference
+  );
   const savePreference = (save: () => void) => {
     try {
       save();
@@ -1038,23 +1058,23 @@ function App() {
   };
 
   const refreshProviderUsage = providerState.refreshUsage;
-  const handleProviderTimedWarmup = useCallback(
-    (provider: ExternalProvider, summary: ProviderWarmupSummary | null) => {
-      if (summary?.warmed_accounts && activeExternalProvider === provider) {
-        void refreshProviderUsage();
-      }
-      if (!summary) {
-        showWarmupToast("Timed Claude warm-up failed", true);
-      } else if (summary.total_accounts > 0) {
-        const failed = summary.failed_account_ids.length;
-        showWarmupToast(
-          `Timed Claude warm-up: ${summary.warmed_accounts} ok${failed ? `, ${failed} failed` : ""}${describeDetails(summary)}`,
-          failed > 0 || summary.unconfirmed_accounts > 0
-        );
-      }
-    },
-    [activeExternalProvider, refreshProviderUsage, showWarmupToast]
-  );
+  const warmUpClaudeOnTime = useCallback(async () => {
+    try {
+      const summary = await invokeBackend<ProviderWarmupSummary>("provider_warmup_all_accounts", {
+        provider: "claude",
+      });
+      if (summary.warmed_accounts && activeExternalProvider === "claude") void refreshProviderUsage();
+      if (summary.total_accounts === 0) return;
+      const failed = summary.failed_account_ids.length;
+      showWarmupToast(
+        `Timed Claude warm-up: ${summary.warmed_accounts} ok${failed ? `, ${failed} failed` : ""}${describeDetails(summary)}`,
+        failed > 0 || summary.unconfirmed_accounts > 0
+      );
+    } catch (err) {
+      console.error("Timed Claude warm-up failed:", err);
+      showWarmupToast("Timed Claude warm-up failed", true);
+    }
+  }, [activeExternalProvider, refreshProviderUsage, showWarmupToast]);
   const changeClaudeAuto = (next: { enabledAll?: boolean; accountIds?: string[] }) =>
     claudeAuto
       .change(next)
@@ -1099,7 +1119,8 @@ function App() {
       unlisten?.();
     };
   }, [activeExternalProvider, refreshProviderAccount, showWarmupToast]);
-  const claudeTimer = useProviderTimedWarmup("claude", handleProviderTimedWarmup);
+  const claudeTimer = useProviderTimedWarmup("claude", warmUpClaudeOnTime);
+  const antigravity = useAntigravity(isAntigravity, !isLinux, showWarmupToast);
 
   const handleWarmupAll = async () => {
     try {
@@ -1548,6 +1569,19 @@ function App() {
     }
   };
 
+  const handleOpenAntigravity = async () => {
+    setAntigravityOpening(true);
+    try {
+      await invokeBackend("antigravity_open_app");
+      showWarmupToast("Antigravity opened.");
+      setTimeout(() => void antigravity.checkProcesses(), 1500);
+    } catch (err) {
+      showWarmupToast(`Open Antigravity failed: ${formatWarmupError(err)}`, true);
+    } finally {
+      setAntigravityOpening(false);
+    }
+  };
+
   const handleProviderRefresh = async () => {
     setProviderRefreshing(true);
     setRefreshSuccess(false);
@@ -1569,7 +1603,23 @@ function App() {
   const areAllProviderMasked =
     providerState.accounts.length > 0 &&
     providerState.accounts.every((account) => providerMaskedIds.has(account.id));
-  const shownApp = activeExternalProvider
+  const shownApp = isAntigravity
+    ? {
+        name: "Antigravity",
+        count: isLinux ? undefined : antigravity.processInfo?.count,
+        terminals: 0,
+        onClose: () => setAntigravityCloseOpen(true),
+        isCloseDisabled: false,
+        canOpen: !isLinux,
+        onOpen: () => void handleOpenAntigravity(),
+        isOpening: antigravityOpening,
+        isOpenDisabled: antigravityOpening,
+        allMasked: providerMaskedIds.has("antigravity"),
+        onToggleMaskAll: () => setProviderMaskedIds((prev) => toggleAllMasks(prev, ["antigravity"])),
+        onRefresh: antigravity.readQuota,
+        isRefreshing: antigravity.running === "quota",
+      }
+    : activeExternalProvider
     ? {
         name: "Claude",
         count: providerState.processInfo?.count,
@@ -1678,9 +1728,9 @@ function App() {
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100 tracking-tight">
-                    {activeProvider === "claude" ? "Claude Switcher" : "Codex Switcher"}
+                    {PROVIDER_LABELS[activeProvider]} Switcher
                   </h1>
-                  {activeExternalProvider && <BetaBadge />}
+                  {activeProvider !== "codex" && <BetaBadge />}
                   {shownApp.count !== undefined && (
                     <div className="inline-flex items-center gap-1">
                       <span
@@ -1740,7 +1790,7 @@ function App() {
               </button>
               <button
                 onClick={shownApp.onRefresh}
-                disabled={shownApp.isRefreshing}
+                disabled={shownApp.isRefreshing || (isAntigravity && (!antigravity.isInstalled || antigravity.running !== null))}
                 className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 disabled:opacity-50 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
                 title={shownApp.isRefreshing ? "Refreshing all usage" : "Refresh all usage"}
               >
@@ -1815,24 +1865,21 @@ function App() {
             <div className="flex items-center gap-1.5">
             {/* The browser version only serves Codex */}
             {isTauriRuntime() && (
-              [
-                { id: "codex", label: "Codex" },
-                { id: "claude", label: "Claude" },
-              ] as const
+              ["codex", "claude", "antigravity"] as const
             ).map((tab) => {
-              const isSelected = activeProvider === tab.id;
+              const isSelected = activeProvider === tab;
               return (
                 <button
-                  key={tab.id}
+                  key={tab}
                   type="button"
-                  onClick={() => setActiveProvider(tab.id)}
+                  onClick={() => setActiveProvider(tab)}
                   className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
                     isSelected
                       ? "bg-gray-900 text-white shadow-sm dark:bg-gray-100 dark:text-gray-900"
                       : "text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
                   }`}
                 >
-                  {tab.label}
+                  {PROVIDER_LABELS[tab]}
                 </button>
               );
             })}
@@ -1861,7 +1908,25 @@ function App() {
                   onTimerEnabledChange={claudeTimer.setEnabled}
                   onTimerTimesChange={claudeTimer.setTimes}
                 />
-              ) : activeProvider === "codex" && (
+              ) : isAntigravity ? antigravity.isInstalled && (
+                <WarmupActions
+                  key="antigravity"
+                  isSingle
+                  warmingAll={antigravity.running === "warmup"}
+                  warmupDisabled={antigravity.running !== null || !antigravity.quota?.email}
+                  onWarmupAll={antigravity.warmUp}
+                  autoLabel={antigravity.auto?.enabled ? "Auto: on" : "Auto: off"}
+                  autoEnabled={!!antigravity.auto?.enabled}
+                  autoDisabled={!antigravity.canToggleAuto}
+                  autoTitle="Warm up when a new limit window opens"
+                  onToggleAuto={antigravity.toggleAuto}
+                  timerEnabled={antigravity.timer.enabled}
+                  timerRunning={antigravity.timer.running}
+                  timerTimes={antigravity.timer.times}
+                  onTimerEnabledChange={antigravity.timer.setEnabled}
+                  onTimerTimesChange={antigravity.timer.setTimes}
+                />
+              ) : (
                 <WarmupActions
                   key="codex"
                   warmingAll={isWarmingAll}
@@ -1879,7 +1944,7 @@ function App() {
                   onTimerTimesChange={setTimedWarmupTimes}
                 />
               )}
-              <div className="relative" ref={actionsMenuRef}>
+              {!isAntigravity && <div className="relative" ref={actionsMenuRef}>
                 <button
                   onClick={() => setIsActionsMenuOpen((prev) => !prev)}
                   className="h-9 px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
@@ -1944,7 +2009,7 @@ function App() {
                     )}
                   </div>
                 )}
-              </div>
+              </div>}
             </div>
           </div>
         </div>
@@ -1952,6 +2017,18 @@ function App() {
 
       {/* Main Content */}
       <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+        {isAntigravity && (
+          <AntigravityTab
+            antigravity={antigravity}
+            isMasked={providerMaskedIds.has("antigravity")}
+            onToggleMask={() => setProviderMaskedIds((prev) => toggleAllMasks(prev, ["antigravity"]))}
+            isCloseOpen={antigravityCloseOpen}
+            setIsCloseOpen={setAntigravityCloseOpen}
+            close={antigravityClose}
+            reopen={antigravityReopen}
+            showToast={showWarmupToast}
+          />
+        )}
         {activeExternalProvider ? (
           <ProviderTabView
             key={activeExternalProvider}
@@ -2098,6 +2175,7 @@ function App() {
         <SettingsModal
           codex={{ close: codexClose, reopen: desktopReopen }}
           claude={{ close: claudeClose, reopen: claudeReopen }}
+          antigravity={{ close: antigravityClose, reopen: antigravityReopen }}
           savePreference={savePreference}
           autoResumeSessions={autoResumeSessions}
           onAutoResumeSessionsChange={saveAutoResumeSessions}
