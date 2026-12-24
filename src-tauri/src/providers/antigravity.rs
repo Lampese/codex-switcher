@@ -770,6 +770,7 @@ impl AntigravityQuota {
             has_credits: None,
             unlimited_credits: None,
             credits_balance: None,
+            reset_credits: None,
             error: None,
         }
     }

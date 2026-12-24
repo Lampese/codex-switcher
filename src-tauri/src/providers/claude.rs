@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -28,7 +29,7 @@ use crate::providers::types::{
     KillProviderProcessesResult, ProviderAccountInfo, ProviderAccountsStore, ProviderCredentials,
     ProviderKind, ProviderProcessInfo, ProviderStoredAccount, SignInState, WarmupOutcome,
 };
-use crate::types::{UsageInfo, UsageWindow};
+use crate::types::{AccountResetCredit, AccountResetCredits, UsageInfo, UsageWindow};
 use desktop::Desktop;
 pub use terminal::SignIn;
 use terminal::{Interrupted, Terminal};
@@ -36,7 +37,10 @@ use terminal::{Interrupted, Terminal};
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
-const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// `cedar_ember` asks for the resets the account holds. Claude may answer that this
+/// app is not `eligible` for them (`ineligible_reason: "surface"`); then none show.
+const CLAUDE_USAGE_URL: &str =
+    "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
 const CLAUDE_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const CLAUDE_OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 const USER_AGENT: &str = concat!("codex-switcher/", env!("CARGO_PKG_VERSION"));
@@ -1813,8 +1817,71 @@ fn parse_claude_usage_payload(
         has_credits: None,
         unlimited_credits: None,
         credits_balance: None,
+        reset_credits: parse_resets(body, Utc::now()),
         error: None,
     }
+}
+
+/// The resets the account holds, also those that only work once a limit is reached.
+fn parse_resets(body: &Value, now: DateTime<Utc>) -> Option<AccountResetCredits> {
+    #[derive(Deserialize)]
+    struct Grant {
+        id: String,
+        resets_left: u8,
+        ends_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        paused: bool,
+        #[serde(default)]
+        gives_back_weekly: bool,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(default)]
+        clears: Vec<String>,
+    }
+
+    let resets = body.get("cedar_ember")?;
+    if resets.get("eligible")? != true {
+        return None;
+    }
+    let mut credits = Vec::new();
+    for grant in resets.get("grants")?.as_array()? {
+        let Ok(grant) = Grant::deserialize(grant) else {
+            continue;
+        };
+        if grant.paused || grant.ends_at.is_some_and(|at| at <= now) {
+            continue;
+        }
+        let clears = |limit: &str| grant.clears.iter().any(|it| it == limit);
+        let title = match grant.kind.as_deref() {
+            _ if grant.gives_back_weekly => "Fable reset",
+            Some("session") => "5-hour reset",
+            Some("weekly") => "Weekly reset",
+            Some("full") => "Full reset",
+            _ => match (clears("five_hour"), clears("seven_day")) {
+                (true, true) => "Full reset",
+                (true, false) => "5-hour reset",
+                (false, true) => "Weekly reset",
+                (false, false) => "Usage reset",
+            },
+        };
+        credits.extend((1..=grant.resets_left).map(|number| AccountResetCredit {
+            id: format!("{}-{number}", grant.id),
+            reset_type: "claude".to_string(),
+            status: "available".to_string(),
+            granted_at: None,
+            expires_at: grant.ends_at.map(|at| at.to_rfc3339()),
+            redeem_started_at: None,
+            redeemed_at: None,
+            title: Some(title.to_string()),
+            description: None,
+        }));
+    }
+    Some(AccountResetCredits {
+        available_count: credits.len() as i64,
+        // The card takes it from the credits, which it still has when this is over.
+        next_expires_at: None,
+        credits,
+    })
 }
 
 /// A quota reading, and whether it can be relied on to tell that the 5h window
@@ -2897,6 +2964,46 @@ mod tests {
         assert_eq!(info.primary_used_percent, Some(12.0));
         assert_eq!(info.secondary_used_percent, Some(45.0));
         assert_eq!(info.windows.as_ref().map(Vec::len), Some(3));
+        assert!(info.reset_credits.is_none());
+    }
+
+    #[test]
+    fn counts_only_the_resets_the_account_still_holds() {
+        let now = "2026-12-25T00:00:00Z".parse().unwrap();
+        let mut body = json!({ "cedar_ember": { "eligible": true, "grants": [
+            { "id": "a", "resets_left": 2, "ends_at": "2027-01-10T00:00:00Z", "usable_now": false,
+              "clears": ["five_hour"] },
+            { "id": "b", "resets_left": 1, "ends_at": "2027-01-05T00:00:00+00:00", "type": "full" },
+            { "id": "c", "resets_left": 1, "ends_at": null, "gives_back_weekly": true },
+            { "id": "d", "resets_left": 1, "type": "new", "clears": ["new"] },
+            { "id": "used", "resets_left": 0 },
+            { "id": "over", "resets_left": 1, "ends_at": "2026-12-24T00:00:00Z" },
+            { "id": "paused", "resets_left": 1, "paused": true },
+            { "id": "damaged", "resets_left": -1 },
+        ]}});
+        let resets = parse_resets(&body, now).unwrap();
+        let held: Vec<_> = resets
+            .credits
+            .iter()
+            .map(|it| (it.id.as_str(), it.title.as_deref().unwrap()))
+            .collect();
+        let expected = [
+            ("a-1", "5-hour reset"),
+            ("a-2", "5-hour reset"),
+            ("b-1", "Full reset"),
+            ("c-1", "Fable reset"),
+            ("d-1", "Usage reset"),
+        ];
+        assert_eq!(held, expected);
+        assert_eq!(resets.available_count, 5);
+        assert_eq!(
+            resets.credits[2].expires_at.as_deref(),
+            Some("2027-01-05T00:00:00+00:00")
+        );
+
+        body["cedar_ember"]["eligible"] = json!(false);
+        assert!(parse_resets(&body, now).is_none());
+        assert!(parse_resets(&json!({ "cedar_ember": null }), now).is_none());
     }
 
     fn identity(account: &str, org: &str) -> Identity {

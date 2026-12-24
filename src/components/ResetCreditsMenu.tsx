@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { AccountResetCredits } from "../types";
 import { formatResetCreditDateTime, getAvailableResetCredits, getResetCreditsDisplayCount } from "../lib/resetCredits";
 
-function getResetCreditsTone(resetCredits: AccountResetCredits | null): {
+function getResetCreditsTone(expiresAt: string | null): {
   container: string;
   badge: string;
   text: string;
@@ -13,9 +13,9 @@ function getResetCreditsTone(resetCredits: AccountResetCredits | null): {
     text: "text-sky-700/80 dark:text-sky-300/80",
   };
 
-  if (!resetCredits?.next_expires_at) return fallback;
+  if (!expiresAt) return fallback;
 
-  const expiry = new Date(resetCredits.next_expires_at);
+  const expiry = new Date(expiresAt);
   if (Number.isNaN(expiry.getTime())) return fallback;
 
   const remainingMs = expiry.getTime() - Date.now();
@@ -61,17 +61,15 @@ export function ResetCreditsMenu({
   const count = getResetCreditsDisplayCount(resetCredits);
   const unknownDetails = Math.max(0, count - availableCredits.length);
   const countLabel = count === 1 ? "1 reset" : `${count} resets`;
-  const nextExpiry = formatResetCreditDateTime(
-    availableCredits[0]?.expires_at ?? resetCredits?.next_expires_at ?? null,
-    { compact },
-  );
+  const nextExpiresAt = availableCredits[0]?.expires_at ?? resetCredits?.next_expires_at ?? null;
+  const nextExpiry = formatResetCreditDateTime(nextExpiresAt, { compact });
   const nextExpiryLabel =
     nextExpiry === "No expiry"
       ? "expiry unknown"
       : nextExpiry === "Expiry unavailable"
         ? "expiry unavailable"
         : `closest ${nextExpiry}`;
-  const tone = getResetCreditsTone(resetCredits);
+  const tone = getResetCreditsTone(nextExpiresAt);
 
   useEffect(() => {
     if (!isOpen) return;

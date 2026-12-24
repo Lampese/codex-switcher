@@ -36,9 +36,13 @@ export function getAvailableResetCredits(
 /** Show a confirmed count even if individual credit expiry rows are omitted. */
 export function getResetCreditsDisplayCount(
   resetCredits: AccountResetCredits | null,
-  _now = Date.now(),
+  now = Date.now(),
 ): number {
   if (!resetCredits) return 0;
+  // Claude's come one by one, and an old reading can outlive some of them.
+  if (resetCredits.credits[0]?.reset_type === "claude") {
+    return getAvailableResetCredits(resetCredits, now).length;
+  }
   const reported = resetCredits.available_count;
   const count = Number.isFinite(reported) ? Math.max(0, Math.floor(reported)) : 0;
   return count;
