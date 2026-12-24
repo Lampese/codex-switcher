@@ -1868,17 +1868,16 @@ async fn ask_quota(account_id: &str) -> Result<Quota> {
     })
 }
 
-/// What Claude said last, as long as it can still be true: not once that window
-/// is over, and only for a while when none was open.
+/// What Claude said last, as long as it can still be true: no window that is over,
+/// and only for a while one that was not open.
 pub fn last_usage(account_id: &str) -> Option<UsageInfo> {
     const CLOSED_FOR: Duration = Duration::from_secs(10 * 60);
+    const KEPT_FOR: Duration = Duration::from_secs(5 * 60 * 60);
     let last = lock(&LAST_QUOTA);
     let (asked_at, quota) = last.get(account_id)?;
-    let is_current = match quota.info.primary_resets_at {
-        Some(resets_at) => resets_at * 1000 > now_ms(),
-        None => asked_at.elapsed() < CLOSED_FOR,
-    };
-    is_current.then(|| quota.info.clone())
+    let age = asked_at.elapsed();
+    let now = now_ms() / 1000;
+    (age < KEPT_FOR).then(|| quota.info.clone().only_current(now, age < CLOSED_FOR))
 }
 
 /// Whether nobody asked for the account's quota for that long.
@@ -2782,8 +2781,12 @@ mod tests {
             (before, closed(), false),
         ] {
             lock(&LAST_QUOTA).insert("title".into(), (asked_at, last));
-            assert_eq!(last_usage("title").is_some(), is_shown);
+            let session = last_usage("title").unwrap().primary_used_percent;
+            assert_eq!(session.is_some(), is_shown);
         }
+        let old = now - Duration::from_secs(5 * 60 * 60);
+        lock(&LAST_QUOTA).insert("title".into(), (old, open()));
+        assert!(last_usage("title").is_none());
         lock(&LAST_QUOTA).remove("title");
 
         // A failed question leaves the answer before it in place.

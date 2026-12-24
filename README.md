@@ -28,7 +28,7 @@
 - **Manual Reset Credits** – See available manual reset credits beside each account plan badge, with the closest expiry highlighted as it approaches
 - **Automatic Warm-Up** – Warm up one account or all accounts manually, after each 5-hour reset window, or at specific scheduled times of day
 - **System Tray Controls** – Use the tray popup to switch accounts, inspect quota and active-account stats, refresh usage, open the main window, or quit the app
-- **Tray Display Modes** – Choose between the app icon with session percentage, a text-only hourly/weekly percentage display, or a hidden tray icon
+- **Tray Display Modes** – Show the usage next to the app icon, the usage alone, or no tray icon. On macOS and Linux, choose which apps (`GPT 88% · CLD 96% · AGY 70%`) and which limits it shows
 - **macOS Dock Control** – Keep Codex Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
 - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
@@ -198,7 +198,8 @@ same chats.
   window resets, and less often after a failed attempt.
 - On macOS and Linux, the text next to the tray icon includes the Claude account in
   use. With a Codex and a Claude account in use, it shows the 5-hour limit of each,
-  for example `Codex 88% · Claude 96%`.
+  for example `GPT 88% · CLD 96%`. Settings lets you choose other limits, and the apps
+  that are shown or only the one whose tab is selected.
 - Claude does not let the app read the limits of some accounts. Their card says so.
   Switching to them works all the same.
 
@@ -242,7 +243,7 @@ the account's email and limits from the output of `agy`.
   Automatic warm-up then looks again every 15 minutes, for up to an hour.
 - **Tray** – on macOS and Windows, the popup shows the same limits, and reads them again
   when they are older than five minutes. On macOS and Linux, the text next to the tray
-  icon includes Gemini's 5-hour limit for up to ten minutes after each reading.
+  icon includes Gemini's limits (`AGY`) for up to ten minutes after each reading.
 - **Close and open** – the header shows whether Antigravity is running and can close or
   open it, on macOS and Windows.
 

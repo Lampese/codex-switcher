@@ -528,12 +528,6 @@ mod tests {
         assert!(!platform::native_codex(&cli, std::path::Path::new("/")));
         let (mut direct, tree) = spawn_under(&mut command, &root).await.unwrap();
         assert!(!possible_wrapper(&tree));
-        std::fs::remove_file(cli).unwrap();
-        std::fs::remove_file(release).unwrap();
-        for folder in cask.ancestors().take_while(|p| *p != root) {
-            std::fs::remove_dir(folder).unwrap();
-        }
-        std::fs::remove_dir(dir).unwrap();
         let mut server = Command::new("/bin/sh")
             .args(["-c", "read line", "app-server"])
             .stdin(Stdio::piped())
@@ -549,6 +543,13 @@ mod tests {
             .await
             .unwrap();
         assert!(direct.wait().await.unwrap().success());
+        // macOS kills a program whose file is gone before it was checked.
+        std::fs::remove_file(cli).unwrap();
+        std::fs::remove_file(release).unwrap();
+        for folder in cask.ancestors().take_while(|p| *p != root) {
+            std::fs::remove_dir(folder).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
         finish(&mut direct, &tree).await.unwrap();
         assert!(server.try_wait().unwrap().is_none());
         server.kill().await.unwrap();

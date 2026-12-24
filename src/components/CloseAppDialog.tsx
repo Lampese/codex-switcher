@@ -12,7 +12,8 @@ interface CloseAppDialogProps {
   blocksSwitching?: boolean;
   pendingName?: string;
   close: ReturnType<typeof useCodexClosePreference>;
-  reopen: ReturnType<typeof useDesktopReopen>;
+  /** Left out for an app that stays closed. */
+  reopen?: ReturnType<typeof useDesktopReopen>;
   isClosing: boolean;
   /** Why it cannot be confirmed yet. */
   notice?: string;
@@ -92,7 +93,7 @@ export function CloseAppDialog({
               .
             </p>
           )}
-          <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
+          {reopen && <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
             {reopen.checking ? (
               <p className="text-sm text-gray-500 dark:text-gray-400">Checking for a desktop app to reopen...</p>
             ) : reopen.available && reopen.preference !== "ask" ? (
@@ -117,7 +118,7 @@ export function CloseAppDialog({
             ) : (
               <p className="text-sm text-gray-500 dark:text-gray-400">No supported desktop app could be identified for reopening. {appName} will only be closed.</p>
             )}
-          </div>
+          </div>}
           {children}
           {notice && (
             <p role="status" className="text-sm text-gray-600 dark:text-gray-300">{notice}</p>
@@ -139,7 +140,7 @@ export function CloseAppDialog({
           </button>
           <button
             onClick={onConfirm}
-            disabled={isClosing || reopen.checking || notice !== undefined}
+            disabled={isClosing || reopen?.checking || notice !== undefined}
             className={`px-4 py-2.5 text-sm font-medium rounded-lg text-white transition-colors disabled:opacity-50 ${close.forceClose ? "bg-red-600 hover:bg-red-700" : "bg-orange-600 hover:bg-orange-700"}`}
           >
             {isClosing

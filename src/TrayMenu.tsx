@@ -16,6 +16,7 @@ import { allowQuotaReads, antigravityUsage, readsQuotaAlone } from "./lib/antigr
 import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
 import { readCarryChats } from "./lib/claudeChats";
+import { selectTrayTab } from "./lib/trayTitle";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
 import { readProviderMaskedIds } from "./lib/providerMasks";
 import { describeSides, findActive, isTerminalSwitch } from "./lib/providerSides";
@@ -812,7 +813,10 @@ function TrayMenu() {
             <button
               key={tab}
               type="button"
-              onClick={() => openTab(tab)}
+              onClick={() => {
+                openTab(tab);
+                selectTrayTab(tab, true);
+              }}
               className={`flex-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
                 selected
                   ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"

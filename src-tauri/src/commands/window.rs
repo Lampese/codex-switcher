@@ -9,7 +9,7 @@ use tauri::{AppHandle, Manager, Runtime};
 
 use crate::{
     auth::{load_app_settings, save_app_settings},
-    types::{DockDisplayMode, TrayDisplayMode, UsageInfo},
+    types::{DockDisplayMode, TrayApp, TrayDisplayMode, TrayTitle, UsageInfo},
 };
 
 /// Label of the borderless tray popup window.
@@ -103,6 +103,25 @@ pub fn quit_app(app: AppHandle) {
 pub struct DisplaySettings {
     tray_display_mode: TrayDisplayMode,
     dock_display_mode: Option<DockDisplayMode>,
+    /// `None` on Windows, which shows no text next to the icon.
+    tray_title: Option<TrayTitle>,
+    /// The apps to choose from.
+    tray_apps: Vec<TrayApp>,
+}
+
+fn tray_apps() -> Vec<TrayApp> {
+    use crate::providers::{antigravity, storage::load_provider_accounts, types::ProviderKind};
+    let has_codex = crate::auth::load_accounts().is_ok_and(|store| !store.accounts.is_empty());
+    let has_claude =
+        load_provider_accounts(ProviderKind::Claude).is_ok_and(|store| !store.accounts.is_empty());
+    [
+        (TrayApp::Codex, has_codex),
+        (TrayApp::Claude, has_claude),
+        (TrayApp::Antigravity, antigravity::is_installed()),
+    ]
+    .into_iter()
+    .filter_map(|(app, is_here)| is_here.then_some(app))
+    .collect()
 }
 
 #[tauri::command]
@@ -115,7 +134,30 @@ pub fn get_display_settings() -> Result<DisplaySettings, String> {
         } else {
             None
         },
+        tray_title: cfg!(not(target_os = "windows")).then_some(settings.tray_title),
+        tray_apps: tray_apps(),
     })
+}
+
+#[tauri::command]
+pub fn set_tray_title(app: AppHandle, title: TrayTitle) -> Result<(), String> {
+    let mut settings = load_app_settings().map_err(|error| error.to_string())?;
+    settings.tray_title = title;
+    save_app_settings(&settings).map_err(|error| error.to_string())?;
+    #[cfg(desktop)]
+    crate::tray::refresh(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(())
+}
+
+/// The windows tell which tab they show, for a tray text that follows it.
+#[tauri::command]
+pub fn select_tray_tab(app: AppHandle, tab: TrayApp, is_picked: bool) {
+    #[cfg(desktop)]
+    crate::tray::select_tab(&app, tab, is_picked);
+    #[cfg(not(desktop))]
+    let _ = (app, tab, is_picked);
 }
 
 #[tauri::command]

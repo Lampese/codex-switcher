@@ -6,12 +6,16 @@ import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
 import { readCarryChats, writeCarryChats } from "../lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
-import type { DockDisplayMode } from "../types";
+import { PROVIDER_LABELS } from "../lib/providers";
+import { hasTrayAppChoice, toggleTrayApp, type TrayTitle } from "../lib/trayTitle";
+import type { DockDisplayMode, ProviderTab } from "../types";
 
 type TrayDisplayMode = "icon_and_session" | "active_usage_text" | "hidden";
 interface DisplaySettings {
   tray_display_mode: TrayDisplayMode;
   dock_display_mode: DockDisplayMode | null;
+  tray_title: TrayTitle | null;
+  tray_apps: ProviderTab[];
 }
 
 interface CloseChoices {
@@ -21,14 +25,15 @@ interface CloseChoices {
 
 const SELECT_CLASS_NAME = "w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
 
-/** How an app is closed before a switch, and whether it opens again. */
+/** How an app is closed, and whether it opens again if there is a choice. */
 function CloseSettings({ appName, choices, savePreference, reopenHint, canFollowCodex = false }: {
   appName: string;
-  choices: CloseChoices;
+  choices: Pick<CloseChoices, "close"> & Partial<CloseChoices>;
   savePreference: (save: () => void) => void;
-  reopenHint: string;
+  reopenHint?: string;
   canFollowCodex?: boolean;
 }) {
+  const { close, reopen } = choices;
   const closeId = `${appName.toLowerCase()}-close-preference`;
   const reopenId = `${appName.toLowerCase()}-reopen-preference`;
   return (
@@ -36,7 +41,7 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
       <label htmlFor={closeId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
         {appName} close method
       </label>
-      <select id={closeId} value={canFollowCodex ? choices.close.saved ?? "" : choices.close.preference} onChange={(event) => savePreference(() => choices.close.savePreference((event.target.value || null) as CodexClosePreference | null))} className={SELECT_CLASS_NAME}>
+      <select id={closeId} value={canFollowCodex ? close.saved ?? "" : close.preference} onChange={(event) => savePreference(() => close.savePreference((event.target.value || null) as CodexClosePreference | null))} className={SELECT_CLASS_NAME}>
         {canFollowCodex && <option value="">Same as Codex</option>}
         <option value="ask">Ask every time</option>
         <option value="graceful">Gracefully close</option>
@@ -45,16 +50,18 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
       <p className="text-sm text-gray-500 dark:text-gray-400">
         Graceful close lets {appName} finish cleanup. Force close stops it immediately and may lose unsaved work.
       </p>
+      {reopen && <>
       <label htmlFor={reopenId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
         Reopen {appName} after close
       </label>
-      <select id={reopenId} value={canFollowCodex ? choices.reopen.saved ?? "" : choices.reopen.preference} onChange={(event) => savePreference(() => choices.reopen.savePreference((event.target.value || null) as DesktopReopenPreference | null))} className={SELECT_CLASS_NAME}>
+      <select id={reopenId} value={canFollowCodex ? reopen.saved ?? "" : reopen.preference} onChange={(event) => savePreference(() => reopen.savePreference((event.target.value || null) as DesktopReopenPreference | null))} className={SELECT_CLASS_NAME}>
         {canFollowCodex && <option value="">Same as Codex</option>}
         <option value="ask">Ask every time</option>
         <option value="always">Reopen desktop app</option>
         <option value="never">Keep closed</option>
       </select>
       <p className="text-sm text-gray-500 dark:text-gray-400">{reopenHint}</p>
+      </>}
     </>
   );
 }
@@ -62,7 +69,7 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
 interface SettingsModalProps {
   codex: CloseChoices;
   claude: CloseChoices;
-  antigravity: CloseChoices;
+  antigravityClose: CloseChoices["close"];
   savePreference: (save: () => void) => void;
   autoResumeSessions: boolean;
   onAutoResumeSessionsChange: (value: boolean) => void;
@@ -74,7 +81,7 @@ interface SettingsModalProps {
 export function SettingsModal({
   codex,
   claude,
-  antigravity,
+  antigravityClose,
   savePreference,
   autoResumeSessions,
   onAutoResumeSessionsChange,
@@ -164,11 +171,11 @@ export function SettingsModal({
     };
   }, [desktop, loadDisplaySettings]);
 
-  const changeDisplaySetting = async (command: string, mode: string) => {
+  const changeDisplaySetting = async (command: string, args: Record<string, unknown>) => {
     setSaving(true);
     setError(null);
     try {
-      await invokeBackend(command, { mode });
+      await invokeBackend(command, args);
       // Changing tray visibility can also adjust the Dock mode, and vice versa.
       await loadDisplaySettings();
     } catch (err) {
@@ -178,6 +185,10 @@ export function SettingsModal({
       setSaving(false);
     }
   };
+
+  const trayTitle = displaySettings?.tray_display_mode === "hidden" ? null : displaySettings?.tray_title;
+  const changeTrayTitle = (change: Partial<TrayTitle>) =>
+    void changeDisplaySetting("set_tray_title", { title: { ...trayTitle, ...change } });
 
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
@@ -195,13 +206,75 @@ export function SettingsModal({
                     id="tray-display-mode"
                     value={displaySettings.tray_display_mode}
                     disabled={saving}
-                    onChange={(event) => void changeDisplaySetting("set_tray_display_mode", event.target.value)}
+                    onChange={(event) => void changeDisplaySetting("set_tray_display_mode", { mode: event.target.value })}
                     className={SELECT_CLASS_NAME}
                   >
-                    <option value="icon_and_session">Icon + Session</option>
-                    <option value="active_usage_text">Hourly + Weekly</option>
+                    <option value="icon_and_session">Icon + Usage</option>
+                    <option value="active_usage_text">Usage Only</option>
                     <option value="hidden">Hidden</option>
                   </select>
+                  {trayTitle && (
+                    <>
+                      <label htmlFor="tray-limits" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Limits in the tray</label>
+                      <select
+                        id="tray-limits"
+                        value={trayTitle.limits}
+                        disabled={saving}
+                        onChange={(event) => changeTrayTitle({ limits: event.target.value as TrayTitle["limits"] })}
+                        className={SELECT_CLASS_NAME}
+                      >
+                        <option value="auto">Automatic</option>
+                        <option value="session">5-hour</option>
+                        <option value="week">Weekly</option>
+                        <option value="both">5-hour and weekly</option>
+                      </select>
+                      {hasTrayAppChoice(trayTitle, displaySettings.tray_apps) && (
+                        <>
+                          <label htmlFor="tray-apps" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Apps in the tray</label>
+                          <select
+                            id="tray-apps"
+                            value={trayTitle.follows_tab ? "tab" : "chosen"}
+                            disabled={saving}
+                            onChange={(event) => changeTrayTitle({ follows_tab: event.target.value === "tab" })}
+                            className={SELECT_CLASS_NAME}
+                          >
+                            <option value="chosen">Chosen apps</option>
+                            <option value="tab">Selected tab</option>
+                          </select>
+                          {trayTitle.follows_tab ? (
+                            <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                              <input
+                                type="checkbox"
+                                checked={!trayTitle.hides_tab_name}
+                                disabled={saving}
+                                onChange={(event) => changeTrayTitle({ hides_tab_name: !event.target.checked })}
+                                className="h-4 w-4 accent-orange-600"
+                              />
+                              Show the app name (GPT, CLD, AGY)
+                            </label>
+                          ) : (
+                            <div className="flex flex-wrap gap-x-5 gap-y-2">
+                              {displaySettings.tray_apps.map((app) => (
+                                <label key={app} className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                                  <input
+                                    type="checkbox"
+                                    checked={!trayTitle.hidden_apps.includes(app)}
+                                    disabled={saving}
+                                    onChange={() => changeTrayTitle({ hidden_apps: toggleTrayApp(trayTitle.hidden_apps, app) })}
+                                    className="h-4 w-4 accent-orange-600"
+                                  />
+                                  {PROVIDER_LABELS[app]}
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        Shows what is left. Automatic shows the 5-hour limit for several apps. For one app it shows both limits, or next to the icon preferably the 5-hour one. An app without a signed-in account is left out.
+                      </p>
+                    </>
+                  )}
                   {displaySettings.dock_display_mode !== null && (
                     <>
                       <label htmlFor="dock-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Dock Icon</label>
@@ -209,7 +282,7 @@ export function SettingsModal({
                         id="dock-display-mode"
                         value={displaySettings.dock_display_mode}
                         disabled={saving}
-                        onChange={(event) => void changeDisplaySetting("set_dock_display_mode", event.target.value)}
+                        onChange={(event) => void changeDisplaySetting("set_dock_display_mode", { mode: event.target.value })}
                         className={SELECT_CLASS_NAME}
                       >
                         <option value="show_in_dock">Show in Dock</option>
@@ -299,9 +372,8 @@ export function SettingsModal({
               <div className="border-t border-gray-100 dark:border-gray-800" />
               <CloseSettings
                 appName="Antigravity"
-                choices={antigravity}
+                choices={{ close: antigravityClose }}
                 savePreference={savePreference}
-                reopenHint="Applies when you close Antigravity from its tab."
                 canFollowCodex
               />
             </>

@@ -28,6 +28,48 @@ pub enum TrayDisplayMode {
     Hidden,
 }
 
+/// An app whose usage the text of the tray can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayApp {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayLimits {
+    /// As many as there is room for.
+    #[default]
+    Auto,
+    Session,
+    Week,
+    Both,
+}
+
+/// What the text of the tray is about.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayTitle {
+    pub limits: TrayLimits,
+    /// Only the app whose tab was selected last, whatever `hidden_apps` says.
+    pub follows_tab: bool,
+    /// Leaves out the name of the app whose tab is followed.
+    pub hides_tab_name: bool,
+    pub hidden_apps: Vec<TrayApp>,
+}
+
+impl TrayTitle {
+    pub fn shows(&self, app: TrayApp, selected_tab: Option<TrayApp>) -> bool {
+        if self.follows_tab {
+            selected_tab == Some(app)
+        } else {
+            !self.hidden_apps.contains(&app)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockDisplayMode {
@@ -44,6 +86,7 @@ fn default_close_behavior_prompt_enabled() -> bool {
 #[serde(default)]
 pub struct AppSettings {
     pub tray_display_mode: TrayDisplayMode,
+    pub tray_title: TrayTitle,
     pub dock_display_mode: DockDisplayMode,
     #[serde(default = "default_close_behavior_prompt_enabled")]
     pub close_behavior_prompt_enabled: bool,
@@ -53,6 +96,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             tray_display_mode: TrayDisplayMode::default(),
+            tray_title: TrayTitle::default(),
             dock_display_mode: DockDisplayMode::default(),
             close_behavior_prompt_enabled: true,
         }
@@ -440,6 +484,19 @@ impl UsageInfo {
             error: Some(error),
         }
     }
+
+    /// Without the windows that have ended since. One without a reset time counts
+    /// only while the reading `is_recent`.
+    pub fn only_current(mut self, now: i64, is_recent: bool) -> Self {
+        let has_ended = |resets_at: Option<i64>| resets_at.map_or(!is_recent, |at| at <= now);
+        if has_ended(self.primary_resets_at) {
+            self.primary_used_percent = None;
+        }
+        if has_ended(self.secondary_resets_at) {
+            self.secondary_used_percent = None;
+        }
+        self
+    }
 }
 
 /// Warm-up execution summary across accounts
@@ -512,7 +569,7 @@ pub struct CreditStatusDetails {
 mod tests {
     use super::{
         parse_chatgpt_id_token_claims, AccountInfo, AppSettings, DockDisplayMode, StoredAccount,
-        TrayDisplayMode,
+        TrayDisplayMode, TrayTitle,
     };
     use base64::Engine;
     use chrono::{TimeZone, Utc};
@@ -562,6 +619,7 @@ mod tests {
 
         assert_eq!(settings.tray_display_mode, TrayDisplayMode::ActiveUsageText);
         assert_eq!(settings.dock_display_mode, DockDisplayMode::ShowInDock);
+        assert_eq!(settings.tray_title, TrayTitle::default());
         assert!(settings.close_behavior_prompt_enabled);
     }
 }

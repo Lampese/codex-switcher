@@ -12,12 +12,6 @@ use crate::{
 };
 
 #[cfg(target_os = "macos")]
-const TRAY_ICON_AND_SESSION_ID: &str = "tray-display-icon-and-session";
-#[cfg(target_os = "macos")]
-const TRAY_ACTIVE_USAGE_TEXT_ID: &str = "tray-display-active-usage-text";
-#[cfg(target_os = "macos")]
-const TRAY_HIDDEN_ID: &str = "tray-display-hidden";
-#[cfg(target_os = "macos")]
 const DESKTOP_REOPEN_SETTINGS_ID: &str = "desktop-reopen-settings";
 #[cfg(target_os = "macos")]
 pub(crate) const DOCK_SHOW_IN_DOCK_ID: &str = "dock-display-show-in-dock";
@@ -65,31 +59,9 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
         return;
     }
 
-    if let Some(mode) = tray_display_mode_for_item(item_id.as_ref()) {
-        update_tray_display_mode(app, mode);
-        return;
-    }
-
     #[cfg(target_os = "macos")]
     if let Some(mode) = dock_display_mode_for_item(item_id.as_ref()) {
         update_dock_display_mode(app, mode);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn tray_display_mode_for_item(item_id: &str) -> Option<TrayDisplayMode> {
-    Some(match item_id {
-        TRAY_ICON_AND_SESSION_ID => TrayDisplayMode::IconAndSession,
-        TRAY_ACTIVE_USAGE_TEXT_ID => TrayDisplayMode::ActiveUsageText,
-        TRAY_HIDDEN_ID => TrayDisplayMode::Hidden,
-        _ => return None,
-    })
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn update_tray_display_mode(app: &AppHandle, mode: TrayDisplayMode) {
-    if let Err(error) = set_tray_display_mode(app, mode) {
-        eprintln!("Failed to update tray display mode: {error}");
     }
 }
 
@@ -219,38 +191,6 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
         ..Default::default()
     };
 
-    let tray_settings = Submenu::with_items(
-        app,
-        "Tray",
-        true,
-        &[
-            &CheckMenuItem::with_id(
-                app,
-                TRAY_ICON_AND_SESSION_ID,
-                "Icon + Session",
-                true,
-                settings.tray_display_mode == TrayDisplayMode::IconAndSession,
-                None::<&str>,
-            )?,
-            &CheckMenuItem::with_id(
-                app,
-                TRAY_ACTIVE_USAGE_TEXT_ID,
-                "Hourly + Weekly",
-                true,
-                settings.tray_display_mode == TrayDisplayMode::ActiveUsageText,
-                None::<&str>,
-            )?,
-            &CheckMenuItem::with_id(
-                app,
-                TRAY_HIDDEN_ID,
-                "Hidden",
-                true,
-                settings.tray_display_mode == TrayDisplayMode::Hidden,
-                None::<&str>,
-            )?,
-        ],
-    )?;
-
     #[cfg(target_os = "macos")]
     let dock_settings = Submenu::with_items(
         app,
@@ -289,16 +229,11 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
         app,
         "Settings",
         true,
-        &[&tray_settings, &dock_settings, &desktop_reopen_settings],
+        &[&dock_settings, &desktop_reopen_settings],
     )?;
 
     #[cfg(not(target_os = "macos"))]
-    let settings_menu = Submenu::with_items(
-        app,
-        "Settings",
-        true,
-        &[&tray_settings, &desktop_reopen_settings],
-    )?;
+    let settings_menu = Submenu::with_items(app, "Settings", true, &[&desktop_reopen_settings])?;
 
     let window_menu = Submenu::with_items(
         app,

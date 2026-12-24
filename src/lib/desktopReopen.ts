@@ -2,7 +2,6 @@ export type DesktopReopenPreference = "ask" | "always" | "never";
 
 export const DESKTOP_REOPEN_STORAGE_KEY = "desktop-reopen-after-force-close";
 export const CLAUDE_REOPEN_STORAGE_KEY = "claude-reopen-preference";
-export const ANTIGRAVITY_REOPEN_STORAGE_KEY = "antigravity-reopen-preference";
 
 export const KEEP_MINIMIZED_STORAGE_KEY = "desktop-reopen-keep-minimized";
 

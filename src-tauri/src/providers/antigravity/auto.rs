@@ -255,9 +255,7 @@ async fn run_if_due(agy: impl FnOnce() -> Result<Agy>) -> Result<Turn> {
         agy()?.warmup(&mut state, email, &due, &is_wanted).await
     }
     .await;
-    if let Ok(done) = &result {
-        state.remember(&done.quota);
-    }
+    state.take(&result);
     update(|auto| {
         for group in &due {
             let before = started.schedule(*group).clone();
@@ -403,6 +401,20 @@ mod tests {
         assert_eq!(fake.calls("-p"), 1);
         assert_eq!(settings().gemini.failures, 0);
 
+        // Signed out right after the message: the reading before it is not shown.
+        let is_shown = || super::super::last_usage().is_some();
+        let fake = fresh(&[closed()]).await;
+        fake.set("sign-out", "1");
+        switch_on("a@example.com", false);
+        assert!(matches!(run(&fake).await, Turn::Done(_)));
+        assert_eq!((fake.calls("-p"), is_shown()), (1, false));
+        STATE.lock().await.remember(&Fake::parsed(&opened()));
+        assert!(is_shown());
+        fake.set("sign-out", "0");
+        let agy = fake.agy.clone();
+        let read = super::super::read_with(|| Ok(agy), true).await;
+        assert!(read.is_err() && !is_shown());
+
         // The choice for one account does not count for another, whatever auto does.
         let partner_wanted =
             || ["a", "b"].map(|it| is_partner_wanted(&format!("{it}@example.com")));
@@ -490,7 +502,11 @@ mod tests {
                 Group::Gemini.result(gemini, None),
                 Group::Partner.result(partner, None),
             ];
-            Ok(AntigravityWarmup { quota, groups })
+            Ok(AntigravityWarmup {
+                quota,
+                groups,
+                is_signed_out: false,
+            })
         };
         use GroupOutcome::{AlreadyOpen, Skipped, Unconfirmed};
         // Gemini's window ends in two minutes, whatever happens to the other one.
