@@ -97,6 +97,25 @@ pnpm tauri build
 
 The built application will be in `src-tauri/target/release/bundle/`.
 
+### Optional model routing diagnostics
+
+Open **Diagnostics** in the Codex desktop view to compare replies with reference
+models. A match is an estimate and cannot confirm which model served a request.
+Each check uses up to three requests per ChatGPT account and can consume
+subscription quota. API keys are skipped. Stopping a check cannot undo requests
+already sent.
+
+The desktop app needs Node.js 22 or later on its PATH and a separate local
+installation of [Dubias](https://github.com/Ikaleio/dubias) for this check.
+Run the following command in PowerShell (Windows) or a terminal (macOS or Linux).
+
+```sh
+npm install --prefix "$HOME/.local/share/codex-switcher/dubias" --ignore-scripts --no-audit --no-fund lmfpd@0.0.1797940709991
+```
+
+Switcher sends the requests to ChatGPT and passes only numeric replies and
+expected sample sizes to the local scorer. Other features work without Dubias.
+
 ### Run the Dashboard in a Browser
 
 You can also serve the built dashboard over HTTP instead of opening the Tauri shell.

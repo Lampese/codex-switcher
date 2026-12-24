@@ -7,8 +7,10 @@ use std::time::Duration;
 #[cfg(not(target_os = "windows"))]
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
+use tauri::menu::Submenu;
 use tauri::{
-    menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindowBuilder,
     WindowEvent,

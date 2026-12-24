@@ -11,6 +11,7 @@ use crate::types::{
     ImportAccountsSummary, StoredAccount,
 };
 
+#[cfg(not(test))]
 use super::process::ensure_codex_not_running;
 
 use anyhow::Context;

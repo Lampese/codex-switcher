@@ -1,9 +1,12 @@
-import { Fragment, useMemo, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { SwitcherIcon } from "./SwitcherIcon";
+import { Fragment, useLayoutEffect, useRef, useMemo, useState, type ReactNode } from "react";
 import type { UsageInfo } from "../types";
 
 export type AccountSort =
   | "deadline_asc"
   | "deadline_desc"
+  | "weekly_desc"
   | "remaining_desc"
   | "remaining_asc"
   | "subscription_asc"
@@ -17,7 +20,38 @@ interface ListedAccount {
   usage?: UsageInfo;
 }
 
-interface AccountListProps<T extends ListedAccount> {
+export type AccountLayout = "dashboard" | "grid" | "list";
+
+export interface ViewOptions {
+  listToolbar: HTMLDivElement | null;
+  layout: AccountLayout;
+  onLayoutChange: (layout: AccountLayout) => void;
+  refresh: { busy: boolean; run: () => void };
+  auto: { enabled: boolean; disabled: boolean; toggle: () => void };
+}
+
+export interface DashboardRow {
+  expanded: boolean;
+  toggle: () => void;
+  chart: HTMLDivElement | null;
+}
+
+function DashboardControls({ auto, refresh }: Pick<ViewOptions, "auto" | "refresh">) {
+  return (
+    <div className="dash-controls">
+      <div>Auto warm-up
+        <button role="switch" aria-label="Auto warm-up for all accounts" aria-checked={auto.enabled}
+          className="dash-toggle" disabled={auto.disabled} onClick={auto.toggle} />
+      </div>
+      <button className="dash-refresh" title="Refresh all usage" disabled={refresh.busy} onClick={refresh.run}>
+        {refresh.busy ? "Refreshing usage…" : "Refresh all usage"}
+        <SwitcherIcon name="refresh" />
+      </button>
+    </div>
+  );
+}
+
+interface AccountListProps<T extends ListedAccount> extends ViewOptions {
   accounts: T[];
   activeAccount: T | undefined;
   loading: boolean;
@@ -25,7 +59,6 @@ interface AccountListProps<T extends ListedAccount> {
   /** Provider named in the texts, left out for Codex. */
   label?: string;
   emptyHint: string;
-  onAdd: () => void;
   /** `null` while the search is closed. */
   searchQuery: string | null;
   onSearchChange: (query: string) => void;
@@ -37,7 +70,7 @@ interface AccountListProps<T extends ListedAccount> {
    * Without a key of its own, the card of the active account stays in place and
    * shows the new account after a switch.
    */
-  renderCard: (account: T) => ReactNode;
+  renderCard: (account: T, dashboard?: DashboardRow) => ReactNode;
 }
 
 function getPreferredUsedPercent(usage: UsageInfo | undefined): number | null | undefined {
@@ -85,7 +118,17 @@ function sortAccounts<T extends ListedAccount>(accounts: T[], sort: AccountSort)
     return Math.max(0, 100 - usedPercent);
   };
 
+  const weeklyUsed = ({ usage }: T) => {
+    if (usage?.primary_window_minutes === 10080) return usage.primary_used_percent;
+    if (usage?.secondary_window_minutes === 10080) return usage.secondary_used_percent;
+    return null;
+  };
+
   return [...accounts].sort((a, b) => {
+    if (sort === "weekly_desc") {
+      const diff = compareOptionalNumber(weeklyUsed(a), weeklyUsed(b), "asc");
+      if (diff !== 0) return diff;
+    }
     if (
       sort === "subscription_asc" ||
       sort === "subscription_desc"
@@ -149,26 +192,71 @@ export function AccountList<T extends ListedAccount>({
   error,
   label,
   emptyHint,
-  onAdd,
+  listToolbar,
   searchQuery,
   onSearchChange,
   sort,
   onSortChange,
   hasExpiry = false,
+  layout,
+  onLayoutChange,
+  auto,
+  refresh,
   renderCard,
 }: AccountListProps<T>) {
+  const [picked, setPicked] = useState<string | null | undefined>();
+  const [chart, setChart] = useState<HTMLDivElement | null>(null);
   const normalizedQuery = searchQuery?.trim().toLowerCase() ?? "";
   const shownSort = !hasExpiry && sort.startsWith("subscription") ? "deadline_asc" : sort;
   const otherAccounts = useMemo(
     () => sortAccounts(accounts.filter((account) => account !== activeAccount), shownSort),
     [accounts, activeAccount, shownSort]
   );
-  const visibleOtherAccounts = otherAccounts.filter((account) =>
-    matchesSearch(account, normalizedQuery)
-  );
-  const isActiveVisible =
-    activeAccount !== undefined && matchesSearch(activeAccount, normalizedQuery);
+  const matches = (account: T) => matchesSearch(account, normalizedQuery);
+  const visibleOtherAccounts = otherAccounts.filter(matches);
+  const isActiveVisible = activeAccount !== undefined && matches(activeAccount);
+  const visible = isActiveVisible ? [activeAccount, ...visibleOtherAccounts] : visibleOtherAccounts;
+  const selected = picked === null ? null : visible.find((a) => a.id === picked) ?? visible[0];
+  const dashboard = layout === "dashboard";
+  const row = (account: T): DashboardRow | undefined => dashboard ? {
+    expanded: selected === account,
+    toggle: () => setPicked(account === selected ? null : account.id),
+    chart: selected === account ? chart : null,
+  } : undefined;
   const accountsLabel = label ? `${label} accounts` : "accounts";
+
+  const menu = useRef<HTMLDetailsElement>(null);
+  const stack = useRef<HTMLDivElement>(null);
+  const positions = useRef<Map<Element, DOMRect> | null>(null);
+  function closeMenu() {
+    if (!menu.current) return;
+    menu.current.open = false;
+    menu.current.querySelector("summary")?.focus({ preventScroll: true });
+  }
+  function changeLayout(next: AccountLayout) {
+    closeMenu();
+    onLayoutChange(next);
+  }
+  function changeSort(next: AccountSort) {
+    if (stack.current && next !== sort && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const area = stack.current.getBoundingClientRect();
+      positions.current = new Map();
+      for (const card of Array.from(stack.current.children)) {
+        const rect = card.getBoundingClientRect();
+        if (rect.bottom > area.top && rect.top < area.bottom) positions.current.set(card, rect);
+      }
+    }
+    onSortChange(next);
+  }
+  useLayoutEffect(() => {
+    positions.current?.forEach((before, card) => {
+      const after = card.getBoundingClientRect();
+      const dx = before.x - after.x, dy = before.y - after.y;
+      if (dx || dy) card.animate([{ translate: dx + "px " + dy + "px" }, { translate: "0 0" }],
+        { duration: 200, easing: "ease-out" });
+    });
+    positions.current = null;
+  }, [sort]);
 
   if (loading && accounts.length === 0) {
     return (
@@ -190,155 +278,140 @@ export function AccountList<T extends ListedAccount>({
 
   if (accounts.length === 0) {
     return (
-      <div className="text-center py-20">
-        <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
-          <span className="text-3xl">👤</span>
-        </div>
+      <div className="provider-empty text-center">
         <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
           No {accountsLabel} yet
         </h2>
         <p className="text-gray-500 dark:text-gray-400 mb-6">{emptyHint}</p>
-        <button
-          onClick={onAdd}
-          className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
-        >
-          Add Account
-        </button>
+
       </div>
     );
   }
 
   return (
-    <div className="space-y-4">
-      {normalizedQuery && !isActiveVisible && visibleOtherAccounts.length === 0 && (
-        <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
-          <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
-            No matching accounts
-          </h2>
-          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            Try a different account name or email address.
-          </p>
+    <div className="sw-accounts">
+      {listToolbar && createPortal(<>
+      <details ref={menu} className="dash-view" onBlur={e => {
+        if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
+      }} onKeyDown={e => { if (e.key === "Escape") closeMenu(); }}>
+        <summary title="View and sort" aria-label="View and sort"><SwitcherIcon name="view" /></summary>
+        <div className="sw-filters">
+          <select
+            id="other-accounts-sort"
+            value={shownSort}
+            onChange={(e) =>
+              changeSort(e.target.value as AccountSort)
+            }
+            aria-label="Sort other accounts"
+          >
+            <option value="deadline_asc">Reset soonest</option>
+            <option value="deadline_desc">Reset latest</option>
+            <option value="remaining_desc">
+              Most left
+            </option>
+            <option value="remaining_asc">
+              Least left
+            </option>
+            <option value="weekly_desc">Weekly left ↓</option>
+            {hasExpiry && (
+              <>
+                <option value="subscription_asc">
+                  Expires first
+                </option>
+                <option value="subscription_desc">
+                  Expires last
+                </option>
+              </>
+            )}
+          </select>
+          <div className="sw-segment" role="group" aria-label="Account layout">
+            <button title="Dashboard" aria-pressed={dashboard} onClick={() => changeLayout("dashboard")}><SwitcherIcon name="dashboard" /></button>
+            <button title="Grid" aria-pressed={layout === "grid"} onClick={() => changeLayout("grid")}><SwitcherIcon name="grid" /></button>
+            <button title="List" aria-pressed={layout === "list"} onClick={() => changeLayout("list")}><SwitcherIcon name="list" /></button>
+          </div>
         </div>
-      )}
-
-      {searchQuery !== null && (
-        <div className="relative w-full">
-          <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400 dark:text-gray-500">
-            <svg
-              className="h-4 w-4"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              aria-hidden="true"
-            >
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-            </svg>
-          </span>
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(event) => onSearchChange(event.target.value)}
-            placeholder="Search accounts by name or email"
-            aria-label="Search accounts"
-            autoFocus
-            className="w-full rounded-xl border border-gray-300 bg-white py-2.5 pl-10 pr-10 text-sm text-gray-900 shadow-sm transition-colors placeholder:text-gray-400 focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-200 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:border-gray-600 dark:focus:ring-gray-800"
-          />
-          {searchQuery.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onSearchChange("")}
-              aria-label="Clear account search"
-              className="absolute inset-y-0 right-2 flex items-center px-2 text-gray-400 transition-colors hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-200"
-            >
-              <svg
-                className="h-4 w-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                aria-hidden="true"
-              >
-                <path d="m8 8 8 8M16 8l-8 8" strokeLinecap="round" />
-              </svg>
-            </button>
-          )}
-        </div>
-      )}
-
-      {isActiveVisible && (
-        <section>
-          <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
-            Active Account
-          </h2>
-          {renderCard(activeAccount)}
-        </section>
-      )}
-
-      {visibleOtherAccounts.length > 0 && (
-        <section>
-          <div className="flex items-center justify-between gap-3 mb-4">
-            <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-              Other Accounts ({
-                normalizedQuery
-                  ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
-                  : otherAccounts.length
-              })
-            </h2>
-            <div className="flex items-center gap-2">
-              <label htmlFor="other-accounts-sort" className="text-xs text-gray-500 dark:text-gray-400">
-                Sort
-              </label>
-              <div className="relative">
-                <select
-                  id="other-accounts-sort"
-                  value={shownSort}
-                  onChange={(e) =>
-                    onSortChange(e.target.value as AccountSort)
-                  }
-                  className="appearance-none font-sans text-xs sm:text-sm font-medium pl-3 pr-9 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
+      </details>
+          {searchQuery !== null && (
+            <div className="dash-search relative w-full ">
+              <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400 dark:text-gray-500">
+                <svg
+                  className="h-4 w-4"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  aria-hidden="true"
                 >
-                  <option value="deadline_asc">Reset: earliest to latest</option>
-                  <option value="deadline_desc">Reset: latest to earliest</option>
-                  <option value="remaining_desc">
-                    % remaining: highest to lowest
-                  </option>
-                  <option value="remaining_asc">
-                    % remaining: lowest to highest
-                  </option>
-                  {hasExpiry && (
-                    <>
-                      <option value="subscription_asc">
-                        Expiry: earliest to latest
-                      </option>
-                      <option value="subscription_desc">
-                        Expiry: latest to earliest
-                      </option>
-                    </>
-                  )}
-                </select>
-                <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-gray-500 dark:text-gray-400">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+                </svg>
+              </span>
+              {normalizedQuery && <small>{visible.length} of {accounts.length}</small>}
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(event) => onSearchChange(event.target.value)}
+                placeholder="Search accounts"
+                onKeyDown={e => { if (e.key === "Escape") document.querySelector<HTMLButtonElement>('[title="Hide account search"]')?.click(); }}
+                aria-label="Search accounts"
+                autoFocus
+                className="w-full rounded-xl border border-gray-300 bg-white py-2.5 pl-10 pr-10 text-sm text-gray-900 shadow-sm transition-colors placeholder:text-gray-400 focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-200 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:border-gray-600 dark:focus:ring-gray-800"
+              />
+              {searchQuery.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onSearchChange("")}
+                  aria-label="Clear account search"
+                  className="absolute inset-y-0 right-2 flex items-center px-2 text-gray-400 transition-colors hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-200"
+                >
                   <svg
                     className="h-4 w-4"
-                    viewBox="0 0 20 20"
+                    viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
                     strokeWidth="2"
+                    aria-hidden="true"
                   >
-                    <path d="M6 8l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+                    <path d="m8 8 8 8M16 8l-8 8" strokeLinecap="round" />
                   </svg>
-                </span>
-              </div>
+                </button>
+              )}
             </div>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          )}
+
+      </>, listToolbar)}
+      <div className={dashboard ? "dash-board" : undefined} data-interactive={picked !== undefined}>
+        <div className={dashboard ? "dash-accounts" : undefined}>
+          <div ref={stack} className={dashboard ? "dash-stack" : layout === "list" ? "sw-list" : "sw-grid"}
+            tabIndex={dashboard ? 0 : undefined} aria-label="Accounts" role="region">
+            {normalizedQuery && !isActiveVisible && visibleOtherAccounts.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
+                <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
+                  No matching accounts
+                </h2>
+                <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                  Try a different account name or email address.
+                </p>
+              </div>
+            )}
+            {isActiveVisible && renderCard(activeAccount, row(activeAccount))}
             {visibleOtherAccounts.map((account) => (
-              <Fragment key={account.id}>{renderCard(account)}</Fragment>
+              <Fragment key={account.id}>{renderCard(account, row(account))}</Fragment>
             ))}
           </div>
-        </section>
-      )}
+        </div>
+        {dashboard && (
+          <aside className="dash-overview">
+            <div className="dash-stats" ref={setChart}>
+              {(!selected || !hasExpiry) && <>
+                <h2>Usage</h2>
+                <p>{!selected ? "Expand an account to see usage." : "Daily token history is available for ChatGPT accounts only."}</p>
+              </>}
+            </div>
+            <DashboardControls auto={auto} refresh={refresh} />
+          </aside>
+        )}
+      </div>
     </div>
   );
 }

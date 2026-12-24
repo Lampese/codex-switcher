@@ -105,7 +105,7 @@ export function AntigravityTab({
   if (isInstalled === null && !error) return closeDialog || null;
   if (isInstalled === false) {
     return (
-      <div className="py-20 text-center">
+      <div className="provider-empty text-center">
         {closeDialog}
         <h2 className="mb-2 text-xl font-semibold text-gray-900 dark:text-gray-100">
           Antigravity CLI is not installed
@@ -145,9 +145,9 @@ export function AntigravityTab({
       <div className="mb-3 flex min-w-0 items-center gap-2">
         <span className="h-2 w-2 shrink-0 rounded-full bg-green-500" />
         <h3
-          className={`min-w-0 flex-1 truncate font-semibold text-gray-900 dark:text-gray-100 ${isMasked && quota?.email ? "select-none blur-sm" : ""}`}
+          className={"min-w-0 flex-1 truncate font-semibold text-gray-900 dark:text-gray-100"}
         >
-          {quota?.email ?? "Account signed in to Antigravity"}
+          {isMasked ? "Hidden account" : quota?.email ?? "Account signed in to Antigravity"}
         </h3>
         {quota && (
           <button
@@ -241,7 +241,7 @@ export function AntigravityTab({
       )}
       {isAutoElsewhere && (
         <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
-          Auto is on for <span className={isMasked ? "select-none blur-sm" : ""}>{auto?.email}</span>, not for the
+          Auto is on for {isMasked ? "another account" : auto?.email}, not for the
           account shown. To use this one, switch auto off and on again.
         </p>
       )}

@@ -13,7 +13,7 @@ import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { describeSides, describeSwitch, findActive, isTerminalSwitch, needsSignIn } from "../lib/providerSides";
 import { RUNNING_GUARD_PREFIX } from "../lib/providers";
 import { AccountCard } from "./AccountCard";
-import { AccountList, type AccountSort } from "./AccountList";
+import { AccountList, type DashboardRow, type ViewOptions, type AccountSort } from "./AccountList";
 import { CloseAppDialog } from "./CloseAppDialog";
 import { isTauriRuntime, pickCredentialFile, describeFileSource } from "../lib/platform";
 
@@ -54,7 +54,7 @@ export interface ProviderTabViewProps {
   };
   close: ReturnType<typeof useCodexClosePreference>;
   reopen: ReturnType<typeof useDesktopReopen>;
-  listControls: {
+  listControls: ViewOptions & {
     searchQuery: string | null;
     onSearchChange: (query: string) => void;
     sort: AccountSort;
@@ -404,7 +404,7 @@ export function ProviderTabView({
     }
   };
 
-  const renderCard = (account: ProviderAccountWithUsage) => {
+  const renderCard = (account: ProviderAccountWithUsage, dashboard?: DashboardRow) => {
     // The email comes with the first quota, so a name is asked for only after it
     const isNameAsked =
       account.is_name_missing &&
@@ -421,6 +421,8 @@ export function ProviderTabView({
       <AccountCard
         // A name being edited must not end up on the account shown next
         key={account.id}
+        deletePending={deleteConfirmId === account.id}
+        dashboard={dashboard}
         account={account}
         isCurrent={account === activeAccount}
         appName={meta.appName}
@@ -430,6 +432,7 @@ export function ProviderTabView({
         // Only a switch of the desktop app has to close it
         appRunning={hasRunning && !isTerminalSwitch(account) && !needsSignIn(account)}
         masked={maskedIds.has(account.id)}
+        searchResult={!!listControls.searchQuery?.trim()}
         switching={switchingId === account.id}
         switchDisabled={switchingId !== null || closingApp}
         warmingUp={isWarmingAll || warmingUpIds.has(account.id)}
@@ -456,11 +459,6 @@ export function ProviderTabView({
         error={error}
         label={meta.label}
         emptyHint={meta.emptyHint}
-        onAdd={() => {
-          setAddMode("current");
-          setAddError(null);
-          setIsAddOpen(true);
-        }}
         {...listControls}
         renderCard={renderCard}
       />

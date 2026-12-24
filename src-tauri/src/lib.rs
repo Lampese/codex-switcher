@@ -31,11 +31,18 @@ use commands::{
     set_dock_display_mode, set_masked_account_ids, start_login, switch_account, warmup_account,
     warmup_all_accounts,
 };
+#[cfg(target_os = "macos")]
 use tauri::Emitter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        commands::restore_main_window(app);
+    }));
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -103,6 +110,8 @@ pub fn run() {
             cancel_login,
             // Usage
             get_usage,
+            commands::routing::check_routing,
+            commands::routing::stop_routing,
             get_account_usage_stats,
             get_account_reset_credits,
             refresh_account_metadata,

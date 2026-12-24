@@ -43,6 +43,7 @@ impl CapturedDesktop {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
     desktops.iter().map(|desktop| desktop.pid).collect()
 }
