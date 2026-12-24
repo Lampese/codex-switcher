@@ -36,7 +36,7 @@ export interface ProviderTabViewProps {
   onRefreshSingle: (accountId: string) => Promise<UsageInfo | null>;
   onCheckProcesses: () => Promise<ProviderProcessInfo | null>;
   onKillProcesses: (forceClose: boolean) => Promise<KillProviderProcessesResult>;
-  onOpenApp: () => Promise<void>;
+  onOpenApp: (isIntactRequired?: boolean) => Promise<void>;
   onImportCurrent: (name: string, isDesktopExpected?: boolean) => Promise<ProviderAccountInfo>;
   onImportFile: (path: string, name: string) => Promise<ProviderAccountInfo>;
   onClearAuth: () => Promise<void>;
@@ -180,7 +180,9 @@ export function ProviderTabView({
       ? `Could not check whether ${meta.appName} is running. Cancel and try again.`
       : `Checking whether ${meta.appName} is running...`
     : pendingSwitchId === null || pendingAccount
-      ? undefined
+      ? pendingAccount && needsSignIn(pendingAccount)
+        ? `Sign in to this account once in ${meta.appName}, then it can be switched to.`
+        : undefined
       : loading
         ? "Loading the account..."
         : "The account to switch to was not found.";
@@ -240,9 +242,25 @@ export function ProviderTabView({
         return;
       }
 
-      const note = pendingSwitchId ? await onSwitchAccount(pendingSwitchId) : null;
+      const shouldReopen = reopen.available && reopen.reopen;
+      let note: string | null = null;
+      try {
+        if (pendingSwitchId) note = await onSwitchAccount(pendingSwitchId);
+      } catch (err) {
+        if (!shouldReopen) throw err;
+        let message = `Switch failed: ${fmtErr(err)}`;
+        try {
+          await onOpenApp(true);
+        } catch (openErr) {
+          message += `. ${meta.appName} was not reopened: ${fmtErr(openErr)}`;
+        }
+        showToast(message, true);
+        setCloseModalOpen(false);
+        setPendingSwitchId(null);
+        return;
+      }
 
-      if (reopen.available && reopen.reopen) {
+      if (shouldReopen) {
         try {
           await onOpenApp();
           showToast(

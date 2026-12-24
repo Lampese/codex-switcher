@@ -282,9 +282,14 @@ pub async fn provider_kill_processes(
 }
 
 #[tauri::command]
-pub async fn provider_open_app(provider: ProviderKind) -> Result<(), String> {
+pub async fn provider_open_app(
+    provider: ProviderKind,
+    is_intact_required: bool,
+) -> Result<(), String> {
     match provider {
-        ProviderKind::Claude => claude::open_app().await.map_err(|e| format!("{e:#}")),
+        ProviderKind::Claude => claude::open_app(is_intact_required)
+            .await
+            .map_err(|e| format!("{e:#}")),
     }
 }
 

@@ -862,7 +862,7 @@ fn data_dir() -> Option<PathBuf> {
         .into_iter()
         .filter(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("Claude_"))
+                .is_some_and(|name| super::is_claude_package(&name.to_string_lossy()))
         })
         .map(|path| path.join("LocalCache").join("Roaming").join("Claude"))
         .collect();
@@ -886,10 +886,23 @@ fn data_dir() -> Option<PathBuf> {
     None
 }
 
-/// Whether the sign-in read and switched here is the one of the Store version.
+/// The package family whose sign-in is read and switched here, if it is the
+/// Store version's.
 #[cfg(target_os = "windows")]
-pub fn is_store_version() -> bool {
-    data_dir().is_some_and(|dir| dir.components().any(|part| part.as_os_str() == "Packages"))
+pub fn store_package() -> Option<String> {
+    package_of(&data_dir()?)
+}
+
+/// Both `Packages` and `Claude-Data` have a folder named after the package.
+#[cfg(any(target_os = "windows", test))]
+fn package_of(data_dir: &Path) -> Option<String> {
+    let folder = data_dir.ancestors().find(|dir| {
+        dir.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "Packages" || name == "Claude-Data")
+    })?;
+    let name = folder.file_name()?.to_string_lossy().into_owned();
+    super::is_claude_package(&name).then_some(name)
 }
 
 /// The key Claude encrypts its tokens with. It is read once per run and data
@@ -1026,6 +1039,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn the_data_folder_tells_which_windows_package_is_used() {
+        let local = Path::new("/Users/claude_x/AppData/Local");
+        for (folder, package) in [
+            (
+                "Claude-Data/anthropicpbc.claude_fnn82j28hfe8t",
+                Some("anthropicpbc.claude_fnn82j28hfe8t"),
+            ),
+            (
+                "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude",
+                Some("Claude_pzs8sxrjxfjjc"),
+            ),
+            ("Claude-Data/other", None),
+            ("Claude", None),
+        ] {
+            assert_eq!(package_of(&local.join(folder)).as_deref(), package);
+        }
+    }
 
     fn identity(who: &str) -> Identity {
         Identity {

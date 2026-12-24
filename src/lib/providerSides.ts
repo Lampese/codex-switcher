@@ -26,9 +26,11 @@ export function describeSwitch(account: ProviderAccountInfo): string {
   return account.desktop && isTerminalSwitch(account) ? "Switch terminal" : "Switch";
 }
 
-/** The desktop app needs the account to sign in there once, and there is nothing else to switch. */
+/** The account has to sign in once more, because there is nothing to switch to. */
 export function needsSignIn(account: ProviderAccountInfo): boolean {
-  return account.desktop === "missing" && account.terminal !== "saved" && !account.is_active;
+  if (account.is_active) return false;
+  if (!account.desktop && !account.terminal) return true;
+  return account.desktop === "missing" && account.terminal !== "saved";
 }
 
 /**

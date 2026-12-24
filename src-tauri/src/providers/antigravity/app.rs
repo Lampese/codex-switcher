@@ -69,12 +69,17 @@ fn installed_apps() -> Vec<String> {
     folders.into_iter().flatten().map(app).collect()
 }
 
-/// Another program can have the same name, and the app's helpers do.
+/// Another program can have the same name, and the app's helpers do. Besides
+/// Chromium's (`--type=`), these are Node scripts run with the app's own program.
 #[cfg(any(windows, test))]
 fn is_windows_app(path: &str, command: &str, installed: &[String]) -> bool {
     let path = path.trim_start_matches(r"\\?\");
     let is_installed = installed.iter().any(|it| it.eq_ignore_ascii_case(path));
-    is_installed && !command.contains("--type=")
+    // shortcut: knows Node scripts by `--import`, look at the parents if others show up.
+    let is_script = command
+        .split([' ', '='])
+        .any(|argument| argument.trim_matches('"') == "--import");
+    is_installed && !command.contains("--type=") && !is_script
 }
 
 /// Ask the app to quit, or end it when `force` is set.
@@ -148,10 +153,11 @@ pub fn open() -> Result<()> {
     bail!("Antigravity is not installed or could not be opened")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn only_the_app_itself_counts_as_running() {
         let list = "\
@@ -165,6 +171,7 @@ mod tests {
         assert_eq!(app_pids(list), [4820, 4821]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn arguments_of_other_programs_are_not_looked_at() {
         let path = "--exclude=/Applications/Antigravity.app/Contents/MacOS/Antigravity";
@@ -187,6 +194,12 @@ mod tests {
         assert!(is_app(app, app));
         assert!(is_app(&app.to_lowercase(), ""));
         assert!(!is_app(app, &format!("{app} --type=renderer")));
+        for script in ["main.mjs", "launch.mjs"] {
+            let command =
+                format!(r#""{app}" --import file:///C:/a/register_loader.js C:\a\{script}"#);
+            assert!(!is_app(app, &command), "{command}");
+        }
+        assert!(is_app(app, &format!(r#""{app}" C:\work\my--import"#)));
         assert!(!is_app(r"C:\Tools\Antigravity.exe", ""));
         assert!(!is_app("", ""));
     }

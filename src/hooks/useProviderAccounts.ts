@@ -246,9 +246,10 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
     [checkProcesses, provider]
   );
 
-  const openApp = useCallback(async () => {
+  /** With `isIntactRequired` the app stays closed while a cut-off switch cannot be undone. */
+  const openApp = useCallback(async (isIntactRequired = false) => {
     if (!provider) return;
-    await invokeBackend("provider_open_app", { provider });
+    await invokeBackend("provider_open_app", { provider, isIntactRequired });
     setTimeout(() => {
       void checkProcesses();
     }, 1500);

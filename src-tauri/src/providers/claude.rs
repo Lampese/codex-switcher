@@ -921,7 +921,7 @@ pub async fn switch_account(account_id: String, carry_chats: bool) -> Result<Opt
         }
         let is_active = [info.desktop, info.terminal].contains(&Some(SignInState::Active));
         if done.is_empty() && problems.is_empty() && !is_active {
-            bail!("This account has no saved sign-in any more. Sign in with it once in Claude");
+            bail!(NO_SIGN_IN);
         }
         if done.is_empty() && !problems.is_empty() {
             bail!("{}", problems.join(". "));
@@ -1348,9 +1348,24 @@ async fn find_token(
     }
     match desktop_error {
         Some(error) => Err(error),
-        None => bail!(
+        None => {
+            let info = blocking(move || Ok(account_info(&account, &live))).await?;
+            bail!(describe_run_out(&info))
+        }
+    }
+}
+
+const NO_SIGN_IN: &str =
+    "This account has no saved sign-in any more. Sign in with it once in Claude";
+
+/// What to do about an account without a token that works or can be renewed
+/// here. Only Claude Desktop can renew its own.
+fn describe_run_out(info: &ProviderAccountInfo) -> &'static str {
+    match info.desktop {
+        None | Some(SignInState::Missing) => NO_SIGN_IN,
+        Some(_) => {
             "This account's saved sign-in has run out. Switch to it once and Claude renews it"
-        ),
+        }
     }
 }
 
@@ -2251,14 +2266,17 @@ fn find_claude_processes() -> Result<ClaudeProcesses> {
             if process.process_id == my_pid {
                 continue;
             }
-            if is_windows_claude_desktop_process(&process) {
-                found.app.push(process.process_id);
-            } else if is_windows_terminal_path(&process.executable_path) {
-                found.terminals += 1;
+            match windows_process_kind(
+                &process.executable_path,
+                &process.command_line,
+                is_windows_claude_desktop_process(&process),
+            ) {
+                Some(ClaudeProcess::Desktop) => found.app.push(process.process_id),
+                Some(ClaudeProcess::DesktopHelper) => found.helpers.push(process.process_id),
+                Some(ClaudeProcess::Terminal) => found.terminals += 1,
+                None => {}
             }
         }
-        found.app.sort_unstable();
-        found.app.dedup();
     }
 
     Ok(found)
@@ -2267,7 +2285,7 @@ fn find_claude_processes() -> Result<ClaudeProcesses> {
 #[derive(Default)]
 struct ClaudeProcesses {
     app: Vec<u32>,
-    /// On macOS, where they have another name.
+    /// On macOS they have another name, on Windows a `--type=` argument.
     helpers: Vec<u32>,
     terminals: usize,
 }
@@ -2284,7 +2302,6 @@ impl ClaudeProcesses {
     }
 }
 
-#[cfg(unix)]
 #[derive(Debug, PartialEq)]
 enum ClaudeProcess {
     Desktop,
@@ -2414,10 +2431,11 @@ pub fn kill_processes(force_close: bool) -> Result<KillProviderProcessesResult> 
 
         if force_close {
             // Without /T: that would also end what was started from Claude.
-            for &pid in &pids {
+            for pid in pids.iter().chain(&found.helpers) {
                 // Ending the main process ends the others, and then their
                 // numbers may be another program's.
-                if !find_claude_processes()?.app.contains(&pid) {
+                let left = find_claude_processes()?;
+                if !left.app.contains(pid) && !left.helpers.contains(pid) {
                     continue;
                 }
                 let _ = Command::new("taskkill")
@@ -2432,28 +2450,24 @@ pub fn kill_processes(force_close: bool) -> Result<KillProviderProcessesResult> 
         // Quitting stops every running chat first, which can take a while.
         let wait_limit = Duration::from_secs(if force_close { 10 } else { 60 });
         let start = Instant::now();
-        let mut remaining = find_claude_processes()?.app;
+        let mut remaining = find_claude_processes()?.desktop().to_vec();
         while !remaining.is_empty() && start.elapsed() < wait_limit {
             std::thread::sleep(Duration::from_millis(300));
-            remaining = find_claude_processes()?.app;
+            remaining = find_claude_processes()?.desktop().to_vec();
         }
         // Time for Windows to release the cookie file.
         std::thread::sleep(Duration::from_millis(700));
-        let killed_pids: Vec<u32> = pids
+        let killed_pids: Vec<u32> = targeted
             .iter()
             .copied()
             .filter(|pid| !remaining.contains(pid))
-            .collect();
-        let failed_pids: Vec<u32> = pids
-            .iter()
-            .copied()
-            .filter(|pid| remaining.contains(pid))
             .collect();
 
         Ok(KillProviderProcessesResult {
             targeted_count,
             killed_pids,
-            failed_pids,
+            // A helper can be left without the app.
+            failed_pids: remaining,
         })
     }
 
@@ -2468,21 +2482,38 @@ pub fn kill_processes(force_close: bool) -> Result<KillProviderProcessesResult> 
 }
 
 /// Waits for a switch that is under way, and first undoes one that was cut off.
-pub async fn open_app() -> Result<()> {
+/// With `is_intact_required`, Claude stays closed when that does not work.
+pub async fn open_app(is_intact_required: bool) -> Result<()> {
     claim_accounts()?;
     let _guard = SIGN_IN_LOCK.lock().await;
-    blocking(|| {
-        if let Some(desktop) = Desktop::locate() {
-            // Not a reason to stay closed: it may take signing out in Claude.
-            if let Err(error) =
+    blocking(move || {
+        let recovery = match Desktop::locate() {
+            Some(desktop) => {
                 desktop.recover_interrupted_swap(&get_config_dir()?, &desktop_is_closed)
-            {
-                eprintln!("[Claude] {error:#}");
             }
-        }
-        launch_app()
+            None if desktop::has_interrupted_swap(&get_config_dir()?) => Err(anyhow!(
+                "A switch of Claude Desktop was interrupted, and its settings were not found to undo it"
+            )),
+            None => Ok(()),
+        };
+        launch_after(recovery, is_intact_required, launch_app)
     })
     .await
+}
+
+fn launch_after(
+    recovery: Result<()>,
+    is_intact_required: bool,
+    launch: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Err(error) = recovery {
+        if is_intact_required {
+            return Err(error);
+        }
+        // The user asked for Claude, and it may take signing out there.
+        eprintln!("[Claude] {error:#}");
+    }
+    launch()
 }
 
 fn launch_app() -> Result<()> {
@@ -2524,9 +2555,9 @@ fn launch_app() -> Result<()> {
                 .join("Claude.exe"),
         ];
         // With both versions installed, the one whose sign-in is switched here.
-        let is_store_version = desktop::is_store_version();
+        let store_package = desktop::store_package();
         for exe in candidates {
-            if !is_store_version && exe.exists() {
+            if store_package.is_none() && exe.exists() {
                 Command::new(&exe)
                     .spawn()
                     .with_context(|| format!("Failed to launch {}", exe.display()))?;
@@ -2534,7 +2565,7 @@ fn launch_app() -> Result<()> {
             }
         }
 
-        if let Some(app_id) = find_windows_claude_desktop_app_id() {
+        if let Some(app_id) = find_windows_claude_desktop_app_id(store_package.as_deref()) {
             let shell_target = format!("shell:AppsFolder\\{app_id}");
             match crate::commands::windows_native::shell_open(&shell_target) {
                 crate::commands::windows_native::ShellOpen::Opened
@@ -2590,7 +2621,33 @@ fn is_windows_desktop_path(executable: &str) -> bool {
     };
     matches!(folder, "anthropicclaude" | "claude-desktop")
         || folder.starts_with("app-") && parent == "anthropicclaude"
-        || folder == "app" && parent.starts_with("claude_") && folders.next() == Some("windowsapps")
+        || folder == "app" && is_claude_package(parent) && folders.next() == Some("windowsapps")
+}
+
+/// Whether a package's full or family name is the one of Claude Desktop, which
+/// was `Claude_...` before it became `AnthropicPBC.Claude_...`.
+#[cfg(any(target_os = "windows", test))]
+fn is_claude_package(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("claude_") || name.starts_with("anthropicpbc.claude_")
+}
+
+/// Every process of the app has the same program, so its helpers are told apart
+/// by their arguments.
+#[cfg(any(target_os = "windows", test))]
+fn windows_process_kind(
+    executable: &str,
+    command_line: &str,
+    is_desktop: bool,
+) -> Option<ClaudeProcess> {
+    if is_desktop {
+        return Some(if command_line.contains("--type=") {
+            ClaudeProcess::DesktopHelper
+        } else {
+            ClaudeProcess::Desktop
+        });
+    }
+    is_windows_terminal_path(executable).then_some(ClaudeProcess::Terminal)
 }
 
 /// Whether it is Claude Code, but not one that Claude Desktop brings along.
@@ -2598,19 +2655,22 @@ fn is_windows_desktop_path(executable: &str) -> bool {
 fn is_windows_terminal_path(executable: &str) -> bool {
     let path = executable.to_ascii_lowercase();
     path.ends_with(r"\claude.exe")
-        && ![r"\claude\claude-code", r"\resources\"]
+        && ![r"\claude\claude-code", r"\claude-data\", r"\resources\"]
             .iter()
             .any(|folder| path.contains(folder))
 }
 
+/// Of several installed packages, the one of the `preferred` family.
 #[cfg(target_os = "windows")]
-fn find_windows_claude_desktop_app_id() -> Option<String> {
+fn find_windows_claude_desktop_app_id(preferred: Option<&str>) -> Option<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
     let script = r#"
 $ErrorActionPreference = 'Stop'
-foreach ($pkg in (Get-AppxPackage -Name 'Claude*')) {
+$family = $env:CODEX_SWITCHER_CLAUDE_FAMILY
+$packages = @(Get-AppxPackage -Name 'AnthropicPBC.Claude') + @(Get-AppxPackage -Name 'Claude')
+foreach ($pkg in ($packages | Sort-Object { $_.PackageFamilyName -ne $family }, Name)) {
   foreach ($app in (Get-AppxPackageManifest -Package $pkg.PackageFullName).Package.Applications.Application) {
     if ($app.Id) {
       Write-Output ($pkg.PackageFamilyName + '!' + $app.Id)
@@ -2618,7 +2678,7 @@ foreach ($pkg in (Get-AppxPackage -Name 'Claude*')) {
     }
   }
 }
-$start = Get-StartApps | Where-Object { $_.AppID -like 'Claude_*!*' } | Select-Object -First 1
+$start = Get-StartApps | Where-Object { $_.AppID -like 'AnthropicPBC.Claude_*!*' -or $_.AppID -like 'Claude_*!*' } | Sort-Object { ($_.AppID -split '!')[0] -ne $family }, AppID | Select-Object -First 1
 if ($start -and $start.AppID) {
   Write-Output $start.AppID
   exit 0
@@ -2628,6 +2688,10 @@ exit 1
     let output = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env(
+            "CODEX_SWITCHER_CLAUDE_FAMILY",
+            preferred.unwrap_or_default(),
+        )
         .output()
         .ok()?;
     let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -2709,6 +2773,10 @@ mod tests {
             ),
             (
                 r"C:\Users\u\AppData\Roaming\Claude\claude-code\2.1.0\claude.exe",
+                false,
+            ),
+            (
+                r"C:\Users\u\AppData\Local\Claude-Data\anthropicpbc.claude_fnn82j28hfe8t\claude-code\2.1.355\3a052a0fad0a\claude.exe",
                 false,
             ),
             (
@@ -3033,6 +3101,18 @@ mod tests {
         let info = account_info(&store.accounts[1], &now);
         assert_eq!(info.terminal, Some(SignInState::Unknown));
         assert!(!info.is_active);
+    }
+
+    #[test]
+    fn a_switch_is_only_suggested_when_the_desktop_app_can_renew_the_sign_in() {
+        let mut store = ProviderAccountsStore::default();
+        upsert(&mut store, &identity("a", "org"), None);
+        let mut info = ProviderAccountInfo::from_stored(&store.accounts[0], None);
+        assert_eq!(describe_run_out(&info), NO_SIGN_IN);
+        info.desktop = Some(SignInState::Missing);
+        assert_eq!(describe_run_out(&info), NO_SIGN_IN);
+        info.desktop = Some(SignInState::Saved);
+        assert!(describe_run_out(&info).contains("Switch to it once"));
     }
 
     #[test]
@@ -3609,6 +3689,7 @@ mod tests {
             r"C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe",
             r"C:\Users\u\AppData\Local\AnthropicClaude\claude.exe",
             r"C:\Program Files\WindowsApps\Claude_1.2.3_x64__abc\app\Claude.exe",
+            r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_19.56994.1.0_x64__fnn82j28hfe8t\app\claude.exe",
             r"C:\Users\u\AppData\Local\Programs\claude-desktop\Claude.exe",
         ] {
             assert!(is_windows_desktop_path(path), "{path}");
@@ -3621,6 +3702,60 @@ mod tests {
             "claude.exe",
         ] {
             assert!(!is_windows_desktop_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn claude_desktop_on_windows_counts_once_and_closes_with_its_helpers() {
+        let app = r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_19.56994.1.0_x64__fnn82j28hfe8t\app\claude.exe";
+        let kind = |command: &str| windows_process_kind(app, command, is_windows_desktop_path(app));
+        assert_eq!(kind(&format!("\"{app}\"")), Some(ClaudeProcess::Desktop));
+        for helper in ["renderer", "gpu-process", "utility", "crashpad-handler"] {
+            assert_eq!(
+                kind(&format!("\"{app}\" --type={helper} --user-data-dir=x")),
+                Some(ClaudeProcess::DesktopHelper),
+                "{helper}"
+            );
+        }
+
+        let mut found = ClaudeProcesses {
+            app: vec![1],
+            helpers: vec![2, 3],
+            terminals: 0,
+        };
+        assert_eq!(found.desktop(), [1]);
+        found.app.clear();
+        assert_eq!(found.desktop(), [2, 3]);
+    }
+
+    #[test]
+    fn claude_stays_closed_on_its_own_while_a_switch_is_not_undone() {
+        let is_launched = |recovery: Result<()>, is_intact_required: bool| {
+            let mut launched = false;
+            let result = launch_after(recovery, is_intact_required, || {
+                launched = true;
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), launched);
+            launched
+        };
+        assert!(!is_launched(Err(anyhow!("not undone")), true));
+        // An ordinary switch error leaves nothing to undo
+        assert!(is_launched(Ok(()), true));
+        assert!(is_launched(Err(anyhow!("not undone")), false));
+    }
+
+    #[test]
+    fn knows_the_old_and_the_new_windows_package() {
+        for name in [
+            "AnthropicPBC.Claude_fnn82j28hfe8t",
+            "anthropicpbc.claude_fnn82j28hfe8t",
+            "Claude_pzs8sxrjxfjjc",
+        ] {
+            assert!(is_claude_package(name), "{name}");
+        }
+        for name in ["Claude", "Other.Claude_abc", "ClaudeNotes_abc"] {
+            assert!(!is_claude_package(name), "{name}");
         }
     }
 
