@@ -10,7 +10,7 @@
 <h1 align="center">Codex Switcher</h1>
 
 <p align="center">
-  A Desktop Application for Managing Multiple OpenAI <a href="https://github.com/openai/codex">Codex</a> Accounts, and Claude Accounts in Beta<br>
+  A Desktop Application for Managing Multiple OpenAI <a href="https://github.com/openai/codex">Codex</a> Accounts, Claude Accounts (Beta) and a Google Antigravity / Gemini Account (Beta)<br>
   Easily switch between accounts, monitor usage, schedule warm-ups, and stay in control of your quota
 </p>
 
@@ -23,6 +23,8 @@
 ## Features
 
 - **Multi-Account Management** – Add, rename, mask, import, export, and manage multiple Codex accounts in one place
+- **Claude Accounts (Beta)** – Switch between accounts of Claude Desktop and Claude Code, keep your Claude Code chats, watch the 5-hour and weekly limits, and warm accounts up, see [Claude Accounts](#claude-accounts-beta)
+- **Antigravity (Beta)** – Watch the limits of the account signed in to Google Antigravity and warm it up by hand, automatically or at set times. Switching accounts is not available yet, see [Antigravity](#antigravity-beta)
 - **Quick Switching** – Switch between accounts from the main window, native tray menu, or tray popup while preserving rotated ChatGPT sessions
 - **Usage Stats** – View account usage stats for OAuth accounts, including lifetime tokens, daily buckets, streaks, activity insights, and top integrations
 - **Manual Reset Credits** – See available manual reset credits beside each account plan badge, with the closest expiry highlighted as it approaches
@@ -33,8 +35,6 @@
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
 - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
 - **Conversation Recovery** – Optionally continue quota-stopped chats and running macOS and Windows chats interrupted by account switching
-- **Claude Accounts (Beta)** – Switch between accounts of Claude Desktop and Claude Code, keep your Claude Code chats, watch the 5-hour and weekly limits, and warm accounts up, see [Claude Accounts](#claude-accounts-beta)
-- **Antigravity (Beta)** – Watch the limits of the account signed in to Google Antigravity and warm it up by hand, automatically or at set times. Switching accounts is not available yet, see [Antigravity](#antigravity-beta)
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
 
 ## Installation
