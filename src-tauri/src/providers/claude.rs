@@ -901,7 +901,12 @@ pub async fn switch_account(account_id: String, carry_chats: bool) -> Result<Opt
                 "Claude Desktop has no saved sign-in for this account, sign in there once"
                     .to_string(),
             ),
-            (Some(SignInState::Unknown), Seen::Unclear(reason)) => bail!("{reason}"),
+            (Some(SignInState::Unknown), Seen::Unclear(reason)) => {
+                if reason.contains(desktop::QUIT_CLAUDE) && !desktop_is_closed() {
+                    bail!(desktop::RUNNING);
+                }
+                bail!("{reason}");
+            }
             _ => {}
         }
         match (info.terminal, &live.terminal) {
@@ -1323,6 +1328,7 @@ async fn find_token(
     .await?;
     let now = Utc::now().timestamp_millis();
     let mut desktop_error = None;
+    let has_token = tokens.as_ref().is_ok_and(|tokens| !tokens.is_empty());
     let mut usable = match tokens {
         Ok(tokens) => tokens,
         Err(error) => {
@@ -1350,7 +1356,7 @@ async fn find_token(
         Some(error) => Err(error),
         None => {
             let info = blocking(move || Ok(account_info(&account, &live))).await?;
-            bail!(describe_run_out(&info))
+            bail!(describe_run_out(&info, has_token))
         }
     }
 }
@@ -1360,9 +1366,12 @@ const NO_SIGN_IN: &str =
 
 /// What to do about an account without a token that works or can be renewed
 /// here. Only Claude Desktop can renew its own.
-fn describe_run_out(info: &ProviderAccountInfo) -> &'static str {
+fn describe_run_out(info: &ProviderAccountInfo, has_token: bool) -> &'static str {
     match info.desktop {
         None | Some(SignInState::Missing) => NO_SIGN_IN,
+        Some(SignInState::Active | SignInState::Saved) if !has_token => {
+            "Claude Desktop has no Claude Code token for this account, its plan may not include Claude Code. Limits and warm-up are not available"
+        }
         Some(_) => {
             "This account's saved sign-in has run out. Switch to it once and Claude renews it"
         }
@@ -3108,11 +3117,12 @@ mod tests {
         let mut store = ProviderAccountsStore::default();
         upsert(&mut store, &identity("a", "org"), None);
         let mut info = ProviderAccountInfo::from_stored(&store.accounts[0], None);
-        assert_eq!(describe_run_out(&info), NO_SIGN_IN);
+        assert_eq!(describe_run_out(&info, false), NO_SIGN_IN);
         info.desktop = Some(SignInState::Missing);
-        assert_eq!(describe_run_out(&info), NO_SIGN_IN);
+        assert_eq!(describe_run_out(&info, false), NO_SIGN_IN);
         info.desktop = Some(SignInState::Saved);
-        assert!(describe_run_out(&info).contains("Switch to it once"));
+        assert!(describe_run_out(&info, true).contains("Switch to it once"));
+        assert!(describe_run_out(&info, false).contains("no Claude Code token"));
     }
 
     #[test]

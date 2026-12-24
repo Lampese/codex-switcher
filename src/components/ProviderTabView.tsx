@@ -11,6 +11,7 @@ import type {
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { describeSides, describeSwitch, findActive, isTerminalSwitch, needsSignIn } from "../lib/providerSides";
+import { RUNNING_GUARD_PREFIX } from "../lib/providers";
 import { AccountCard } from "./AccountCard";
 import { AccountList, type AccountSort } from "./AccountList";
 import { CloseAppDialog } from "./CloseAppDialog";
@@ -195,16 +196,17 @@ export function ProviderTabView({
     const accountId = account.id;
     setSwitchingId(accountId);
     try {
-      const latest = isTerminalSwitch(account) ? null : await onCheckProcesses();
-      if (latest && !latest.can_switch) {
+      // Tried first, so that the app is not closed for a switch that cannot work
+      const note = await onSwitchAccount(accountId);
+      showToast(note ?? `Switched ${meta.label} account.`, note !== null);
+    } catch (err) {
+      const message = fmtErr(err);
+      if (message.startsWith(RUNNING_GUARD_PREFIX)) {
         setPendingSwitchId(accountId);
         setCloseModalOpen(true);
         return;
       }
-      const note = await onSwitchAccount(accountId);
-      showToast(note ?? `Switched ${meta.label} account.`, note !== null);
-    } catch (err) {
-      showToast(`Switch failed: ${fmtErr(err)}`, true);
+      showToast(`Switch failed: ${message}`, true);
     } finally {
       switchInFlightRef.current = false;
       setSwitchingId(null);
