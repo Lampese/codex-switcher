@@ -8,7 +8,7 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{ensure_chatgpt_tokens_fresh, load_accounts, refresh_chatgpt_tokens};
-use crate::types::{AuthData, AuthMode, StoredAccount};
+use crate::types::{AccountResetCredit, AccountResetCredits, AuthData, AuthMode, StoredAccount};
 
 const CHATGPT_PROFILE_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
 const CHATGPT_RESET_CREDITS_URL: &str =
@@ -64,26 +64,6 @@ pub struct AccountTopInvocation {
     pub plugin_name: Option<String>,
     pub skill_id: Option<String>,
     pub skill_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AccountResetCredits {
-    pub available_count: i64,
-    pub next_expires_at: Option<String>,
-    pub credits: Vec<AccountResetCredit>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AccountResetCredit {
-    pub id: String,
-    pub reset_type: String,
-    pub status: String,
-    pub granted_at: Option<String>,
-    pub expires_at: Option<String>,
-    pub redeem_started_at: Option<String>,
-    pub redeemed_at: Option<String>,
-    pub title: Option<String>,
-    pub description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

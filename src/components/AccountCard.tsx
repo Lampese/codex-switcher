@@ -140,7 +140,7 @@ export function AccountCard({
   );
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState(account.name);
-  const [resetCredits, setResetCredits] = useState<AccountResetCredits | null>(null);
+  const [codexResetCredits, setResetCredits] = useState<AccountResetCredits | null>(null);
   const [resetCreditsError, setResetCreditsError] = useState(false);
   const [resetCreditsFailures, setResetCreditsFailures] = useState(0);
   const [resetCreditsLoading, setResetCreditsLoading] = useState(false);
@@ -242,6 +242,7 @@ export function AccountCard({
   const showSubscriptionStatus =
     account.auth_mode === "chat_g_p_t" && account.plan_type?.toLowerCase() !== "free";
   const subscriptionStatus = getSubscriptionStatus(account.subscription_expires_at);
+  const resetCredits = codexResetCredits ?? account.usage?.reset_credits ?? null;
   const compactResetCredits = !account.is_active;
   const hasResetCredits = getResetCreditsDisplayCount(resetCredits) > 0;
 

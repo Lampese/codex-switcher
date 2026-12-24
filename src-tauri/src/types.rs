@@ -462,8 +462,31 @@ pub struct UsageInfo {
     pub unlimited_credits: Option<bool>,
     /// Credit balance string (e.g., "$10.50")
     pub credits_balance: Option<String>,
+    /// Claude's resets. Those of Codex have a request of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<AccountResetCredits>,
     /// Error message if usage fetch failed
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountResetCredits {
+    pub available_count: i64,
+    pub next_expires_at: Option<String>,
+    pub credits: Vec<AccountResetCredit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountResetCredit {
+    pub id: String,
+    pub reset_type: String,
+    pub status: String,
+    pub granted_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub redeem_started_at: Option<String>,
+    pub redeemed_at: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
 }
 
 impl UsageInfo {
@@ -481,6 +504,7 @@ impl UsageInfo {
             has_credits: None,
             unlimited_credits: None,
             credits_balance: None,
+            reset_credits: None,
             error: Some(error),
         }
     }

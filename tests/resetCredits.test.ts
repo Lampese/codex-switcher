@@ -92,6 +92,22 @@ test("keeps reported count without double counting known resets", () => {
   assert.equal(getResetCreditsDisplayCount(null, now), 0);
 });
 
+test("drops a Claude reset that ends between two readings", () => {
+  const claude = (id: string, expiresAt: string | null) => ({
+    ...credit(id, "available", expiresAt),
+    reset_type: "claude",
+  });
+  const resets: AccountResetCredits = {
+    available_count: 2,
+    next_expires_at: null,
+    credits: [claude("a-1", "2026-12-26T00:00:00Z"), claude("b-1", "2027-01-10T00:00:00Z")],
+  };
+  const countAt = (at: string) => getResetCreditsDisplayCount(resets, Date.parse(at));
+  assert.equal(countAt("2026-12-25T00:00:00Z"), 2);
+  assert.equal(countAt("2026-12-27T00:00:00Z"), 1);
+  assert.equal(countAt("2027-01-11T00:00:00Z"), 0);
+});
+
 test("queues reset checks across accounts, including after a failure", async () => {
   const started: string[] = [];
   let releaseFirst: (() => void) | undefined;

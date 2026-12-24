@@ -36,6 +36,8 @@ export interface UsageInfo {
   has_credits: boolean | null;
   unlimited_credits: boolean | null;
   credits_balance: string | null;
+  /** Claude only: Codex accounts load theirs with `get_account_reset_credits`. */
+  reset_credits?: AccountResetCredits;
   error: string | null;
 }
 

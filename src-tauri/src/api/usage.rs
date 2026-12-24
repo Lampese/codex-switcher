@@ -80,6 +80,7 @@ pub async fn get_account_usage(account: &StoredAccount) -> Result<UsageInfo> {
             has_credits: None,
             unlimited_credits: None,
             credits_balance: None,
+            reset_credits: None,
             error: Some("Usage info not available for API key accounts".to_string()),
         }),
         AuthData::ChatGPT { .. } => get_usage_with_chatgpt_auth(account).await,
@@ -501,6 +502,7 @@ fn convert_payload_to_usage_info(account_id: &str, payload: RateLimitStatusPaylo
         has_credits: credits.as_ref().map(|c| c.has_credits),
         unlimited_credits: credits.as_ref().map(|c| c.unlimited),
         credits_balance: credits.and_then(|c| c.balance),
+        reset_credits: None,
         error: None,
     }
 }
