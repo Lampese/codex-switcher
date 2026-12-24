@@ -2679,9 +2679,10 @@ fn is_windows_terminal_path(executable: &str) -> bool {
             .any(|folder| path.contains(folder))
 }
 
-/// Of several installed packages, the one of the `preferred` family.
+/// Only the package of `family`, if there is one: another one has its own
+/// sign-in, which was not switched.
 #[cfg(target_os = "windows")]
-fn find_windows_claude_desktop_app_id(preferred: Option<&str>) -> Option<String> {
+fn find_windows_claude_desktop_app_id(family: Option<&str>) -> Option<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -2689,7 +2690,7 @@ fn find_windows_claude_desktop_app_id(preferred: Option<&str>) -> Option<String>
 $ErrorActionPreference = 'Stop'
 $family = $env:CODEX_SWITCHER_CLAUDE_FAMILY
 $packages = @(Get-AppxPackage -Name 'AnthropicPBC.Claude') + @(Get-AppxPackage -Name 'Claude')
-foreach ($pkg in ($packages | Sort-Object { $_.PackageFamilyName -ne $family }, Name)) {
+foreach ($pkg in ($packages | Where-Object { -not $family -or $_.PackageFamilyName -eq $family })) {
   foreach ($app in (Get-AppxPackageManifest -Package $pkg.PackageFullName).Package.Applications.Application) {
     if ($app.Id) {
       Write-Output ($pkg.PackageFamilyName + '!' + $app.Id)
@@ -2697,7 +2698,7 @@ foreach ($pkg in ($packages | Sort-Object { $_.PackageFamilyName -ne $family }, 
     }
   }
 }
-$start = Get-StartApps | Where-Object { $_.AppID -like 'AnthropicPBC.Claude_*!*' -or $_.AppID -like 'Claude_*!*' } | Sort-Object { ($_.AppID -split '!')[0] -ne $family }, AppID | Select-Object -First 1
+$start = Get-StartApps | Where-Object { $_.AppID -like 'AnthropicPBC.Claude_*!*' -or $_.AppID -like 'Claude_*!*' } | Where-Object { -not $family -or ($_.AppID -split '!')[0] -eq $family } | Select-Object -First 1
 if ($start -and $start.AppID) {
   Write-Output $start.AppID
   exit 0
@@ -2707,10 +2708,7 @@ exit 1
     let output = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env(
-            "CODEX_SWITCHER_CLAUDE_FAMILY",
-            preferred.unwrap_or_default(),
-        )
+        .env("CODEX_SWITCHER_CLAUDE_FAMILY", family.unwrap_or_default())
         .output()
         .ok()?;
     let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
