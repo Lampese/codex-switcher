@@ -11,7 +11,7 @@ import type {
   UsageInfo,
 } from "./types";
 import { BetaBadge } from "./components/BetaBadge";
-import { PROVIDER_LABELS } from "./lib/providers";
+import { PROVIDER_LABELS, PROVIDER_TABS } from "./lib/providers";
 import { allowQuotaReads, antigravityUsage, readsQuotaAlone } from "./lib/antigravity";
 import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
@@ -807,7 +807,7 @@ function TrayMenu() {
 
       {/* Provider tabs */}
       <div className="flex items-center gap-1 border-b border-gray-100 px-2 py-1.5 dark:border-gray-800">
-        {(["codex", "claude", "antigravity"] as const).map((tab) => {
+        {PROVIDER_TABS.map((tab) => {
           const selected = activeTab === tab;
           return (
             <button
