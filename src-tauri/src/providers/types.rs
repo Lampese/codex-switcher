@@ -82,6 +82,9 @@ pub struct ProviderStoredAccount {
     pub id: String,
     pub provider: ProviderKind,
     pub name: String,
+    /// The user gave the name, so an email found later does not replace it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_name_chosen: bool,
     pub email: Option<String>,
     pub plan_type: Option<String>,
     pub credentials: ProviderCredentials,
@@ -109,6 +112,7 @@ impl ProviderStoredAccount {
             id: Uuid::new_v4().to_string(),
             provider,
             name: resolved_name,
+            is_name_chosen: false,
             email,
             plan_type,
             credentials,
@@ -124,6 +128,9 @@ pub struct ProviderAccountInfo {
     pub id: String,
     pub provider: ProviderKind,
     pub name: String,
+    /// The name is a made-up one, because no email is known.
+    #[serde(default)]
+    pub is_name_missing: bool,
     pub email: Option<String>,
     pub plan_type: Option<String>,
     pub is_active: bool,
@@ -169,6 +176,7 @@ impl ProviderAccountInfo {
             id: account.id.clone(),
             provider: account.provider,
             name: account.name.clone(),
+            is_name_missing: false,
             email: account.email.clone(),
             plan_type: account.plan_type.clone(),
             is_active: active_id == Some(&account.id),

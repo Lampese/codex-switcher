@@ -405,6 +405,16 @@ export function ProviderTabView({
   };
 
   const renderCard = (account: ProviderAccountWithUsage) => {
+    // The email comes with the first quota, so a name is asked for only after it
+    const isNameAsked =
+      account.is_name_missing &&
+      account.usage &&
+      !account.usageLoading &&
+      !maskedIds.has(account.id);
+    const details = [
+      describeSides(account),
+      isNameAsked && "No email known, click the name to change it",
+    ].filter(Boolean);
     const isAuto =
       !!autoWarmup && (autoWarmup.isAllEnabled || autoWarmup.accountIds.includes(account.id));
     return (
@@ -414,7 +424,7 @@ export function ProviderTabView({
         account={account}
         isCurrent={account === activeAccount}
         appName={meta.appName}
-        details={describeSides(account)}
+        details={details.join(" · ") || null}
         switchLabel={describeSwitch(account)}
         needsSignIn={needsSignIn(account)}
         // Only a switch of the desktop app has to close it
@@ -506,7 +516,7 @@ export function ProviderTabView({
                   type="text"
                   value={addName}
                   onChange={(e) => setAddName(e.target.value)}
-                  placeholder="Leave blank to use email"
+                  placeholder="Leave blank to use the email, if Claude tells it"
                   className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none focus:border-gray-400"
                 />
               </div>

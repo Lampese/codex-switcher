@@ -217,6 +217,7 @@ pub fn rename_provider_account(
         }
         let account = find_account(store, account_id)?;
         account.name = trimmed;
+        account.is_name_chosen = true;
         Ok(account.clone())
     })
 }

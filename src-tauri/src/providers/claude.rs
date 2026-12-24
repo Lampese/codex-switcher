@@ -373,9 +373,13 @@ fn upsert<'a>(
 fn add_email(store: &mut ProviderAccountsStore, index: usize, email: String) {
     let account = &mut store.accounts[index];
     let email = account.email.get_or_insert(email).clone();
-    if is_placeholder(&account.name) {
+    if has_made_up_name(account) {
         store.accounts[index].name = unique_account_name(store, &email);
     }
+}
+
+fn has_made_up_name(account: &ProviderStoredAccount) -> bool {
+    !account.is_name_chosen && is_placeholder(&account.name)
 }
 
 /// "Claude account" or "Claude account (2)", but not a name that only starts so.
@@ -657,6 +661,7 @@ pub async fn list_accounts() -> Result<Vec<ProviderAccountInfo>> {
 
 fn account_info(account: &ProviderStoredAccount, live: &Live) -> ProviderAccountInfo {
     let mut info = ProviderAccountInfo::from_stored(account, None);
+    info.is_name_missing = account.email.is_none() && has_made_up_name(account);
     let (
         ProviderCredentials::Claude {
             terminal,
@@ -740,9 +745,13 @@ pub async fn import_current_account(
 
 fn rename_if_given(store: &mut ProviderAccountsStore, index: usize, name: &str) {
     let name = name.trim();
-    if !name.is_empty() && store.accounts[index].name != name {
+    if name.is_empty() {
+        return;
+    }
+    if store.accounts[index].name != name {
         store.accounts[index].name = unique_account_name(store, name);
     }
+    store.accounts[index].is_name_chosen = true;
 }
 
 /// The sign-in is renewed right away: only that shows that it works and whose it
@@ -1364,14 +1373,15 @@ async fn find_token(
 const NO_SIGN_IN: &str =
     "This account has no saved sign-in any more. Sign in with it once in Claude";
 
+/// There is nothing to warm up then, so it is not a failure.
+pub const NO_CLAUDE_CODE: &str = "Claude Desktop has no Claude Code token for this account, its plan may not include Claude Code. Limits and warm-up are not available";
+
 /// What to do about an account without a token that works or can be renewed
 /// here. Only Claude Desktop can renew its own.
 fn describe_run_out(info: &ProviderAccountInfo, has_token: bool) -> &'static str {
     match info.desktop {
         None | Some(SignInState::Missing) => NO_SIGN_IN,
-        Some(SignInState::Active | SignInState::Saved) if !has_token => {
-            "Claude Desktop has no Claude Code token for this account, its plan may not include Claude Code. Limits and warm-up are not available"
-        }
+        Some(SignInState::Active | SignInState::Saved) if !has_token => NO_CLAUDE_CODE,
         Some(_) => {
             "This account's saved sign-in has run out. Switch to it once and Claude renews it"
         }
@@ -3122,7 +3132,7 @@ mod tests {
         assert_eq!(describe_run_out(&info, false), NO_SIGN_IN);
         info.desktop = Some(SignInState::Saved);
         assert!(describe_run_out(&info, true).contains("Switch to it once"));
-        assert!(describe_run_out(&info, false).contains("no Claude Code token"));
+        assert_eq!(describe_run_out(&info, false), NO_CLAUDE_CODE);
     }
 
     #[test]
@@ -3456,6 +3466,37 @@ mod tests {
             assert_eq!(store.accounts[0].name, expected);
             assert_eq!(store.accounts[0].email.as_deref(), Some("a@example.com"));
         }
+    }
+
+    #[test]
+    fn chosen_name_stays_even_when_it_looks_made_up() {
+        let who = identity("a", "org");
+        let mut store = ProviderAccountsStore::default();
+        upsert(&mut store, &who, None);
+        let is_missing = |store: &ProviderAccountsStore| {
+            account_info(&store.accounts[0], &live(Some(who.clone()), None)).is_name_missing
+        };
+        assert!(is_missing(&store));
+
+        rename_if_given(&mut store, 0, " ");
+        assert!(is_missing(&store));
+        rename_if_given(&mut store, 0, "Claude account (3)");
+        assert!(!is_missing(&store));
+        // Looked up again and again, also after a restart.
+        for _ in 0..2 {
+            add_email(&mut store, 0, "a@example.com".into());
+            store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+            assert_eq!(store.accounts[0].name, "Claude account (3)");
+            assert_eq!(store.accounts[0].email.as_deref(), Some("a@example.com"));
+        }
+
+        // An account saved by an earlier version has no such note.
+        let mut old = serde_json::to_value(&store).unwrap();
+        let account = old["accounts"][0].as_object_mut().unwrap();
+        assert!(account.remove("is_name_chosen").is_some());
+        let mut old: ProviderAccountsStore = serde_json::from_value(old).unwrap();
+        add_email(&mut old, 0, "a@example.com".into());
+        assert_eq!(old.accounts[0].name, "a@example.com");
     }
 
     #[test]
