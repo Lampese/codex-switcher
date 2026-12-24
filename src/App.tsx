@@ -11,8 +11,9 @@ import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { readsQuotaAlone } from "./lib/antigravity";
+import { selectTrayTab } from "./lib/trayTitle";
 import { PROVIDER_LABELS } from "./lib/providers";
-import { ANTIGRAVITY_REOPEN_STORAGE_KEY, CLAUDE_REOPEN_STORAGE_KEY, desktopReopenArgs, finishForceClose } from "./lib/desktopReopen";
+import { CLAUDE_REOPEN_STORAGE_KEY, desktopReopenArgs, finishForceClose } from "./lib/desktopReopen";
 import { ANTIGRAVITY_CLOSE_PREFERENCE_STORAGE_KEY, CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountList, type AccountSort } from "./components/AccountList";
@@ -234,6 +235,15 @@ function App() {
       .then(setOnlyAppTab)
       .catch(() => {});
   }, []);
+  // A click reports its tab itself, also one on the tab already shown
+  const shownAlone = pickedTab === null ? activeProvider : null;
+  useEffect(() => {
+    if (shownAlone) selectTrayTab(shownAlone, false);
+  }, [shownAlone]);
+  const pickTab = (tab: ProviderTab) => {
+    setActiveProvider(tab);
+    selectTrayTab(tab, true);
+  };
   const activeExternalProvider = activeProvider === "claude" ? activeProvider : null;
   // Its account is chosen in Antigravity itself, so there is no list to manage
   const isAntigravity = activeProvider === "antigravity";
@@ -743,16 +753,11 @@ function App() {
     CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY,
     codexClose.preference
   );
-  const antigravityReopen = useDesktopReopen(
-    antigravityCloseOpen,
-    ANTIGRAVITY_REOPEN_STORAGE_KEY,
-    !isLinux,
-    desktopReopen.preference
-  );
   const antigravityClose = useCodexClosePreference(
     antigravityCloseOpen,
     ANTIGRAVITY_CLOSE_PREFERENCE_STORAGE_KEY,
-    codexClose.preference
+    codexClose.preference,
+    true
   );
   const savePreference = (save: () => void) => {
     try {
@@ -1872,7 +1877,7 @@ function App() {
                 <button
                   key={tab}
                   type="button"
-                  onClick={() => setActiveProvider(tab)}
+                  onClick={() => pickTab(tab)}
                   className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
                     isSelected
                       ? "bg-gray-900 text-white shadow-sm dark:bg-gray-100 dark:text-gray-900"
@@ -2025,7 +2030,6 @@ function App() {
             isCloseOpen={antigravityCloseOpen}
             setIsCloseOpen={setAntigravityCloseOpen}
             close={antigravityClose}
-            reopen={antigravityReopen}
             showToast={showWarmupToast}
           />
         )}
@@ -2175,7 +2179,7 @@ function App() {
         <SettingsModal
           codex={{ close: codexClose, reopen: desktopReopen }}
           claude={{ close: claudeClose, reopen: claudeReopen }}
-          antigravity={{ close: antigravityClose, reopen: antigravityReopen }}
+          antigravityClose={antigravityClose}
           savePreference={savePreference}
           autoResumeSessions={autoResumeSessions}
           onAutoResumeSessionsChange={saveAutoResumeSessions}

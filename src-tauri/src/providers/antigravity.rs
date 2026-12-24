@@ -57,6 +57,7 @@ const SWITCHED_OFF: &str = "it was switched off";
 /// A window that opens gets the last reading if it is not older than this.
 const FRESH_SECS: i64 = 5 * 60;
 /// Nothing reads the quota in the background, so the menu bar soon lets go of it.
+const SIGNED_OUT: &str = "Sign in to Antigravity first";
 const SHOWN_SECS: i64 = 10 * 60;
 
 /// The last reading, also while `agy` runs.
@@ -168,6 +169,9 @@ pub struct GroupWarmup {
 pub struct AntigravityWarmup {
     quota: AntigravityQuota,
     groups: Vec<GroupWarmup>,
+    /// Nobody is signed in any more, so the quota is an old one.
+    #[serde(skip)]
+    is_signed_out: bool,
 }
 
 /// Whether `agy` is installed. Looks at the disk only and does not run it.
@@ -200,9 +204,13 @@ async fn read_with(agy: impl FnOnce() -> Result<Agy>, is_asked: bool) -> Result<
     if !is_asked && state.failed_at.is_some_and(|at| now - at < FRESH_SECS) {
         bail!("Could not read the usage a moment ago. Select ↻ to try again");
     }
-    let quota = agy()?.read(&mut state).await?;
-    state.remember(&quota);
-    Ok(quota)
+    let result = agy()?.read(&mut state).await;
+    match &result {
+        Ok(quota) => state.remember(quota),
+        Err(error) if is_signed_out(error) => state.forget(),
+        Err(_) => {}
+    }
+    result
 }
 
 /// Send one short message to Gemini if its 5-hour window is closed, and to
@@ -244,9 +252,9 @@ async fn warmup_wanted(
     let mut groups = vec![Group::Gemini, Group::Partner];
     groups.retain(|group| is_wanted(*group));
     ensure!(!groups.is_empty(), SWITCHED_OFF);
-    let done = agy()?.warmup(&mut state, email, &groups, is_wanted).await?;
-    state.remember(&done.quota);
-    Ok(done)
+    let result = agy()?.warmup(&mut state, email, &groups, is_wanted).await;
+    state.take(&result);
+    result
 }
 
 fn find_agy() -> Option<PathBuf> {
@@ -374,7 +382,7 @@ impl Agy {
     async fn quota(&self) -> Result<AntigravityQuota> {
         let read_at = Utc::now().timestamp();
         let run = self.run(&["usage", "--json"]).await?;
-        if !run.is_ok {
+        if !is_answer(&run) {
             bail!(explain(&run));
         }
         let buckets = parse_buckets(&run.stdout)?;
@@ -414,6 +422,7 @@ impl Agy {
             return Ok(AntigravityWarmup {
                 quota: before,
                 groups: Vec::new(),
+                is_signed_out: false,
             });
         }
         ensure!(
@@ -469,6 +478,7 @@ impl Agy {
             return Ok(AntigravityWarmup {
                 quota: before,
                 groups,
+                is_signed_out: false,
             });
         }
 
@@ -482,6 +492,7 @@ impl Agy {
         let mut accepted = Vec::new();
         // Set once it is not certain any more which account is signed in.
         let mut is_unsure = false;
+        let mut is_signed_out = false;
         for group in closed {
             if !is_wanted(group) {
                 groups.push(stopped(group));
@@ -506,6 +517,12 @@ impl Agy {
             let now = Utc::now().timestamp();
             state.sent.push((email.clone(), group, now));
             match self.send(&model).await {
+                // The log can still name the account.
+                Ok(run) if !is_answer(&run) && explain(&run) == SIGNED_OUT => {
+                    is_unsure = true;
+                    is_signed_out = true;
+                    fail(SIGNED_OUT.to_string());
+                }
                 Ok(run) if run.sign_in.as_ref() != Some(&sign_in) => {
                     is_unsure = true;
                     fail(
@@ -526,9 +543,11 @@ impl Agy {
         if !accepted.is_empty() && !is_unsure {
             tokio::time::sleep(self.settle).await;
             let quota = match accepted.iter().any(|(group, _)| is_wanted(*group)) {
-                true => self.quota().await.ok(),
-                false => None,
+                true => self.quota().await.map(Some),
+                false => Ok(None),
             };
+            is_signed_out = quota.as_ref().is_err_and(self::is_signed_out);
+            let quota = quota.ok().flatten();
             after = quota.filter(|after| after.sign_in.as_ref() == Some(&sign_in));
         }
         for (group, sent_at) in accepted {
@@ -548,6 +567,7 @@ impl Agy {
         Ok(AntigravityWarmup {
             quota: after.unwrap_or(before),
             groups,
+            is_signed_out,
         })
     }
 
@@ -610,7 +630,7 @@ fn explain(run: &Run) -> String {
     let text = format!("{} {}", error.unwrap_or_default(), run.stderr.trim());
     let lower = text.to_lowercase();
     if lower.contains("sign in") || lower.contains("authentication required") {
-        return "Sign in to Antigravity first".to_string();
+        return SIGNED_OUT.to_string();
     }
     if lower.contains("unexpected argument") || lower.contains("unknown command") {
         return "This version of agy is too old. Run: agy update".to_string();
@@ -705,16 +725,31 @@ pub fn last_usage() -> Option<UsageInfo> {
     let last = LAST.lock().unwrap_or_else(|error| error.into_inner());
     let last = last.as_ref()?;
     let now = Utc::now().timestamp();
-    let usage = (now - last.read_at < SHOWN_SECS).then(|| last.usage())?;
-    // After the reset the percentage is wrong.
-    let is_current = usage.primary_resets_at.is_none_or(|at| at > now);
-    is_current.then_some(usage)
+    (now - last.read_at < SHOWN_SECS).then(|| last.usage().only_current(now, true))
+}
+
+fn is_signed_out(error: &anyhow::Error) -> bool {
+    error.to_string() == SIGNED_OUT
 }
 
 impl State {
     fn remember(&mut self, quota: &AntigravityQuota) {
         self.last = Some(quota.clone());
         *LAST.lock().unwrap_or_else(|error| error.into_inner()) = Some(quota.clone());
+    }
+
+    /// The last reading belongs to nobody any more.
+    fn forget(&mut self) {
+        self.last = None;
+        *LAST.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    fn take(&mut self, result: &Result<AntigravityWarmup>) {
+        match result {
+            Ok(done) if !done.is_signed_out => self.remember(&done.quota),
+            Err(error) if !is_signed_out(error) => {}
+            _ => self.forget(),
+        }
     }
 }
 
@@ -848,6 +883,7 @@ mod tests {
 
     /// Answers with the files in its own folder: `usage-1`, `usage-2` and so on
     /// (the last one stays), `account-usage` and `account-send` name the account.
+    /// With `sign-out` nobody is signed in any more once a message was sent.
     const SCRIPT: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 log=$2
@@ -859,6 +895,7 @@ case "$1" in
 usage)
   n=$(grep -c '^usage' "$dir/calls")
   while [ ! -f "$dir/usage-$n" ]; do n=$((n - 1)); done
+  [ -f "$dir/sign-out" ] && grep -q '^-p' "$dir/calls" && { echo '{"status":"ERROR","error":"Please sign in"}'; exit "$(cat "$dir/sign-out")"; }
   say "usage-$n"; cat "$dir/usage-$n" ;;
 models)
   say models
@@ -866,6 +903,7 @@ models)
   printf 'gemini-4-neon-low   A\ngemini-3-flash-low   B\ngemini-4-hydrogen-low   C\nclaude-opus-5-5-low   D\nclaude-sonnet-5-5-low   E\n' ;;
 -p)
   say send
+  [ -f "$dir/refuse-sign-in" ] && { echo '{"status":"ERROR","error":"authentication required"}'; exit "$(cat "$dir/refuse-sign-in")"; }
   [ -f "$dir/slow-send" ] && sleep 1
   [ -f "$dir/hang" ] && { sleep 60 & echo $! > "$dir/helper"; wait; }
   [ -f "$dir/refuse" ] && case "$*" in *"$(cat "$dir/refuse")"*) true ;; *) false ;; esac && { echo '{"status":"ERROR","error":"quota"}'; exit 1; }
@@ -1110,6 +1148,20 @@ esac
         fake.state.last = Some(stale);
         assert_eq!(fake.warmup().await, [GroupOutcome::AlreadyOpen; 2]);
         assert_eq!((fake.calls("-p"), fake.calls("usage")), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn sign_out_during_a_message_stops_the_next_one() {
+        for exit_code in ["1", "0"] {
+            let mut fake = Fake::new(&[quota(1.into(), Value::Null, 0.8)]);
+            fake.set("refuse-sign-in", exit_code);
+            let done = fake.try_warmup().await.unwrap();
+            assert!(done.is_signed_out);
+            assert_eq!(fake.calls("-p"), 1);
+            let outcomes: Vec<_> = done.groups.iter().map(|group| group.outcome).collect();
+            assert_eq!(outcomes, [GroupOutcome::Failed; 2]);
+            assert_eq!(done.groups[0].detail.as_deref(), Some(SIGNED_OUT));
+        }
     }
 
     #[test]

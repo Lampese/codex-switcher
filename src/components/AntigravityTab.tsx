@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import type { useAntigravity } from "../hooks/useAntigravity";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
-import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { antigravityUsage } from "../lib/antigravity";
 import { invokeBackend, openExternalUrl } from "../lib/platform";
 import { CloseAppDialog } from "./CloseAppDialog";
@@ -17,7 +16,6 @@ interface AntigravityTabProps {
   isCloseOpen: boolean;
   setIsCloseOpen: (isOpen: boolean) => void;
   close: ReturnType<typeof useCodexClosePreference>;
-  reopen: ReturnType<typeof useDesktopReopen>;
   showToast: (message: string, isError?: boolean) => void;
 }
 
@@ -28,7 +26,6 @@ export function AntigravityTab({
   isCloseOpen,
   setIsCloseOpen,
   close,
-  reopen,
   showToast,
 }: AntigravityTabProps) {
   const { isInstalled, checkInstalled, quota, auto, changeAuto, running, error, mayReadAlone } = antigravity;
@@ -56,8 +53,8 @@ export function AntigravityTab({
     setCloseError(null);
     try {
       try {
-        close.rememberSelection();
-        reopen.rememberSelection();
+        // Otherwise the choice is only for this time
+        if (close.remember) close.rememberSelection();
       } catch (err) {
         showToast(`Could not save preference: ${String(err)}`, true);
       }
@@ -68,28 +65,13 @@ export function AntigravityTab({
         return;
       }
       if (after.count > 0) {
-        const isMethodShown = close.preference === "ask" && !close.remember;
         setCloseError(
-          "Antigravity is still running." +
-            (close.forceClose
-              ? ""
-              : isMethodShown
-                ? " Try again with Force close."
-                : " Force close can be chosen in Settings.")
+          `Antigravity is still running.${close.forceClose ? "" : " Try again with Force close."}`
         );
         return;
       }
       setIsCloseOpen(false);
-      if (!(reopen.available && reopen.reopen)) {
-        showToast("Closed Antigravity.");
-        return;
-      }
-      try {
-        await invokeBackend("antigravity_open_app");
-        showToast("Antigravity restarted.");
-      } catch (err) {
-        showToast(`Closed Antigravity, but reopening it failed: ${String(err)}`, true);
-      }
+      showToast("Closed Antigravity.");
     } catch (err) {
       setCloseError(String(err));
     } finally {
@@ -111,8 +93,8 @@ export function AntigravityTab({
             : undefined
       }
       error={closeError}
-      close={close}
-      reopen={reopen}
+      // The choice is always offered, with the saved one selected
+      close={{ ...close, preference: "ask" }}
       isClosing={isClosing}
       busy={isClosing}
       onCancel={() => setIsCloseOpen(false)}

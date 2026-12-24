@@ -6,11 +6,13 @@ import {
   type CodexClosePreference,
 } from "../lib/codexClosePreference";
 
-/** `inherited` applies while no own choice is saved under `storageKey`; saving `null` returns to it. */
+/** `inherited` applies while no own choice is saved under `storageKey`; saving `null` returns to it.
+ * With `isAlwaysOffered` the choice shows also when one is saved, and first counts for this time only. */
 export function useCodexClosePreference(
   confirmOpen: boolean,
   storageKey = CODEX_CLOSE_PREFERENCE_STORAGE_KEY,
   inherited: CodexClosePreference = "ask",
+  isAlwaysOffered = false,
 ) {
   const [saved, setSaved] = useState<CodexClosePreference | null>(() => {
     try {
@@ -27,8 +29,8 @@ export function useCodexClosePreference(
   useEffect(() => {
     if (!confirmOpen) return;
     setForceClose(preference === "force");
-    setRemember(preference !== "ask");
-  }, [confirmOpen, preference]);
+    setRemember(preference !== "ask" && !isAlwaysOffered);
+  }, [confirmOpen, isAlwaysOffered, preference]);
 
   const savePreference = useCallback((value: CodexClosePreference | null) => {
     if (value === null) window.localStorage.removeItem(storageKey);
@@ -38,7 +40,8 @@ export function useCodexClosePreference(
 
   const rememberSelection = () => {
     const next = rememberedCodexClosePreference(forceClose, remember);
-    if (next !== preference) savePreference(next);
+    // There an inherited choice can be kept as an own one
+    if (next !== (isAlwaysOffered ? saved : preference)) savePreference(next);
   };
 
   return {

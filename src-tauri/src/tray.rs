@@ -25,7 +25,7 @@ use crate::{
         antigravity, claude,
         types::{ProviderAccountInfo, SignInState},
     },
-    types::{AccountsStore, TrayDisplayMode, UsageInfo},
+    types::{AccountsStore, TrayApp, TrayDisplayMode, TrayLimits, TrayTitle, UsageInfo},
 };
 
 static TRAY_USAGE: LazyLock<Mutex<HashMap<String, UsageInfo>>> =
@@ -34,6 +34,8 @@ static TRAY_USAGE: LazyLock<Mutex<HashMap<String, UsageInfo>>> =
 static IS_ANTIGRAVITY_SHOWN: AtomicBool = AtomicBool::new(false);
 /// Claude's account that the title is about.
 static CLAUDE_IN_USE: Mutex<Option<String>> = Mutex::new(None);
+/// The tab shown in the windows, and whether the user picked it.
+static SELECTED_TAB: Mutex<Option<(TrayApp, bool)>> = Mutex::new(None);
 static TRAY_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static TRAY_SWITCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -266,6 +268,21 @@ pub fn refresh_claude_title<R: Runtime>(app: &AppHandle<R>, account_id: &str) {
     }
 }
 
+fn selected_tab() -> Option<TrayApp> {
+    SELECTED_TAB.lock().ok()?.map(|(app, _)| app)
+}
+
+/// A tab that a window shows by itself never replaces one that the user picked.
+pub fn select_tab<R: Runtime>(app: &AppHandle<R>, tab: TrayApp, is_picked: bool) {
+    if let Ok(mut selected) = SELECTED_TAB.lock() {
+        if !is_picked && selected.is_some_and(|(_, was_picked)| was_picked) {
+            return;
+        }
+        *selected = Some((tab, is_picked));
+    }
+    refresh_title(app);
+}
+
 /// Windows shows no title.
 fn refresh_title<R: Runtime>(app: &AppHandle<R>) {
     if cfg!(not(target_os = "windows")) {
@@ -479,12 +496,19 @@ fn refresh_menu_on_main_thread<R: Runtime>(app: &AppHandle<R>) {
         .and_then(|store| {
             let settings = load_app_settings().unwrap_or_default();
             let antigravity = antigravity::last_usage();
-            IS_ANTIGRAVITY_SHOWN.store(antigravity.is_some(), Ordering::Relaxed);
+            let is_shown = antigravity.is_some()
+                && settings.tray_display_mode != TrayDisplayMode::Hidden
+                && settings
+                    .tray_title
+                    .shows(TrayApp::Antigravity, selected_tab());
+            IS_ANTIGRAVITY_SHOWN.store(is_shown, Ordering::Relaxed);
             let title = tray_title(
                 codex_in_use(store.active_account_id.as_deref()),
                 claude_in_use(),
                 antigravity.map(Some),
                 settings.tray_display_mode,
+                &settings.tray_title,
+                selected_tab(),
             );
             let menu = build_menu(app, &store).map_err(|error| error.to_string())?;
             Ok((menu, title, settings.tray_display_mode))
@@ -504,6 +528,8 @@ fn refresh_tray_display<R: Runtime>(
     mode: TrayDisplayMode,
     title: Option<&str>,
 ) {
+    // On macOS `None` would leave the old text in place.
+    let title = title.unwrap_or_default();
     match mode {
         TrayDisplayMode::IconAndSession => {
             if let Err(error) = tray.set_visible(true) {
@@ -522,7 +548,7 @@ fn refresh_tray_display<R: Runtime>(
             if let Err(error) = tray.set_icon(Some(tray_icon_for_theme(current_system_theme()))) {
                 eprintln!("Failed to refresh tray icon: {error}");
             }
-            if let Err(error) = tray.set_title(title) {
+            if let Err(error) = tray.set_title(Some(title)) {
                 eprintln!("Failed to refresh tray title: {error}");
             }
         }
@@ -530,15 +556,22 @@ fn refresh_tray_display<R: Runtime>(
             if let Err(error) = tray.set_visible(true) {
                 eprintln!("Failed to show tray icon: {error}");
             }
+            // Without a text there would be nothing left to click.
             #[cfg(target_os = "macos")]
-            if let Err(error) = tray.set_icon(None) {
-                eprintln!("Failed to hide tray icon: {error}");
+            {
+                let icon = title.is_empty().then_some(TRAY_ICON);
+                if let Err(error) = tray.set_icon(icon) {
+                    eprintln!("Failed to refresh tray icon: {error}");
+                }
+                if let Err(error) = tray.set_icon_as_template(true) {
+                    eprintln!("Failed to refresh tray icon template mode: {error}");
+                }
             }
             #[cfg(target_os = "windows")]
             if let Err(error) = tray.set_icon(Some(tray_icon_for_theme(current_system_theme()))) {
                 eprintln!("Failed to refresh tray icon: {error}");
             }
-            if let Err(error) = tray.set_title(title) {
+            if let Err(error) = tray.set_title(Some(title)) {
                 eprintln!("Failed to refresh tray title: {error}");
             }
         }
@@ -575,44 +608,71 @@ fn claude_in_use() -> InUse {
     Some(claude::last_usage(&account_id))
 }
 
-/// With several apps in use there is only room for the session of each.
+/// `None` when there is nothing to show. A single app is named only while its tab is
+/// followed, as it changes then.
 fn tray_title(
     codex: InUse,
     claude: InUse,
     antigravity: InUse,
     mode: TrayDisplayMode,
+    choice: &TrayTitle,
+    selected_tab: Option<TrayApp>,
 ) -> Option<String> {
     if mode == TrayDisplayMode::Hidden {
         return None;
     }
     let apps = [
-        ("Codex", codex),
-        ("Claude", claude),
-        ("Antigravity", antigravity),
+        (TrayApp::Codex, "GPT", codex),
+        (TrayApp::Claude, "CLD", claude),
+        (TrayApp::Antigravity, "AGY", antigravity),
     ];
-    let mut in_use: Vec<_> = apps
+    let shown: Vec<_> = apps
         .into_iter()
-        .filter_map(|(name, usage)| Some((name, usage?)))
+        .filter(|(app, _, _)| choice.shows(*app, selected_tab))
+        .filter_map(|(_, name, usage)| Some((name, usage?)))
         .collect();
-    if in_use.len() > 1 {
-        let label = |(name, usage): (&str, Option<UsageInfo>)| {
-            let session = usage.and_then(|usage| {
-                session_remaining_title(usage.primary_used_percent, usage.error.is_some())
-            });
-            format!("{name} {}", session.unwrap_or_else(|| "--".to_string()))
-        };
-        return Some(
-            in_use
-                .into_iter()
-                .map(label)
-                .collect::<Vec<_>>()
-                .join(" · "),
-        );
+    let is_single = shown.len() == 1;
+    let text = |usage| match (choice.limits, mode) {
+        (TrayLimits::Auto, TrayDisplayMode::IconAndSession) if is_single => session_title(usage),
+        (TrayLimits::Auto | TrayLimits::Both, _) if is_single => Some(active_usage_title(usage)),
+        (limits, _) => Some(short_usage_title(usage, limits)),
+    };
+    if is_single && (!choice.follows_tab || choice.hides_tab_name) {
+        return shown.into_iter().find_map(|(_, usage)| text(usage));
     }
-    let in_use = in_use.pop().map(|(_, usage)| usage);
-    match mode {
-        TrayDisplayMode::IconAndSession => session_title(in_use?),
-        _ => Some(in_use.map_or_else(|| "Codex".to_string(), active_usage_title)),
+    let texts: Vec<_> = shown
+        .into_iter()
+        .map(|(name, usage)| format!("{name} {}", text(usage).as_deref().unwrap_or("--")))
+        .collect();
+    (!texts.is_empty()).then(|| texts.join(" · "))
+}
+
+/// "88%", or "88/60%" for both limits. Several apps show only the session by default.
+fn short_usage_title(usage: Option<UsageInfo>, limits: TrayLimits) -> String {
+    let left = |used, minutes: Option<i64>, asked: i64| {
+        // Asked for one limit, never show another one in its place.
+        let is_asked = limits == TrayLimits::Auto || minutes.is_none_or(|minutes| minutes == asked);
+        remaining_percent_label(used).filter(|_| is_asked)
+    };
+    let usage = usage.filter(|usage| usage.error.is_none());
+    let (session, week) = usage.map_or((None, None), |it| {
+        (
+            left(it.primary_used_percent, it.primary_window_minutes, 5 * 60),
+            left(
+                it.secondary_used_percent,
+                it.secondary_window_minutes,
+                7 * 24 * 60,
+            ),
+        )
+    });
+    let [session, week] = [session, week].map(|left| left.unwrap_or_else(|| "--".to_string()));
+    match limits {
+        TrayLimits::Auto | TrayLimits::Session => session,
+        TrayLimits::Week => week,
+        TrayLimits::Both if week.ends_with('%') => {
+            format!("{}/{week}", session.trim_end_matches('%'))
+        }
+        TrayLimits::Both => format!("{session}/{week}"),
     }
 }
 
@@ -796,9 +856,8 @@ fn poll_claude_usage<R: Runtime>(app: AppHandle<R>) {
         std::thread::sleep(Duration::from_secs(10));
         loop {
             tauri::async_runtime::block_on(refresh_claude_usage(&app, &mut backoff));
-            // A reading of Antigravity goes away after a while.
-            let is_shown = IS_ANTIGRAVITY_SHOWN.load(Ordering::Relaxed);
-            if is_shown && antigravity::last_usage().is_none() {
+            // A reading of Antigravity goes away after a while, or one of its limits.
+            if IS_ANTIGRAVITY_SHOWN.load(Ordering::Relaxed) {
                 refresh_menu(&app);
             }
             std::thread::sleep(Duration::from_secs(60));
@@ -815,7 +874,8 @@ async fn refresh_claude_usage<R: Runtime>(
     /// The windows read it every five minutes.
     const MAX_AGE: Duration = Duration::from_secs(6 * 60);
 
-    if load_app_settings().unwrap_or_default().tray_display_mode == TrayDisplayMode::Hidden {
+    let settings = load_app_settings().unwrap_or_default();
+    if settings.tray_display_mode == TrayDisplayMode::Hidden {
         return;
     }
     // Without a saved account nothing of Claude is looked at, so macOS does not
@@ -836,7 +896,8 @@ async fn refresh_claude_usage<R: Runtime>(
     if claude::is_quota_answered(&account_id) {
         backoff.record_success(&account_id);
     }
-    if claude::is_quota_unasked_for(&account_id, MAX_AGE)
+    if settings.tray_title.shows(TrayApp::Claude, selected_tab())
+        && claude::is_quota_unasked_for(&account_id, MAX_AGE)
         && !backoff.is_waiting(&account_id, Instant::now())
     {
         let quota = claude::read_quota(&account_id).await;
@@ -1016,71 +1077,164 @@ mod tests {
         Some(Some(usage))
     }
 
-    #[test]
-    fn one_app_in_use_shows_its_whole_usage() {
-        let title =
-            |codex, claude| tray_title(codex, claude, None, TrayDisplayMode::ActiveUsageText);
-        for in_use in [title(used(12.0, 40.0), None), title(None, used(12.0, 40.0))] {
-            assert_eq!(in_use.as_deref(), Some("5h:88% 7d:60%"));
+    const TEXT: TrayDisplayMode = TrayDisplayMode::ActiveUsageText;
+    const ICON: TrayDisplayMode = TrayDisplayMode::IconAndSession;
+
+    fn title(in_use: [InUse; 3], mode: TrayDisplayMode, choice: &TrayTitle) -> Option<String> {
+        let [codex, claude, antigravity] = in_use;
+        tray_title(codex, claude, antigravity, mode, choice, None)
+    }
+
+    fn limits(limits: TrayLimits) -> TrayTitle {
+        TrayTitle {
+            limits,
+            ..Default::default()
         }
-        assert_eq!(title(Some(None), None).as_deref(), Some("H:-- W:--"));
-        assert_eq!(title(None, None).as_deref(), Some("Codex"));
-        let title = |codex| tray_title(codex, None, None, TrayDisplayMode::IconAndSession);
-        assert_eq!(title(used(12.0, 40.0)).as_deref(), Some("88%"));
-        assert_eq!(title(Some(None)), None);
-        assert_eq!(title(None), None);
+    }
+
+    fn weekly_only() -> InUse {
+        let mut in_use = used(0.0, 35.0);
+        if let Some(Some(usage)) = &mut in_use {
+            usage.primary_used_percent = None;
+        }
+        in_use
     }
 
     #[test]
-    fn both_apps_in_use_show_the_session_of_each() {
-        for mode in [
-            TrayDisplayMode::ActiveUsageText,
-            TrayDisplayMode::IconAndSession,
-        ] {
-            assert_eq!(
-                tray_title(used(12.0, 40.0), used(4.0, 96.0), None, mode).as_deref(),
-                Some("Codex 88% · Claude 96%")
-            );
-            assert_eq!(
-                tray_title(used(12.0, 40.0), used(4.0, 96.0), used(30.0, 1.0), mode).as_deref(),
-                Some("Codex 88% · Claude 96% · Antigravity 70%")
-            );
-            assert_eq!(
-                tray_title(None, used(4.0, 96.0), used(30.0, 1.0), mode).as_deref(),
-                Some("Claude 96% · Antigravity 70%")
-            );
-            let weekly_only = || {
-                let mut in_use = used(0.0, 35.0);
-                if let Some(Some(usage)) = &mut in_use {
-                    usage.primary_used_percent = None;
-                }
-                in_use
-            };
-            assert_eq!(
-                tray_title(weekly_only(), used(4.0, 96.0), None, mode).as_deref(),
-                Some("Codex -- · Claude 96%")
-            );
-            assert_eq!(
-                tray_title(used(12.0, 40.0), weekly_only(), None, mode).as_deref(),
-                Some("Codex 88% · Claude --")
-            );
-            assert_eq!(
-                tray_title(used(12.0, 40.0), Some(None), None, mode).as_deref(),
-                Some("Codex 88% · Claude --")
-            );
+    fn one_app_in_use_shows_its_whole_usage() {
+        let one = |usage: InUse, mode| title([usage, None, None], mode, &TrayTitle::default());
+        assert_eq!(one(used(12.0, 40.0), TEXT).unwrap(), "5h:88% 7d:60%");
+        let claude = [None, used(12.0, 40.0), None];
+        let claude = title(claude, TEXT, &TrayTitle::default());
+        assert_eq!(claude.unwrap(), "5h:88% 7d:60%");
+        assert_eq!(one(Some(None), TEXT).unwrap(), "H:-- W:--");
+        assert_eq!(one(used(12.0, 40.0), ICON).unwrap(), "88%");
+        assert_eq!(one(weekly_only(), ICON).unwrap(), "65%");
+        assert_eq!(one(Some(None), ICON), None);
+        for mode in [TEXT, ICON] {
+            assert_eq!(one(None, mode), None);
         }
+    }
+
+    #[test]
+    fn several_apps_in_use_show_the_session_of_each() {
+        for mode in [TEXT, ICON] {
+            let title = |in_use| title(in_use, mode, &TrayTitle::default()).unwrap();
+            let (codex, claude) = (|| used(12.0, 40.0), || used(4.0, 96.0));
+            assert_eq!(title([codex(), claude(), None]), "GPT 88% · CLD 96%");
+            assert_eq!(
+                title([codex(), claude(), used(30.0, 1.0)]),
+                "GPT 88% · CLD 96% · AGY 70%"
+            );
+            assert_eq!(title([weekly_only(), claude(), None]), "GPT -- · CLD 96%");
+            assert_eq!(title([codex(), Some(None), None]), "GPT 88% · CLD --");
+        }
+    }
+
+    #[test]
+    fn chosen_limits_are_shown_as_they_are() {
+        use TrayLimits::{Both, Session, Week};
+        for mode in [TEXT, ICON] {
+            let one = |usage, chosen| title([usage, None, None], mode, &limits(chosen));
+            assert_eq!(one(used(12.0, 40.0), Session).unwrap(), "88%");
+            assert_eq!(one(used(12.0, 40.0), Week).unwrap(), "60%");
+            assert_eq!(one(used(12.0, 40.0), Both).unwrap(), "5h:88% 7d:60%");
+            // Never the weekly limit in place of the other one.
+            assert_eq!(one(weekly_only(), Session).unwrap(), "--");
+
+            let two = |chosen| {
+                title(
+                    [weekly_only(), used(4.0, 96.0), None],
+                    mode,
+                    &limits(chosen),
+                )
+            };
+            assert_eq!(two(Session).unwrap(), "GPT -- · CLD 96%");
+            assert_eq!(two(Week).unwrap(), "GPT 65% · CLD 4%");
+            assert_eq!(two(Both).unwrap(), "GPT --/65% · CLD 96/4%");
+        }
+        // Codex can also report other periods.
+        let lasting = |session, week, chosen| {
+            let mut usage = used(12.0, 40.0).flatten().unwrap();
+            usage.primary_window_minutes = Some(session);
+            usage.secondary_window_minutes = Some(week);
+            title([Some(Some(usage)), None, None], TEXT, &limits(chosen)).unwrap()
+        };
+        for (session, week) in [(60, 43_200), (270, 9_360)] {
+            assert_eq!(lasting(session, week, Session), "--");
+            assert_eq!(lasting(session, week, Week), "--");
+        }
+        assert_eq!(lasting(60, 43_200, Both), "1h:88% 30d:60%");
+    }
+
+    #[test]
+    fn apps_that_were_not_chosen_never_show() {
+        let all = || [used(12.0, 40.0), used(4.0, 96.0), used(30.0, 1.0)];
+        let without = |hidden_apps: &[TrayApp]| TrayTitle {
+            hidden_apps: hidden_apps.to_vec(),
+            ..Default::default()
+        };
+        let only_claude = without(&[TrayApp::Codex, TrayApp::Antigravity]);
+        let follow = |in_use: [InUse; 3], mode, tab, hides_tab_name| {
+            let [codex, claude, antigravity] = in_use;
+            let choice = TrayTitle {
+                follows_tab: true,
+                hides_tab_name,
+                ..only_claude.clone()
+            };
+            tray_title(codex, claude, antigravity, mode, &choice, tab)
+        };
+        let followed = |in_use, mode, tab| follow(in_use, mode, tab, false);
+        for mode in [TEXT, ICON] {
+            assert_eq!(
+                title(all(), mode, &without(&[TrayApp::Claude])).unwrap(),
+                "GPT 88% · AGY 70%"
+            );
+            // Signed out of the only chosen app: the others stay away.
+            let signed_out = [used(12.0, 40.0), None, used(30.0, 1.0)];
+            assert_eq!(title(signed_out, mode, &only_claude), None);
+
+            let codex = followed(all(), mode, Some(TrayApp::Codex)).unwrap();
+            assert!(codex.starts_with("GPT ") && !codex.contains('·'), "{codex}");
+            let unread = [used(12.0, 40.0), Some(None), None];
+            let unread = followed(unread, ICON, Some(TrayApp::Claude));
+            assert_eq!(unread.unwrap(), "CLD --");
+            let signed_out = [used(12.0, 40.0), None, None];
+            assert_eq!(followed(signed_out, mode, Some(TrayApp::Claude)), None);
+            assert_eq!(followed(all(), mode, None), None);
+        }
+        assert_eq!(title(all(), TEXT, &only_claude).unwrap(), "5h:96% 7d:4%");
+        let claude = Some(TrayApp::Claude);
+        assert_eq!(followed(all(), TEXT, claude).unwrap(), "CLD 5h:96% 7d:4%");
+        let unnamed = follow(all(), TEXT, claude, true);
+        assert_eq!(unnamed.unwrap(), "5h:96% 7d:4%");
+        assert_eq!(follow(all(), ICON, claude, true).unwrap(), "96%");
     }
 
     #[test]
     fn hidden_tray_mode_has_no_title() {
-        assert_eq!(
-            tray_title(
-                used(1.0, 1.0),
-                used(1.0, 1.0),
-                None,
-                TrayDisplayMode::Hidden
-            ),
-            None
-        );
+        let in_use = [used(1.0, 1.0), used(1.0, 1.0), None];
+        let hidden = TrayDisplayMode::Hidden;
+        assert_eq!(title(in_use, hidden, &TrayTitle::default()), None);
+    }
+
+    #[test]
+    fn a_limit_disappears_with_its_own_reset() {
+        let left = |session: Option<i64>, week: Option<i64>, is_recent: bool| {
+            let mut usage = used(12.0, 40.0).flatten().unwrap();
+            usage.primary_resets_at = session;
+            usage.secondary_resets_at = week;
+            let usage = usage.only_current(100, is_recent);
+            let is_left = |used: Option<f64>| used.is_some();
+            (
+                is_left(usage.primary_used_percent),
+                is_left(usage.secondary_used_percent),
+            )
+        };
+        assert_eq!(left(Some(101), Some(200), false), (true, true));
+        assert_eq!(left(Some(100), Some(200), true), (false, true));
+        assert_eq!(left(Some(101), Some(99), true), (true, false));
+        assert_eq!(left(None, Some(200), true), (true, true));
+        assert_eq!(left(None, Some(200), false), (false, true));
     }
 }

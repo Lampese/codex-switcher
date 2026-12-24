@@ -17,11 +17,10 @@ pub async fn antigravity_read_quota(
     app: AppHandle,
     is_asked: bool,
 ) -> Result<AntigravityQuota, String> {
-    let quota = antigravity::read_quota(is_asked)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let result = antigravity::read_quota(is_asked).await;
+    // Also after an error: nobody may be signed in any more.
     refresh_title(&app);
-    Ok(quota)
+    result.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -30,11 +29,10 @@ pub async fn antigravity_warmup(
     email: String,
     with_partner: bool,
 ) -> Result<AntigravityWarmup, String> {
-    let done = antigravity::warmup(&email, with_partner)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let result = antigravity::warmup(&email, with_partner).await;
+    // Also after an error: nobody may be signed in any more.
     refresh_title(&app);
-    Ok(done)
+    result.map_err(|e| format!("{e:#}"))
 }
 
 /// `email` is the account that the timer was switched on for.
@@ -43,11 +41,10 @@ pub async fn antigravity_warmup_on_time(
     app: AppHandle,
     email: String,
 ) -> Result<AntigravityWarmup, String> {
-    let done = antigravity::warmup_on_time(&email)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let result = antigravity::warmup_on_time(&email).await;
+    // Also after an error: nobody may be signed in any more.
     refresh_title(&app);
-    Ok(done)
+    result.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
