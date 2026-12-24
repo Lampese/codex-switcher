@@ -6,7 +6,7 @@ import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
 import { readCarryChats, writeCarryChats } from "../lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
-import { PROVIDER_LABELS } from "../lib/providers";
+import { PROVIDER_LABELS, PROVIDER_TABS } from "../lib/providers";
 import { hasTrayAppChoice, toggleTrayApp, type TrayTitle } from "../lib/trayTitle";
 import type { DockDisplayMode, ProviderTab } from "../types";
 
@@ -24,6 +24,14 @@ interface CloseChoices {
 }
 
 const SELECT_CLASS_NAME = "w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
+
+function SectionHeading({ children }: { children: string }) {
+  return (
+    <h3 className="border-t border-gray-100 pt-4 text-base font-semibold text-gray-900 first:border-t-0 first:pt-0 dark:border-gray-800 dark:text-gray-100">
+      {children}
+    </h3>
+  );
+}
 
 /** How an app is closed, and whether it opens again if there is a choice. */
 function CloseSettings({ appName, choices, savePreference, reopenHint, canFollowCodex = false }: {
@@ -67,6 +75,8 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
 }
 
 interface SettingsModalProps {
+  /** Its settings are shown below the general ones. */
+  tab: ProviderTab;
   codex: CloseChoices;
   claude: CloseChoices;
   antigravityClose: CloseChoices["close"];
@@ -79,6 +89,7 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({
+  tab,
   codex,
   claude,
   antigravityClose,
@@ -99,6 +110,7 @@ export function SettingsModal({
   const [carryChatsError, setCarryChatsError] = useState(false);
   const requestId = useRef(0);
   const desktop = isTauriRuntime();
+  const canCloseApps = desktop && !/Linux/i.test(navigator.userAgent);
 
   useEffect(() => {
     if (!desktop) return;
@@ -199,6 +211,7 @@ export function SettingsModal({
         <div className="p-5 space-y-3 max-h-[65vh] overflow-y-auto">
           {desktop && (
             <>
+              <SectionHeading>General Settings</SectionHeading>
               {displaySettings ? (
                 <>
                   <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Tray</label>
@@ -294,11 +307,6 @@ export function SettingsModal({
                 </>
               ) : !error && <p className="text-sm text-gray-500 dark:text-gray-400">Loading display settings...</p>}
               {error && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not update display settings: {error}</p>}
-              <div className="border-t border-gray-100 dark:border-gray-800" />
-            </>
-          )}
-          {desktop && (
-            <>
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-gray-900 dark:text-gray-100">App updates</p>
@@ -311,49 +319,53 @@ export function SettingsModal({
                   Check for Updates
                 </button>
               </div>
-              <div className="border-t border-gray-100 dark:border-gray-800" />
             </>
           )}
-          <CloseSettings
-            appName="Codex"
-            choices={codex}
-            savePreference={savePreference}
-            reopenHint="Applies to detected Codex desktop apps on macOS and Windows. When switching accounts, the app reopens after the switch succeeds."
-          />
-          {desktop && /Windows/i.test(navigator.userAgent) && (
+          {tab === "codex" && (
             <>
+              <SectionHeading>Codex Settings</SectionHeading>
+              <CloseSettings
+                appName="Codex"
+                choices={codex}
+                savePreference={savePreference}
+                reopenHint="Applies to detected Codex desktop apps on macOS and Windows. When switching accounts, the app reopens after the switch succeeds."
+              />
+              {desktop && /Windows/i.test(navigator.userAgent) && (
+                <>
+                  <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                    <input type="checkbox" checked={keepMinimized} onChange={(event) => saveKeepMinimized(event.target.checked)} className="h-4 w-4 accent-orange-600" />
+                    Keep Codex minimized on restart
+                  </label>
+                  <p className="text-sm text-gray-500 dark:text-gray-400">
+                    If Codex was minimized before a force close, reopen it in the taskbar. Otherwise, restore its previous window size and position.
+                  </p>
+                  {minimizedError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the minimized window preference.</p>}
+                </>
+              )}
               <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
-                <input type="checkbox" checked={keepMinimized} onChange={(event) => saveKeepMinimized(event.target.checked)} className="h-4 w-4 accent-orange-600" />
-                Keep Codex minimized on restart
+                <input
+                  type="checkbox"
+                  checked={autoResumeSessions}
+                  onChange={(event) => onAutoResumeSessionsChange(event.target.checked)}
+                  className="h-4 w-4 accent-orange-600"
+                />
+                Auto-resume interrupted conversations after switching
               </label>
               <p className="text-sm text-gray-500 dark:text-gray-400">
-                If Codex was minimized before a force close, reopen it in the taskbar. Otherwise, restore its previous window size and position.
+                With desktop reopening enabled, continue recent quota-stopped conversations after switching. On macOS and Windows, also continue running chats interrupted by the restart. Finished chats and chats waiting for input are left alone. Switcher checks that each continuation starts.
               </p>
-              {minimizedError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the minimized window preference.</p>}
+              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                <input type="checkbox" checked={autoSwitchEnabled} onChange={(event) => onAutoSwitchEnabledChange(event.target.checked)} disabled={!desktop} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />
+                Auto-switch when the active account runs out of quota
+              </label>
+              <p className="text-sm text-gray-500 dark:text-gray-400">
+                While Switcher is running, check once a minute and use the next saved ChatGPT account with confirmed quota. When only supported desktop sessions are running, automatically close and reopen Codex (even if manual reopening is off) and resume interrupted conversations when enabled above. Use graceful closing unless force close is selected above; unsaved work may be lost. Codex extensions in VS Code and Antigravity are also interrupted after a switch. Pause five minutes after a switch or error.
+              </p>
             </>
           )}
-          <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
-            <input
-              type="checkbox"
-              checked={autoResumeSessions}
-              onChange={(event) => onAutoResumeSessionsChange(event.target.checked)}
-              className="h-4 w-4 accent-orange-600"
-            />
-            Auto-resume interrupted conversations after switching
-          </label>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            With desktop reopening enabled, continue recent quota-stopped conversations after switching. On macOS and Windows, also continue running chats interrupted by the restart. Finished chats and chats waiting for input are left alone. Switcher checks that each continuation starts.
-          </p>
-          <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
-            <input type="checkbox" checked={autoSwitchEnabled} onChange={(event) => onAutoSwitchEnabledChange(event.target.checked)} disabled={!desktop} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />
-            Auto-switch when the active account runs out of quota
-          </label>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            While Switcher is running, check once a minute and use the next saved ChatGPT account with confirmed quota. When only supported desktop sessions are running, automatically close and reopen Codex (even if manual reopening is off) and resume interrupted conversations when enabled above. Use graceful closing unless force close is selected above; unsaved work may be lost. Codex extensions in VS Code and Antigravity are also interrupted after a switch. Pause five minutes after a switch or error.
-          </p>
-          {desktop && !/Linux/i.test(navigator.userAgent) && (
+          {tab === "claude" && canCloseApps && (
             <>
-              <div className="border-t border-gray-100 dark:border-gray-800" />
+              <SectionHeading>Claude Settings</SectionHeading>
               <CloseSettings
                 appName="Claude"
                 choices={claude}
@@ -369,7 +381,11 @@ export function SettingsModal({
                 Switching Claude Desktop copies the Code tab's chat list to the account you switch to. Chat titles, project paths and the conversations on this computer from all saved accounts, also of other organizations, are then available there. Turning this off stops further copies and leaves the existing ones.
               </p>
               {carryChatsError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the Claude chat preference.</p>}
-              <div className="border-t border-gray-100 dark:border-gray-800" />
+            </>
+          )}
+          {tab === "antigravity" && canCloseApps && (
+            <>
+              <SectionHeading>Antigravity Settings</SectionHeading>
               <CloseSettings
                 appName="Antigravity"
                 choices={{ close: antigravityClose }}
@@ -377,6 +393,11 @@ export function SettingsModal({
                 canFollowCodex
               />
             </>
+          )}
+          {canCloseApps && (
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              {`For ${PROVIDER_TABS.filter((other) => other !== tab).map((other) => PROVIDER_LABELS[other]).join(" and ")}, select that tab and open Settings there.`}
+            </p>
           )}
         </div>
         <div className="flex justify-end p-5 border-t border-gray-100 dark:border-gray-800">

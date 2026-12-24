@@ -5,3 +5,5 @@ export const PROVIDER_LABELS: Record<ProviderTab, string> = {
   claude: "Claude",
   antigravity: "Antigravity",
 };
+
+export const PROVIDER_TABS: ProviderTab[] = ["codex", "claude", "antigravity"];

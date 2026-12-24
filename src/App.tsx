@@ -12,7 +12,7 @@ import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { readsQuotaAlone } from "./lib/antigravity";
 import { selectTrayTab } from "./lib/trayTitle";
-import { PROVIDER_LABELS } from "./lib/providers";
+import { PROVIDER_LABELS, PROVIDER_TABS } from "./lib/providers";
 import { CLAUDE_REOPEN_STORAGE_KEY, desktopReopenArgs, finishForceClose } from "./lib/desktopReopen";
 import { ANTIGRAVITY_CLOSE_PREFERENCE_STORAGE_KEY, CLAUDE_CLOSE_PREFERENCE_STORAGE_KEY } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
@@ -339,6 +339,8 @@ function App() {
     let unlisten: (() => void) | undefined;
     void import("@tauri-apps/api/event").then(async ({ listen }) => {
       const stop = await listen("desktop-reopen-settings-requested", () => {
+        // The app menu asks for a setting of Codex
+        setActiveProvider("codex");
         setIsSettingsOpen(true);
       });
       if (disposed) stop();
@@ -1869,9 +1871,7 @@ function App() {
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
             <div className="flex items-center gap-1.5">
             {/* The browser version only serves Codex */}
-            {isTauriRuntime() && (
-              ["codex", "claude", "antigravity"] as const
-            ).map((tab) => {
+            {isTauriRuntime() && PROVIDER_TABS.map((tab) => {
               const isSelected = activeProvider === tab;
               return (
                 <button
@@ -2177,6 +2177,7 @@ function App() {
 
       {isSettingsOpen && (
         <SettingsModal
+          tab={activeProvider}
           codex={{ close: codexClose, reopen: desktopReopen }}
           claude={{ close: claudeClose, reopen: claudeReopen }}
           antigravityClose={antigravityClose}

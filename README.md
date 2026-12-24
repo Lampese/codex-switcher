@@ -175,7 +175,8 @@ shows up on its own. For another one, open **Account → + Add Account**:
   switch. The header counts it separately, for example
   `1 Claude running · 1 in terminal`.
 - How Claude is closed and whether it opens again follows your choices for Codex.
-  Settings has separate ones for Claude if you want something else.
+  Settings has separate ones for Claude if you want something else. It shows the options
+  of the tab that is selected.
 
 ### Keeping your Claude Code chats
 
