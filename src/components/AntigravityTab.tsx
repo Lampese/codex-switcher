@@ -182,7 +182,7 @@ export function AntigravityTab({
       )}
 
       <p className="mb-3 text-xs text-gray-400 dark:text-gray-500">
-        {quota ? `Last updated: ${new Date(quota.read_at * 1000).toLocaleTimeString()}` : "Usage not read yet"}
+        {quota ? `Last updated: ${new Date(quota.read_at * 1000).toLocaleTimeString("en-US")}` : "Usage not read yet"}
       </p>
 
       <div className="mt-3 flex gap-2">
@@ -235,7 +235,7 @@ export function AntigravityTab({
         <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
           {auto.problem ? `Auto warm-up is waiting: ${auto.problem}. ` : ""}
           {auto.next_at
-            ? `Next auto warm-up check: ${new Date(auto.next_at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
+            ? `Next auto warm-up check: ${new Date(auto.next_at * 1000).toLocaleString("en-US", { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
             : "Auto warm-up starts in a moment"}
         </p>
       )}

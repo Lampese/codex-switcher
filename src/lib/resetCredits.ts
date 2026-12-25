@@ -72,7 +72,7 @@ export function formatResetCreditDateTime(
   const expiry = new Date(expiresAt);
   if (Number.isNaN(expiry.getTime())) return "Expiry unavailable";
 
-  return new Intl.DateTimeFormat(options.locale, {
+  return new Intl.DateTimeFormat(options.locale ?? "en-US", {
     month: "short",
     day: "numeric",
     ...(options.compact ? {} : { year: "numeric" }),

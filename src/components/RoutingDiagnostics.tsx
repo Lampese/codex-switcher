@@ -95,7 +95,7 @@ export function SettingsWithDiagnostics({ open, diagnosticsOpen, onDiagnosticsCh
           halt = code === "setup" || code === "busy";
         }
         if (current.stopped) break;
-        result.time = new Date().toLocaleTimeString();
+        result.time = new Date().toLocaleTimeString("en-US");
         publishResults({ ...readResults(), [account.id]: result });
         completed++;
         if (halt) break;
