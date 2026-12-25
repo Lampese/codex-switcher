@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 use crate::auth::oauth_server::{start_oauth_login, wait_for_oauth_login, OAuthLoginResult};
+use crate::auth::storage::acquire_auth_operation_lock;
 use crate::auth::{
-    add_account, load_accounts, read_current_auth, save_accounts, switch_to_account,
-    AUTH_OPERATION_LOCK,
+    add_account, load_accounts, mutate_accounts, read_current_auth, switch_to_account,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AuthData, AuthDotJson, OAuthLoginInfo,
@@ -143,38 +143,41 @@ fn save_relogin_with_check(
     new: StoredAccount,
     check_active: impl FnOnce() -> Result<(), String>,
 ) -> Result<StoredAccount, String> {
-    let mut store = load_accounts().map_err(|e| e.to_string())?;
-    let active = store.active_account_id.as_deref() == Some(id);
-    let account = store
-        .accounts
-        .iter_mut()
-        .find(|a| a.id == id)
-        .ok_or("Account no longer exists")?;
-    validate_relogin_identity(account, &new)?;
-    if active {
-        check_active()?;
-        ensure_live_auth_is_not_another_login(account)?;
-    }
-    account.auth_data = new.auth_data;
-    account.email = new.email;
-    account.plan_type = new.plan_type;
-    account.subscription_expires_at = new.subscription_expires_at;
-    let updated = account.clone();
-    if active {
-        // Live auth is the source of truth during reconciliation. Write it first
-        // so an I/O failure cannot later replace renewed tokens with stale ones.
-        switch_to_account(&updated).map_err(|e| {
-            format!("Could not update Codex auth; saved account was not changed: {e}")
-        })?;
-    }
-    save_accounts(&store).map_err(|e| {
+    let mut live_auth_updated = false;
+    mutate_accounts(|store| {
+        let active = store.active_account_id.as_deref() == Some(id);
+        let account = store
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Account no longer exists"))?;
+        validate_relogin_identity(account, &new).map_err(anyhow::Error::msg)?;
         if active {
+            check_active().map_err(anyhow::Error::msg)?;
+            ensure_live_auth_is_not_another_login(account).map_err(anyhow::Error::msg)?;
+        }
+        account.auth_data = new.auth_data;
+        account.email = new.email;
+        account.plan_type = new.plan_type;
+        account.subscription_expires_at = new.subscription_expires_at;
+        account.last_refresh_at = new.last_refresh_at;
+        if active {
+            // Write live auth first. Reconciliation can recover it if saving
+            // the account store subsequently fails.
+            switch_to_account(account).map_err(|e| {
+                anyhow::anyhow!("Could not update Codex auth; saved account was not changed: {e}")
+            })?;
+            live_auth_updated = true;
+        }
+        Ok(account.clone())
+    })
+    .map_err(|e| {
+        if live_auth_updated {
             format!("Codex login renewed, but saving the account failed: {e}. Refresh usage to sync it again.")
         } else {
             e.to_string()
         }
-    })?;
-    Ok(updated)
+    })
 }
 
 /// Keep cancellation reachable while awaiting the browser and the auth lock.
@@ -202,7 +205,12 @@ pub(crate) async fn complete_login_queued(
     let result = async {
         let account = wait_for_oauth_login(rx).await.map_err(|e| e.to_string())?;
         let _queued = queue.lock().await;
-        let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("OAuth login cancelled".into());
+        }
+        let _auth_guard = acquire_auth_operation_lock()
+            .await
+            .map_err(|e| e.to_string())?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("OAuth login cancelled".into());
         }

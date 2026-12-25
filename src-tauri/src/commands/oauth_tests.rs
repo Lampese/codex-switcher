@@ -168,6 +168,7 @@ async fn relogin_updates_in_place_without_touching_other_accounts_or_live_auth()
     let mut old = account("renew");
     old.email = Some("same@example.test".into());
     old.last_used_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
+    old.last_refresh_at = Some("2026-01-01T00:00:00Z".parse().unwrap());
     save_accounts(&AccountsStore {
         accounts: vec![active.clone(), old.clone()],
         active_account_id: Some(active.id.clone()),
@@ -179,6 +180,7 @@ async fn relogin_updates_in_place_without_touching_other_accounts_or_live_auth()
     let auth_before = fs::read(get_codex_auth_file().unwrap()).unwrap();
     let mut fresh = account("renew");
     fresh.plan_type = Some("pro".into());
+    fresh.last_refresh_at = Some("2026-01-02T00:00:00Z".parse().unwrap());
     if let AuthData::ChatGPT { refresh_token, .. } = &mut fresh.auth_data {
         *refresh_token = "renewed-test-refresh".into();
     }
@@ -193,6 +195,7 @@ async fn relogin_updates_in_place_without_touching_other_accounts_or_live_auth()
     assert_eq!(updated.name, old.name);
     assert_eq!(updated.created_at, old.created_at);
     assert_eq!(updated.last_used_at, old.last_used_at);
+    assert_eq!(updated.last_refresh_at, fresh.last_refresh_at);
     assert_eq!(updated.plan_type, fresh.plan_type);
     assert_eq!(
         serde_json::to_value(&updated.auth_data).unwrap(),
@@ -236,7 +239,7 @@ async fn relogin_rejects_wrong_workspace_missing_account_and_cancelled_result() 
     // Cancellation must remain reachable after complete_login takes the receiver,
     // including when the OAuth result is waiting for another auth operation.
     relogin_result(&old, account("renew"));
-    let guard = AUTH_OPERATION_LOCK.lock().await;
+    let guard = acquire_auth_operation_lock().await.unwrap();
     let completion = complete_login();
     tokio::pin!(completion);
     tokio::select! {
