@@ -113,6 +113,12 @@ Optional environment variables:
 
 The browser dashboard serves the same UI and backend actions through `/api/invoke/*`, which makes it usable over LAN, Tailscale, or a remote host tunnel when you expose the chosen port safely.
 
+## Interface language
+
+In Settings, choose English, Simplified Chinese, or follow the system language.
+New installations follow the system. Existing installations stay in English
+until you change the setting. The browser dashboard remembers its own choice.
+
 ## Usage and Reset Credits
 
 Codex Switcher shows two kinds of account usage information:

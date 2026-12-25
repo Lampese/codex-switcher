@@ -52,15 +52,18 @@ export function isQuotaDue(last: { at: number; failures: number } | null, now: n
 }
 
 /** One line for all groups of models, and whether one of them needs a look. */
-export function describeAntigravityWarmup({ groups }: AntigravityWarmup) {
+export function describeAntigravityWarmup(
+  { groups }: AntigravityWarmup,
+  translate: (text: string) => string = (text) => text,
+) {
   if (groups.length === 0) {
     return {
-      message: "Antigravity: another account is signed in now. Nothing was sent. Press again to warm it up",
+      message: translate("Antigravity: another account is signed in now. Nothing was sent. Press again to warm it up"),
       isProblem: true,
     };
   }
   const message = groups
-    .map(({ group, outcome, detail }) => `${group}: ${OUTCOMES[outcome]}${detail ? ` (${detail})` : ""}`)
+    .map(({ group, outcome, detail }) => `${group}: ${translate(OUTCOMES[outcome])}${detail ? ` (${detail})` : ""}`)
     .join(". ");
   const isProblem = groups.some(({ outcome }) => outcome !== "started" && outcome !== "already_open");
   return { message: `Antigravity: ${message}`, isProblem };

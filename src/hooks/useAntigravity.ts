@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AntigravityAuto, AntigravityQuota, AntigravityWarmup, ProviderProcessInfo } from "../types";
 import {
@@ -78,7 +79,7 @@ export function useAntigravity(
         } else {
           const result = await invokeBackend<AntigravityWarmup>("antigravity_warmup", warmup);
           takeQuota(result.quota);
-          const { message, isProblem } = describeAntigravityWarmup(result);
+          const { message, isProblem } = describeAntigravityWarmup(result, t);
           showToast(message, isProblem);
         }
       } catch (err) {
@@ -130,8 +131,8 @@ export function useAntigravity(
               ({ outcome }) => outcome !== "already_open" && outcome !== "skipped"
             );
             if (isSent) {
-              const { message, isProblem } = describeAntigravityWarmup(done);
-              showToast(`Auto warm-up, ${message}`, isProblem);
+              const { message, isProblem } = describeAntigravityWarmup(done, t);
+              showToast(t("Auto warm-up, {0}", message), isProblem);
             }
           }
         )
@@ -153,19 +154,19 @@ export function useAntigravity(
       const result = await invokeBackend<AntigravityWarmup>("antigravity_warmup_on_time", { email });
       takeQuota(result.quota);
       if (result.groups.length === 0) {
-        showToast("Timed Antigravity warm-up skipped: another account is signed in now", true);
+        showToast(t("Timed Antigravity warm-up skipped: another account is signed in now"), true);
         return;
       }
-      const { message, isProblem } = describeAntigravityWarmup(result);
-      showToast(`Timed warm-up, ${message}`, isProblem);
+      const { message, isProblem } = describeAntigravityWarmup(result, t);
+      showToast(t("Timed warm-up, {0}", message), isProblem);
     } catch (err) {
-      showToast(`Timed Antigravity warm-up failed: ${formatError(err)}`, true);
+      showToast(t("Timed Antigravity warm-up failed: {0}", formatError(err)), true);
     }
   }, [showToast, takeQuota]);
   const timer = useProviderTimedWarmup("antigravity", warmUpOnTime);
   const setTimerEnabled = (enabled: boolean) => {
     if (enabled && !quota?.email) {
-      showToast("Read the usage first, so that the timer knows the account", true);
+      showToast(t("Read the usage first, so that the timer knows the account"), true);
       return;
     }
     if (enabled) writeTimedEmail(quota?.email ?? "");

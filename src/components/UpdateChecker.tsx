@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useState, useEffect, useCallback, useRef } from "react";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { isTauriRuntime } from "../lib/platform";
@@ -131,20 +132,20 @@ export function UpdateChecker() {
         {status.kind === "checking" && (
           <div className="flex items-center justify-between gap-3">
             <p className="text-sm font-medium text-gray-900 dark:text-gray-100" role="status">
-              Checking for updates...
+              {t("Checking for updates...")}
             </p>
             <button type="button" onClick={() => setDismissed(true)} className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300">
-              Dismiss
+              {t("Dismiss")}
             </button>
           </div>
         )}
         {status.kind === "up-to-date" && (
           <div className="flex items-center justify-between gap-3">
             <p className="text-sm font-medium text-gray-900 dark:text-gray-100" role="status">
-              Codex Switcher is up to date.
+              {t("Codex Switcher is up to date.")}
             </p>
             <button onClick={() => setDismissed(true)} className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300">
-              Dismiss
+              {t("Dismiss")}
             </button>
           </div>
         )}
@@ -152,7 +153,7 @@ export function UpdateChecker() {
           <div className="flex items-start gap-3">
             <div className="flex-1 min-w-0">
               <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                Update available: v{status.update.version}
+                {t("Update available: v")}{status.update.version}
               </p>
               {status.update.body && (
                 <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 truncate">
@@ -165,13 +166,13 @@ export function UpdateChecker() {
                 onClick={() => setDismissed(true)}
                 className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 transition-colors"
               >
-                Later
+                {t("Later")}
               </button>
               <button
                 onClick={handleDownloadAndInstall}
                 className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
               >
-                Update
+                {t("Update")}
               </button>
             </div>
           </div>
@@ -180,7 +181,7 @@ export function UpdateChecker() {
         {status.kind === "downloading" && (
           <div>
             <div className="flex items-center justify-between mb-2">
-              <p className="text-sm font-medium text-gray-900 dark:text-gray-100">Downloading update...</p>
+              <p className="text-sm font-medium text-gray-900 dark:text-gray-100">{t("Downloading update...")}</p>
               <p className="text-xs text-gray-500 dark:text-gray-400">
                 {formatBytes(status.downloaded)}
                 {status.total ? ` / ${formatBytes(status.total)}` : ""}
@@ -202,27 +203,27 @@ export function UpdateChecker() {
 
         {status.kind === "installing" && (
           <p className="text-sm font-medium text-gray-900 dark:text-gray-100" role="status">
-            Installing update. Complete any system authorization prompt...
+            {t("Installing update. Complete any system authorization prompt...")}
           </p>
         )}
 
         {status.kind === "ready" && (
           <div className="flex items-center justify-between">
             <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
-              Update ready. Restart to apply.
+              {t("Update ready. Restart to apply.")}
             </p>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 onClick={() => setDismissed(true)}
                 className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 transition-colors"
               >
-                Later
+                {t("Later")}
               </button>
               <button
                 onClick={handleRelaunch}
                 className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
               >
-                Restart
+                {t("Restart")}
               </button>
             </div>
           </div>
@@ -231,13 +232,13 @@ export function UpdateChecker() {
         {status.kind === "error" && (
           <div className="flex items-center justify-between">
             <p className="text-sm text-red-600 dark:text-red-300">
-              Update failed: {status.message}
+              {t("Update failed:")} {status.message}
             </p>
             <button
               onClick={() => setDismissed(true)}
               className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 transition-colors shrink-0 ml-2"
             >
-              Dismiss
+              {t("Dismiss")}
             </button>
           </div>
         )}

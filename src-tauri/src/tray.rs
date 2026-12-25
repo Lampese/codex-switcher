@@ -58,11 +58,63 @@ struct SwitchAccountBlockedPayload {
     error: String,
 }
 
+// Retain the existing menu so a language change never reloads the account store.
+struct CurrentMenu<R: Runtime>(Mutex<Menu<R>>);
+
+pub fn relabel(app: &AppHandle) {
+    let Some(state) = app.try_state::<CurrentMenu<tauri::Wry>>() else {
+        return;
+    };
+    let Ok(guard) = state.0.lock() else { return };
+    let menu = guard.clone();
+    drop(guard);
+    for (id, label) in [
+        (
+            "empty",
+            crate::language::label("No accounts configured", "暂无账号"),
+        ),
+        (
+            OPEN_ITEM_ID,
+            crate::language::label("Open Codex Switcher", "打开 Codex Switcher"),
+        ),
+        (QUIT_ITEM_ID, crate::language::label("Quit", "退出")),
+    ] {
+        if let Some(tauri::menu::MenuItemKind::MenuItem(item)) = menu.get(id) {
+            let _ = item.set_text(label);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(items) = menu.items() {
+            for entry in items {
+                if let tauri::menu::MenuItemKind::Submenu(sub) = entry {
+                    let _ = sub.set_text(crate::language::label("Dock Icon", "程序坞图标"));
+                    for (id, label) in [
+                        (
+                            crate::app_menu::DOCK_SHOW_IN_DOCK_ID,
+                            crate::language::label("Show in Dock", "在程序坞显示"),
+                        ),
+                        (
+                            crate::app_menu::DOCK_MENU_BAR_ONLY_ID,
+                            crate::language::label("Menu Bar Only", "仅菜单栏"),
+                        ),
+                    ] {
+                        if let Some(tauri::menu::MenuItemKind::Check(item)) = sub.get(id) {
+                            let _ = item.set_text(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(not(target_os = "linux"))]
     create_tray_window(app)?;
 
     let menu = build_menu(app, &load_accounts().unwrap_or_default())?;
+    app.manage(CurrentMenu(Mutex::new(menu.clone())));
 
     #[cfg(target_os = "linux")]
     let icon = app
@@ -384,9 +436,12 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
 
     if store.accounts.is_empty() {
         menu.append(
-            &MenuItemBuilder::with_id("empty", "No accounts configured")
-                .enabled(false)
-                .build(app)?,
+            &MenuItemBuilder::with_id(
+                "empty",
+                crate::language::label("No accounts configured", "暂无账号"),
+            )
+            .enabled(false)
+            .build(app)?,
         )?;
     } else {
         for account in &store.accounts {
@@ -404,8 +459,17 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
     append_dock_settings_menu(app, &menu)?;
     #[cfg(target_os = "macos")]
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItemBuilder::with_id(OPEN_ITEM_ID, "Open Codex Switcher").build(app)?)?;
-    menu.append(&MenuItemBuilder::with_id(QUIT_ITEM_ID, "Quit").build(app)?)?;
+    menu.append(
+        &MenuItemBuilder::with_id(
+            OPEN_ITEM_ID,
+            crate::language::label("Open Codex Switcher", "打开 Codex Switcher"),
+        )
+        .build(app)?,
+    )?;
+    menu.append(
+        &MenuItemBuilder::with_id(QUIT_ITEM_ID, crate::language::label("Quit", "退出"))
+            .build(app)?,
+    )?;
     Ok(menu)
 }
 
@@ -414,17 +478,21 @@ fn append_dock_settings_menu<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> 
     let settings = load_app_settings().unwrap_or_default();
     let dock_settings = Submenu::with_items(
         app,
-        "Dock Icon",
+        crate::language::label("Dock Icon", "程序坞图标"),
         true,
         &[
-            &CheckMenuItemBuilder::with_id(crate::app_menu::DOCK_SHOW_IN_DOCK_ID, "Show in Dock")
-                .checked(settings.dock_display_mode == crate::app_menu::DockDisplayMode::ShowInDock)
-                .build(app)?,
-            &CheckMenuItemBuilder::with_id(crate::app_menu::DOCK_MENU_BAR_ONLY_ID, "Menu Bar Only")
-                .checked(
-                    settings.dock_display_mode == crate::app_menu::DockDisplayMode::MenuBarOnly,
-                )
-                .build(app)?,
+            &CheckMenuItemBuilder::with_id(
+                crate::app_menu::DOCK_SHOW_IN_DOCK_ID,
+                crate::language::label("Show in Dock", "在程序坞显示"),
+            )
+            .checked(settings.dock_display_mode == crate::app_menu::DockDisplayMode::ShowInDock)
+            .build(app)?,
+            &CheckMenuItemBuilder::with_id(
+                crate::app_menu::DOCK_MENU_BAR_ONLY_ID,
+                crate::language::label("Menu Bar Only", "仅菜单栏"),
+            )
+            .checked(settings.dock_display_mode == crate::app_menu::DockDisplayMode::MenuBarOnly)
+            .build(app)?,
         ],
     )?;
     menu.append(&dock_settings)?;
@@ -514,8 +582,12 @@ fn refresh_menu_on_main_thread<R: Runtime>(app: &AppHandle<R>) {
             Ok((menu, title, settings.tray_display_mode))
         }) {
         Ok((menu, title, mode)) => {
-            if let Err(error) = tray.set_menu(Some(menu)) {
+            if let Err(error) = tray.set_menu(Some(menu.clone())) {
                 eprintln!("Failed to refresh tray menu: {error}");
+            } else if let Some(state) = app.try_state::<CurrentMenu<R>>() {
+                if let Ok(mut current) = state.0.lock() {
+                    *current = menu;
+                }
             }
             refresh_tray_display(&tray, mode, title.as_deref());
         }
