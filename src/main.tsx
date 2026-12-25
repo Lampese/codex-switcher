@@ -1,9 +1,8 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
-import "./App.css";
-
 import { initializeLanguage, useLanguage } from "./i18n";
+import "./App.css";
 
 function LocalizedRoot() {
   useLanguage();

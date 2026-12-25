@@ -25,11 +25,7 @@ function apply(next: Preference) {
 }
 
 export function t(source: string, ...values: (string | number)[]): string {
-  const catalog: Record<string, string> = chinese;
-  const message = locale !== "en" && Object.prototype.hasOwnProperty.call(catalog, source)
-    ? catalog[source] || source
-    : source;
-  return formatMessage(message, values);
+  return formatMessage(source, values, locale === "zh-CN" ? chinese : undefined);
 }
 
 function subscribe(notify: () => void) {
@@ -40,10 +36,6 @@ function subscribe(notify: () => void) {
 export function useLanguage() {
   useSyncExternalStore(subscribe, () => snapshot);
   return current;
-}
-
-export function getLocale(): Language {
-  return locale;
 }
 
 const displayNames = new Map<Language, Intl.DisplayNames>();
@@ -67,7 +59,11 @@ const writer = createPreferenceWriter(apply, async (next) => {
   if (desktop) {
     await invoke("set_ui_language", { preference: next, simplified: systemLanguage() === "zh-CN" });
   } else {
-    try { localStorage.setItem(key, next); } catch { /* Session-only preference. */ }
+    try {
+      localStorage.setItem(key, next);
+    } catch {
+      // Keep the choice for this session when storage is blocked.
+    }
   }
 });
 
@@ -76,10 +72,16 @@ export const setLanguage = writer.set;
 export async function initializeLanguage() {
   if (!desktop) {
     let saved: string | null = null;
-    try { saved = localStorage.getItem(key); } catch { /* Storage may be blocked. */ }
+    try {
+      saved = localStorage.getItem(key);
+    } catch {
+      // The browser may block storage.
+    }
     writer.receive(saved === null ? "system" : preference(saved));
     window.addEventListener("storage", event => {
-      if (event.key === key) writer.receive(event.newValue === null ? "system" : preference(event.newValue));
+      if (event.key === key || event.key === null) {
+        writer.receive(event.newValue === null ? "system" : preference(event.newValue));
+      }
     });
     window.addEventListener("languagechange", () => apply(current));
     return;
@@ -92,7 +94,9 @@ export async function initializeLanguage() {
     });
     const saved = await invoke<string>("get_ui_language", { simplified: systemLanguage() === "zh-CN" });
     if (!notified) writer.receive(preference(saved));
-  } catch { if (!notified) writer.receive("en"); }
+  } catch {
+    if (!notified) writer.receive("en");
+  }
   window.addEventListener("languagechange", () => {
     apply(current);
     void invoke("get_ui_language", { simplified: systemLanguage() === "zh-CN" }).catch(() => {});

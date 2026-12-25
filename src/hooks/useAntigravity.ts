@@ -1,5 +1,5 @@
-import { t } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { t } from "../i18n";
 import type { AntigravityAuto, AntigravityQuota, AntigravityWarmup, ProviderProcessInfo } from "../types";
 import {
   allowQuotaReads,

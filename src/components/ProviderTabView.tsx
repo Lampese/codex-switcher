@@ -1,5 +1,5 @@
-import { t } from "../i18n";
 import { useState, useEffect, type MutableRefObject } from "react";
+import { t } from "../i18n";
 import type {
   ExternalProvider,
   KillProviderProcessesResult,

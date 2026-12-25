@@ -1,5 +1,5 @@
-import { t } from "../i18n";
 import type { ReactNode } from "react";
+import { t } from "../i18n";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 

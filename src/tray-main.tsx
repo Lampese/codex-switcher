@@ -2,9 +2,8 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import TrayMenu from "./TrayMenu";
 import { syncThemeFromStorage } from "./lib/theme";
-import "./App.css";
-
 import { initializeLanguage, useLanguage } from "./i18n";
+import "./App.css";
 
 syncThemeFromStorage();
 

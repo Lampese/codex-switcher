@@ -339,8 +339,10 @@ export function SettingsModal({
               });
             }}
           >
-            <option value="system">{t("Follow system")}</option>
-            {languages.map(([code, name]) => <option key={code} value={code}>{languageOptionName(code, name)}</option>)}
+            <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
+            {languages.map(([code, name]) => (
+              <option key={code} value={code}>{languageOptionName(code, name)}</option>
+            ))}
           </select>
           {languageError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{t("Could not save language.")}</p>}
           {tab === "codex" && (

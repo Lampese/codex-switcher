@@ -1,6 +1,5 @@
-import { getLocale, t } from "./i18n";
-import { shortCountdown } from "./i18n/format";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { t } from "./i18n";
 import type {
   AntigravityAuto,
   AntigravityQuota,
@@ -80,7 +79,13 @@ function formatResetAt(resetAt: number | null | undefined): string | null {
   if (!resetAt) return null;
 
   const diff = resetAt - Math.floor(Date.now() / 1000);
-  return shortCountdown(diff, getLocale());
+  if (diff <= 0) return t("now");
+  if (diff < 60) return `${diff}s`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86_400) {
+    return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
+  }
+  return `${Math.floor(diff / 86_400)}d ${Math.floor((diff % 86_400) / 3600)}h`;
 }
 
 function formatExactResetTime(
@@ -93,10 +98,14 @@ function formatExactResetTime(
   const diff = resetAt - Math.floor(Date.now() / 1000);
 
   if (isWeekly && diff > 86_400) {
-    return new Intl.DateTimeFormat(getLocale(), { month: "short", day: "numeric" }).format(date);
+    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
   }
 
-  return new Intl.DateTimeFormat(getLocale(), { hour: "numeric", minute: "2-digit" }).format(date);
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const period = date.getHours() >= 12 ? "PM" : "AM";
+  const hour12 = date.getHours() % 12 || 12;
+
+  return `${hour12}:${minutes} ${period}`;
 }
 
 function formatTokens(tokens: number | null | undefined): string {

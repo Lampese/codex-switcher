@@ -1,5 +1,5 @@
-import { t } from "../i18n";
 import { useState, useEffect, useCallback, useRef } from "react";
+import { t } from "../i18n";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { isTauriRuntime } from "../lib/platform";
 import { installUpdate, type UpdateInstallationStatus } from "../lib/updateInstallation";

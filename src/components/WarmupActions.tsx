@@ -1,5 +1,5 @@
-import { t } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { t } from "../i18n";
 import { getTimedWarmupLabel, normalizeTimedWarmupTimes } from "../lib/autoWarmup";
 
 interface WarmupActionsProps {

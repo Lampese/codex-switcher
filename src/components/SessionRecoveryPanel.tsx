@@ -1,5 +1,5 @@
-import { t } from "../i18n";
 import { useState } from "react";
+import { t } from "../i18n";
 import { invokeBackend } from "../lib/platform";
 import type { RecoveryState } from "../lib/sessionRecovery";
 
@@ -46,10 +46,22 @@ export function SessionRecoveryPanel({ state, onDismiss }: {
         {state.status === "error" && <p className="text-red-600 dark:text-red-300">{state.message}</p>}
         {report && (
           <>
-            <p>{report.resumed.length + report.skipped.length + notices.length === 0
-              ? t("No conversations needing recovery were found.")
-              : (report.resumed.length === 1 ? t("Started continuation for {0} conversation. Skipped {1}. {2} need attention.", report.resumed.length, report.skipped.length, report.failed.length) : t("Started continuation for {0} conversations. Skipped {1}. {2} need attention.", report.resumed.length, report.skipped.length, report.failed.length))}</p>
-            {!!unconfirmed.length && <p className="mt-2 text-amber-700 dark:text-amber-300">{t("Goal turn unconfirmed for")} {unconfirmed.length} {t("conversation")}{unconfirmed.length === 1 ? "" : "s"}.</p>}
+            <p>
+              {report.resumed.length + report.skipped.length + notices.length === 0
+                ? t("No conversations needing recovery were found.")
+                : report.resumed.length === 1
+                  ? t("Started continuation for {0} conversation. Skipped {1}. {2} need attention.",
+                      report.resumed.length, report.skipped.length, report.failed.length)
+                  : t("Started continuation for {0} conversations. Skipped {1}. {2} need attention.",
+                      report.resumed.length, report.skipped.length, report.failed.length)}
+            </p>
+            {!!unconfirmed.length && (
+              <p className="mt-2 text-amber-700 dark:text-amber-300">
+                {unconfirmed.length === 1
+                  ? t("Goal turn unconfirmed for {0} conversation.", unconfirmed.length)
+                  : t("Goal turn unconfirmed for {0} conversations.", unconfirmed.length)}
+              </p>
+            )}
             {report.timed_out && <p className="mt-2 text-amber-700 dark:text-amber-300">{t("The two-minute recovery limit was reached. Any pending messages and their receipts were kept; opening a conversation may start its queued continuation.")}</p>}
           </>
         )}

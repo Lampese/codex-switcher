@@ -1,6 +1,5 @@
-import { getLocale, t } from "../i18n";
-import { shortCountdown } from "../i18n/format";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { t } from "../i18n";
 import type {
   AccountDailyUsage,
   AccountTopInvocation,
@@ -57,7 +56,7 @@ function formatTokens(tokens: number | null | undefined): string {
 
 function formatNumber(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "--";
-  return new Intl.NumberFormat(getLocale()).format(value);
+  return new Intl.NumberFormat().format(value);
 }
 
 function formatPercent(value: number | null | undefined): string {
@@ -67,13 +66,17 @@ function formatPercent(value: number | null | undefined): string {
 
 function formatDuration(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "--";
-  return shortCountdown(seconds, getLocale());
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
 }
 
 function formatDateLabel(date: string): string {
   const parsed = new Date(`${date}T12:00:00`);
   if (Number.isNaN(parsed.getTime())) return date;
-  return new Intl.DateTimeFormat(getLocale(), { month: "short", day: "numeric" }).format(parsed);
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(parsed);
 }
 
 function formatGeneratedAt(value: string | null): string {
@@ -84,7 +87,7 @@ function formatGeneratedAt(value: string | null): string {
   if (diff < 60_000) return t("just now");
   if (diff < 60 * 60_000) return `${Math.floor(diff / 60_000)}${t("m ago")}`;
   if (diff < 24 * 60 * 60_000) return `${Math.floor(diff / (60 * 60_000))}${t("h ago")}`;
-  return new Intl.DateTimeFormat(getLocale(), { month: "short", day: "numeric" }).format(date);
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
 }
 
 function dayKey(offset: number): string {

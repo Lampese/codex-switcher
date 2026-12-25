@@ -1,5 +1,4 @@
-import { getLocale, t } from "../i18n";
-import { shortCountdown, shortUnit } from "../i18n/format";
+import { t } from "../i18n";
 import type { UsageInfo } from "../types";
 import { formatProviderUsageError, formatUsageError } from "../lib/usageError";
 
@@ -14,24 +13,34 @@ function formatResetTime(resetAt: number | null | undefined): string {
   if (!resetAt) return "";
   const now = Math.floor(Date.now() / 1000);
   const diff = resetAt - now;
-  return shortCountdown(diff, getLocale());
+  if (diff <= 0) return t("now");
+  if (diff < 60) return `${diff}s`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86_400) {
+    return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
+  }
+  return `${Math.floor(diff / 86_400)}d ${Math.floor((diff % 86_400) / 3600)}h`;
 }
 
 function formatExactResetTime(resetAt: number | null | undefined): string {
   if (!resetAt) return "";
 
   const date = new Date(resetAt * 1000);
-  return new Intl.DateTimeFormat(getLocale(), {
-    month: "long", day: "numeric", hour: "numeric", minute: "2-digit",
-  }).format(date);
+  const month = new Intl.DateTimeFormat(undefined, { month: "long" }).format(date);
+  const day = date.getDate();
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const period = date.getHours() >= 12 ? "PM" : "AM";
+  const hour12 = date.getHours() % 12 || 12;
+
+  return `${month} ${day}, ${hour12}:${minutes} ${period}`;
 }
 
 function formatWindowDuration(minutes: number | null | undefined): string {
   if (!minutes) return "";
-  if (minutes < 60) return shortUnit(minutes, "minute", getLocale());
+  if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return shortUnit(hours, "hour", getLocale());
-  return shortUnit(Math.floor(hours / 24), "day", getLocale());
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
 }
 
 function RateLimitBar({

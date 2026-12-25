@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
+import { formatMessage } from "../src/i18n/format.ts";
 import { languages, languageNameTag, preference, resolve } from "../src/i18n/locale.ts";
 
 test("system resolves Simplified Chinese only; explicit choices win", () => {
@@ -37,4 +38,16 @@ test("translated messages keep all placeholders", () => {
   for (const [key, value] of Object.entries(catalog)) {
     assert.deepEqual(slots(value), slots(key), key);
   }
+});
+
+test("messages can reorder arguments without interpreting user data", () => {
+  const catalog = { "{0} / {1}": "{1} / {0}" };
+  assert.equal(formatMessage("{0} / {1}", ["{1} $&", 0], catalog), "0 / {1} $&");
+});
+
+test("missing and empty translations fall back to the original message", () => {
+  assert.equal(formatMessage("Hello {0}", ["Demo"], {}), "Hello Demo");
+  assert.equal(formatMessage("Switch", [], { Switch: "" }), "Switch");
+  assert.equal(formatMessage("constructor", [], {}), "constructor");
+  assert.equal(formatMessage("Account {0}", [1]), "Account 1");
 });

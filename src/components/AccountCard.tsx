@@ -1,5 +1,5 @@
-import { getLocale, t } from "../i18n";
 import { useCallback, useState, useRef, useEffect } from "react";
+import { t } from "../i18n";
 import type { AccountResetCredits, AccountWithUsage } from "../types";
 import { invokeBackend } from "../lib/platform";
 import { AccountUsageStats } from "./AccountUsageStats";
@@ -51,7 +51,7 @@ function formatLastRefresh(date: Date | null): string {
   if (diff < 60) return `${diff}${t("s ago")}`;
   if (diff < 3600) return `${Math.floor(diff / 60)}${t("m ago")}`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}${t("h ago")}`;
-  return date.toLocaleDateString(getLocale());
+  return date.toLocaleDateString();
 }
 
 function getSubscriptionStatus(timestamp: string | null | undefined): {
@@ -66,7 +66,7 @@ function getSubscriptionStatus(timestamp: string | null | undefined): {
   }
 
   const expiryDate = new Date(timestamp);
-  const formattedDate = new Intl.DateTimeFormat(getLocale(), {
+  const formattedDate = new Intl.DateTimeFormat(undefined, {
     month: "short",
     day: "numeric",
     year: "numeric",

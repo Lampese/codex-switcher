@@ -1,6 +1,5 @@
-import { getLocale, t } from "./i18n";
-import { shortUnit } from "./i18n/format";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { t } from "./i18n";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
 import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
@@ -1050,7 +1049,9 @@ function App() {
         showWarmupToast(
           summary.warmed_accounts === 0
             ? t("Nothing sent{0}", describeDetails(summary))
-            : (summary.warmed_accounts === 1 ? t("Warm-up sent for {0} account{1}", summary.warmed_accounts, describeDetails(summary)) : t("Warm-up sent for {0} accounts{1}", summary.warmed_accounts, describeDetails(summary))),
+            : summary.warmed_accounts === 1
+              ? t("Warm-up sent for {0} account{1}", summary.warmed_accounts, describeDetails(summary))
+              : t("Warm-up sent for {0} accounts{1}", summary.warmed_accounts, describeDetails(summary)),
           summary.unconfirmed_accounts > 0
         );
       } else {
@@ -1150,7 +1151,9 @@ function App() {
 
       if (summary.failed_account_ids.length === 0) {
         showWarmupToast(
-          (summary.warmed_accounts === 1 ? t("Warm-up sent for all {0} account", summary.warmed_accounts) : t("Warm-up sent for all {0} accounts", summary.warmed_accounts))
+          summary.warmed_accounts === 1
+            ? t("Warm-up sent for all {0} account", summary.warmed_accounts)
+            : t("Warm-up sent for all {0} accounts", summary.warmed_accounts)
         );
       } else {
         showWarmupToast(
@@ -1188,9 +1191,9 @@ function App() {
   const formatWindowDuration = (minutes: number | null | undefined): string => {
     if (!minutes || minutes <= 0) return "";
     if (minutes < 24 * 60) {
-      return shortUnit(Math.ceil(minutes / 60), "hour", getLocale());
+      return `${Math.ceil(minutes / 60)}h`;
     }
-    return shortUnit(Math.ceil(minutes / (24 * 60)), "day", getLocale());
+    return `${Math.ceil(minutes / (24 * 60))}d`;
   };
 
   const getAutoWarmupLabel = useCallback(
@@ -1209,10 +1212,10 @@ function App() {
         return weeklyDuration ? `${t("Waiting")} ${weeklyDuration}` : t("Waiting reset");
       }
       if (windowKind === "session") {
-        return formatWindowDuration(usage.primary_window_minutes) || t("5h");
+        return formatWindowDuration(usage.primary_window_minutes) || "5h";
       }
       if (windowKind === "weekly") {
-        return formatWindowDuration(usage.secondary_window_minutes) || shortUnit(7, "day", getLocale());
+        return formatWindowDuration(usage.secondary_window_minutes) || "7d";
       }
 
       return t("on");
@@ -1403,7 +1406,9 @@ function App() {
 
       if (failed === 0) {
         showWarmupToast(
-          (warmed === 1 ? t("Timed warm-up sent for {0} account", warmed) : t("Timed warm-up sent for {0} accounts", warmed))
+          warmed === 1
+            ? t("Timed warm-up sent for {0} account", warmed)
+            : t("Timed warm-up sent for {0} accounts", warmed)
         );
       } else {
         showWarmupToast(t("Timed warm-up: {0} ok, {1} failed", warmed, failed), true);
@@ -1757,7 +1762,7 @@ function App() {
                               : undefined
                           }
                         >
-                          {shownApp.count} {shownApp.name} {t("running")}
+                          {shownApp.count} {shownApp.name}{t(" running")}
                           {shownApp.terminals > 0 && t(" · {0} in terminal", shownApp.terminals)}
                         </span>
                       </span>
@@ -1768,7 +1773,7 @@ function App() {
                           className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30"
                           title={`${t("Close running")} ${shownApp.name} ${t("processes")}`}
                         >
-                          {t("Close")} {shownApp.name}
+                          {t("Close")}
                         </button>
                       )}
                     </div>

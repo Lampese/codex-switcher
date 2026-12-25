@@ -1,5 +1,5 @@
-import { getLocale, t } from "../i18n";
 import { useEffect, useState } from "react";
+import { t } from "../i18n";
 import type { useAntigravity } from "../hooks/useAntigravity";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import { antigravityUsage } from "../lib/antigravity";
@@ -183,7 +183,7 @@ export function AntigravityTab({
       )}
 
       <p className="mb-3 text-xs text-gray-400 dark:text-gray-500">
-        {quota ? t("Last updated: {0}", new Date(quota.read_at * 1000).toLocaleTimeString(getLocale())) : t("Usage not read yet")}
+        {quota ? t("Last updated: {0}", new Date(quota.read_at * 1000).toLocaleTimeString()) : t("Usage not read yet")}
       </p>
 
       <div className="mt-3 flex gap-2">
@@ -236,7 +236,7 @@ export function AntigravityTab({
         <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
           {auto.problem ? t("Auto warm-up is waiting: {0}. ", auto.problem) : ""}
           {auto.next_at
-            ? t("Next auto warm-up check: {0}", new Date(auto.next_at * 1000).toLocaleString(getLocale(), { weekday: "short", hour: "2-digit", minute: "2-digit" }))
+            ? t("Next auto warm-up check: {0}", new Date(auto.next_at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }))
             : t("Auto warm-up starts in a moment")}
         </p>
       )}

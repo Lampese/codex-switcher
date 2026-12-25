@@ -1,5 +1,5 @@
-import { t } from "../i18n";
 import { useEffect, useId, useRef, useState } from "react";
+import { t } from "../i18n";
 import type { AccountResetCredits } from "../types";
 import { formatResetCreditDateTime, getAvailableResetCredits, getResetCreditsDisplayCount } from "../lib/resetCredits";
 
