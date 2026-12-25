@@ -82,9 +82,21 @@ fn default_close_behavior_prompt_enabled() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "zh-CN")]
+    SimplifiedChinese,
+    #[default]
+    #[serde(rename = "en", other)]
+    English,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub ui_language_preference: UiLanguage,
     pub tray_display_mode: TrayDisplayMode,
     pub tray_title: TrayTitle,
     pub dock_display_mode: DockDisplayMode,
@@ -95,6 +107,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            ui_language_preference: UiLanguage::English,
             tray_display_mode: TrayDisplayMode::default(),
             tray_title: TrayTitle::default(),
             dock_display_mode: DockDisplayMode::default(),

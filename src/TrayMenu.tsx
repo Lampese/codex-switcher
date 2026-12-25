@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { t } from "./i18n";
 import type {
   AntigravityAuto,
   AntigravityQuota,
@@ -37,13 +38,13 @@ const ACCOUNTS_CHANGED_EVENT = "accounts-changed";
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
 
 function formatError(err: unknown): string {
-  if (!err) return "Unknown error";
+  if (!err) return t("Unknown error");
   if (err instanceof Error && err.message) return err.message;
   if (typeof err === "string") return err;
   try {
     return JSON.stringify(err);
   } catch {
-    return "Unknown error";
+    return t("Unknown error");
   }
 }
 
@@ -78,7 +79,7 @@ function formatResetAt(resetAt: number | null | undefined): string | null {
   if (!resetAt) return null;
 
   const diff = resetAt - Math.floor(Date.now() / 1000);
-  if (diff <= 0) return "now";
+  if (diff <= 0) return t("now");
   if (diff < 60) return `${diff}s`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m`;
   if (diff < 86_400) {
@@ -152,13 +153,13 @@ function shownWindows(usage: UsageInfo | undefined): ShownWindow[] {
   if (!usage || usage.error) return [];
   const windows = [
     {
-      label: "Session",
+      label: t("Session"),
       used: usage.primary_used_percent,
       resetAt: usage.primary_resets_at,
       isWeekly: false,
     },
     {
-      label: "Weekly",
+      label: t("Weekly"),
       used: usage.secondary_used_percent,
       resetAt: usage.secondary_resets_at,
       isWeekly: true,
@@ -620,10 +621,10 @@ function TrayMenu() {
               />
             </span>
             <span className="mt-0.5 flex justify-between text-[11px] text-gray-500 dark:text-gray-400">
-              <span className={tone.text}>{remaining.toFixed(0)}% left</span>
+              <span className={tone.text}>{remaining.toFixed(0)}{t("% left")}</span>
               {reset && (
                 <span className="shrink-0 whitespace-nowrap">
-                  {reset === "now" ? "Resets now" : `Resets in ${reset}`}
+                  {reset === "now" ? t("Resets now") : t("Resets in {0}", reset)}
                   {exactReset && ` • ${exactReset}`}
                 </span>
               )}
@@ -694,7 +695,7 @@ function TrayMenu() {
             renderWindowBars(windows)
           ) : usage?.error ? (
             <span className="block truncate text-xs text-red-500 dark:text-red-400">
-              Usage unavailable
+              {t("Usage unavailable")}
             </span>
           ) : account.email ? (
             <span className="block truncate text-xs text-gray-500 dark:text-gray-400">
@@ -712,13 +713,13 @@ function TrayMenu() {
                 <span className="block font-medium text-gray-900 dark:text-gray-100">
                   {formatTokens(sumDailyTokens(stats, 1))}
                 </span>
-                <span>today</span>
+                <span>{t("today")}</span>
               </span>
               <span className="rounded-md bg-white px-2 py-1 text-[11px] text-gray-600 shadow-sm dark:bg-gray-950 dark:text-gray-300">
                 <span className="block font-medium text-gray-900 dark:text-gray-100">
                   {formatTokens(sumDailyTokens(stats, 7))}
                 </span>
-                <span>last 7 days</span>
+                <span>{t("last 7 days")}</span>
               </span>
             </span>
           )}
@@ -780,7 +781,7 @@ function TrayMenu() {
             onClick={auto.onToggle}
             disabled={auto.isDisabled}
             title={
-              `${auto.isOn ? "Disable" : "Enable"} auto warm-up${activeTab === "antigravity" ? "" : " for all accounts"}`
+              t("{0} auto warm-up{1}", auto.isOn ? t("Disable") : t("Enable"), activeTab === "antigravity" ? "" : t(" for all accounts"))
             }
             className={`ml-auto whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
               auto.isOn
@@ -788,13 +789,13 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            Auto: {auto.isOn ? "on" : "off"}
+            {t("Auto:")} {auto.isOn ? "on" : "off"}
           </button>
         )}
         <button
           onClick={() => void handleRefresh()}
           disabled={refreshing}
-          title="Refresh usage"
+          title={t("Refresh usage")}
           className={`${auto ? "" : "ml-auto"} flex h-6 w-6 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100`}
         >
           <span className={`text-base leading-none ${refreshing ? "inline-block animate-spin" : ""}`}>
@@ -830,12 +831,12 @@ function TrayMenu() {
       <div className="flex-1 overflow-y-auto p-1.5">
         {loading ? (
           <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
-            Loading...
+            {t("Loading...")}
           </div>
         ) : activeTab === "codex" ? (
           accounts.length === 0 ? (
             <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
-              No accounts configured
+              {t("No accounts configured")}
             </div>
           ) : (
             accounts.map((account) =>
@@ -850,7 +851,7 @@ function TrayMenu() {
             renderRow(
               {
                 id: "antigravity",
-                name: antigravityQuota.email ?? "Account signed in to Antigravity",
+                name: antigravityQuota.email ?? t("Account signed in to Antigravity"),
                 email: null,
                 plan_type: null,
                 is_active: true,
@@ -860,12 +861,12 @@ function TrayMenu() {
             )
           ) : (
             <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
-              Usage not read yet. Select ↻ to read it.
+              {t("Usage not read yet. Select ↻ to read it.")}
             </div>
           )
         ) : providerAccounts.length === 0 ? (
           <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
-            No accounts configured
+            {t("No accounts configured")}
           </div>
         ) : (
           providerAccounts.map((account) => {
@@ -874,7 +875,7 @@ function TrayMenu() {
               isCurrent: account === activeProviderAccount,
               isMasked: maskedIds.has(account.id),
               details: sides && account.desktop && isTerminalSwitch(account)
-                  ? `${sides} (click to switch terminal)`
+                  ? t("{0} (click to switch terminal)", sides)
                   : sides,
             });
           })
@@ -890,7 +891,7 @@ function TrayMenu() {
       {dockDisplayMode && (
         <div className="flex items-center gap-1 border-t border-gray-100 px-1.5 py-1.5 dark:border-gray-800">
           <span className="px-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
-            Dock
+            {t("Dock")}
           </span>
           <button
             onClick={() => void handleDockDisplayMode("show_in_dock")}
@@ -900,7 +901,7 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            Show
+            {t("Show")}
           </button>
           <button
             onClick={() => void handleDockDisplayMode("menu_bar_only")}
@@ -910,7 +911,7 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            Menu Bar
+            {t("Menu Bar")}
           </button>
         </div>
       )}
@@ -920,13 +921,13 @@ function TrayMenu() {
           onClick={() => void invokeBackend("open_main_window")}
           className="flex-1 rounded-lg px-2 py-1.5 text-left text-sm transition-colors hover:bg-gray-100 dark:hover:bg-gray-800"
         >
-          Open Codex Switcher
+          {t("Open Codex Switcher")}
         </button>
         <button
           onClick={() => void invokeBackend("quit_app")}
           className="rounded-lg px-2 py-1.5 text-sm text-gray-500 transition-colors hover:bg-gray-100 hover:text-red-600 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-red-400"
         >
-          Quit
+          {t("Quit")}
         </button>
       </div>
     </div>

@@ -46,10 +46,11 @@ export async function openExternalUrl(url: string): Promise<void> {
 export async function pickAuthJsonFile(): Promise<FileSource | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
+    const { t } = await import("../i18n");
     const selected = await open({
       multiple: false,
       filters: [{ name: "JSON", extensions: ["json"] }],
-      title: "Select auth.json file",
+      title: t("Select auth.json file"),
     });
 
     if (!selected || Array.isArray(selected)) return null;
@@ -62,9 +63,10 @@ export async function pickAuthJsonFile(): Promise<FileSource | null> {
 export async function pickCredentialFile(): Promise<FileSource | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
+    const { t } = await import("../i18n");
     const selected = await open({
       multiple: false,
-      title: "Select credentials file",
+      title: t("Select credentials file"),
     });
 
     if (!selected || Array.isArray(selected)) return null;
@@ -77,10 +79,11 @@ export async function pickCredentialFile(): Promise<FileSource | null> {
 export async function exportFullBackupFile(): Promise<boolean> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
+    const { t } = await import("../i18n");
     const selected = await save({
-      title: "Export Full Encrypted Account Config",
+      title: t("Export Full Encrypted Account Config"),
       defaultPath: "codex-switcher-full.cswf",
-      filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+      filters: [{ name: t("Codex Switcher Full Backup"), extensions: ["cswf"] }],
     });
 
     if (!selected) return false;
@@ -100,10 +103,11 @@ export async function exportFullBackupFile(): Promise<boolean> {
 export async function importFullBackupFile(): Promise<ImportAccountsSummary | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
+    const { t } = await import("../i18n");
     const selected = await open({
       multiple: false,
-      title: "Import Full Encrypted Account Config",
-      filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+      title: t("Import Full Encrypted Account Config"),
+      filters: [{ name: t("Codex Switcher Full Backup"), extensions: ["cswf"] }],
     });
 
     if (!selected || Array.isArray(selected)) return null;

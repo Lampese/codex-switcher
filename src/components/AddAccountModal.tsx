@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { t } from "../i18n";
 import {
   describeFileSource,
   isTauriRuntime,
@@ -100,7 +101,7 @@ export function AddAccountModal({
 
   const handleImportFile = async () => {
     if (!fileSource) {
-      setError("Please select an auth.json file");
+      setError(t("Please select an auth.json file"));
       return;
     }
 
@@ -126,7 +127,7 @@ export function AddAccountModal({
       <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
         {/* Header */}
         <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
-          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? "Re-login to account" : "Add Account"}</h2>
+          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? t("Re-login to account") : t("Add Account")}</h2>
           <button
             onClick={handleClose}
             className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
@@ -151,7 +152,7 @@ export function AddAccountModal({
                   : "text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300"
                 }`}
             >
-              {tab === "oauth" ? "ChatGPT Login" : "Import File"}
+              {tab === "oauth" ? t("ChatGPT Login") : t("Import File")}
             </button>
           ))}
         </div>}
@@ -160,21 +161,21 @@ export function AddAccountModal({
         <div className="p-5 space-y-4">
           {reloginAccount && (
             <div className="space-y-2 text-sm text-gray-600 dark:text-gray-300">
-              <p>Sign in as {masked ? "this card's account" : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} and select the same workspace.</p>
-              <p>Your saved account name and settings will be kept.</p>
-              {reloginAccount.is_active && <p>Close Codex or switch to another account first so Codex cannot overwrite the renewed login.</p>}
+              <p>{t("Sign in as")} {masked ? t("this card's account") : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} {t("and select the same workspace.")}</p>
+              <p>{t("Your saved account name and settings will be kept.")}</p>
+              {reloginAccount.is_active && <p>{t("Close Codex or switch to another account first so Codex cannot overwrite the renewed login.")}</p>}
             </div>
           )}
           {/* Account name is optional; the backend derives one when blank. */}
           {!reloginAccount && <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-              Account Name (optional)
+              {t("Account Name (optional)")}
             </label>
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Leave blank to use email"
+              placeholder={t("Leave blank to use email")}
               className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 transition-colors"
             />
           </div>}
@@ -185,9 +186,9 @@ export function AddAccountModal({
               {oauthPending ? (
                 <div className="text-center py-4">
                   <div className="animate-spin h-8 w-8 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mx-auto mb-3"></div>
-                  <p className="text-gray-700 dark:text-gray-300 font-medium mb-2">Waiting for browser login...</p>
+                  <p className="text-gray-700 dark:text-gray-300 font-medium mb-2">{t("Waiting for browser login...")}</p>
                   <p className="text-xs text-gray-500 dark:text-gray-400 mb-4">
-                    Please open the following link in your browser to proceed:
+                    {t("Please open the following link in your browser to proceed:")}
                   </p>
                   <div className="flex items-center gap-2 mb-2 bg-gray-50 dark:bg-gray-800 p-2 rounded-lg border border-gray-200 dark:border-gray-700">
                     <input
@@ -205,7 +206,7 @@ export function AddAccountModal({
                             setTimeout(() => setCopied(false), 2000);
                           })
                           .catch(() => {
-                            setError("Clipboard unavailable. Copy the link manually.");
+                            setError(t("Clipboard unavailable. Copy the link manually."));
                           });
                       }}
                       className={`px-3 py-1.5 border rounded text-xs font-medium transition-colors shrink-0 
@@ -214,7 +215,7 @@ export function AddAccountModal({
                           : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800"
                         }`}
                     >
-                      {copied ? "Copied!" : "Copy"}
+                      {copied ? t("Copied!") : t("Copy")}
                     </button>
                     <button
                       onClick={() => {
@@ -222,20 +223,18 @@ export function AddAccountModal({
                       }}
                       className="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 border border-gray-900 dark:border-gray-100 rounded text-xs font-medium text-white dark:text-gray-900 transition-colors shrink-0"
                     >
-                      Open
+                      {t("Open")}
                     </button>
                   </div>
                   {!tauriRuntime && (
                     <p className="text-xs text-amber-600">
-                      OAuth login must finish on the same host machine because the callback
-                      redirects to `localhost`.
+                      {t("OAuth login must finish on the same host machine because the callback redirects to `localhost`.")}
                     </p>
                   )}
                 </div>
               ) : (
                 <p>
-                  Click the button below to generate a login link.
-                  You will need to open it in your browser to authenticate.
+                  {t("Click the button below to generate a login link. You will need to open it in your browser to authenticate.")}
                 </p>
               )}
             </div>
@@ -244,7 +243,7 @@ export function AddAccountModal({
           {activeTab === "import" && (
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Select auth.json file
+                {t("Select auth.json file")}
               </label>
               <div className="flex gap-2">
                 <div className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-600 dark:text-gray-300 truncate">
@@ -254,11 +253,11 @@ export function AddAccountModal({
                   onClick={handleSelectFile}
                   className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap"
                 >
-                  Browse...
+                  {t("Browse...")}
                 </button>
               </div>
               <p className="text-xs text-gray-400 dark:text-gray-500 mt-2">
-                Import credentials from an existing Codex auth.json file
+                {t("Import credentials from an existing Codex auth.json file")}
               </p>
             </div>
           )}
@@ -277,7 +276,7 @@ export function AddAccountModal({
             onClick={handleClose}
             className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
           >
-            Cancel
+            {t("Cancel")}
           </button>
           <button
             onClick={activeTab === "oauth" ? handleOAuthLogin : handleImportFile}
@@ -285,10 +284,10 @@ export function AddAccountModal({
             className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
           >
             {loading
-              ? "Please wait..."
+              ? t("Please wait...")
               : activeTab === "oauth"
-                ? (reloginAccount ? "Start re-login" : "Generate Login Link")
-                : "Import"}
+                ? (reloginAccount ? t("Start re-login") : t("Generate Login Link"))
+                : t("Import")}
           </button>
         </div>
       </div>

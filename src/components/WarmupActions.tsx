@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { t } from "../i18n";
 import { getTimedWarmupLabel, normalizeTimedWarmupTimes } from "../lib/autoWarmup";
 
 interface WarmupActionsProps {
@@ -72,9 +73,11 @@ export function WarmupActions({
         onClick={onWarmupAll}
         disabled={warmingAll || warmupDisabled}
         className={`${BUTTON} bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40`}
-        title={`${warmingAll ? "Warming" : "Warm"} up ${isSingle ? "this account" : "all accounts"}`}
+        title={warmingAll
+          ? (isSingle ? t("Warming this account") : t("Warming all accounts"))
+          : (isSingle ? t("Warm up this account") : t("Warm up all accounts"))}
       >
-        <span className={warmingAll ? "animate-pulse" : ""}>⚡ Warm up{isSingle ? "" : " all"}</span>
+        <span className={warmingAll ? "animate-pulse" : ""}>{isSingle ? t("⚡ Warm up") : t("⚡ Warm up all")}</span>
       </button>
       <button
         type="button"
@@ -92,14 +95,14 @@ export function WarmupActions({
           onClick={() => setIsTimerOpen((prev) => !prev)}
           aria-expanded={isTimerOpen}
           className={`${BUTTON} ${timerEnabled && timerTimes.length > 0 ? ON : OFF}`}
-          title="Warm up at set times"
+          title={t("Warm up at set times")}
         >
-          {getTimedWarmupLabel(timerEnabled, timerTimes, timerRunning)}
+          {t(getTimedWarmupLabel(timerEnabled, timerTimes, timerRunning))}
         </button>
         {isTimerOpen && (
           <div className="absolute right-0 z-50 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
             <label className="flex items-center justify-between text-sm font-medium text-gray-800 dark:text-gray-100">
-              <span>Timed warm-up</span>
+              <span>{t("Timed warm-up")}</span>
               <input
                 type="checkbox"
                 checked={timerEnabled}
@@ -109,7 +112,7 @@ export function WarmupActions({
             </label>
             <div className="mt-3 space-y-1">
               {timerTimes.length === 0 ? (
-                <p className="text-xs italic text-gray-400 dark:text-gray-500">No times added yet.</p>
+                <p className="text-xs italic text-gray-400 dark:text-gray-500">{t("No times added yet.")}</p>
               ) : (
                 timerTimes.map((time) => (
                   <div
@@ -121,7 +124,7 @@ export function WarmupActions({
                       type="button"
                       onClick={() => onTimerTimesChange(timerTimes.filter((entry) => entry !== time))}
                       className="text-gray-400 transition-colors hover:text-red-500"
-                      title={`Remove ${time}`}
+                      title={t("Remove {0}", time)}
                     >
                       ✕
                     </button>
@@ -132,7 +135,7 @@ export function WarmupActions({
             <div className="mt-3 flex items-center gap-2">
               <input
                 type="time"
-                aria-label="Warm-up time"
+                aria-label={t("Warm-up time")}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -146,7 +149,7 @@ export function WarmupActions({
                 disabled={!draft}
                 className="h-8 rounded-md bg-gray-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-black dark:hover:bg-neutral-900"
               >
-                Add
+                {t("Add")}
               </button>
             </div>
           </div>
