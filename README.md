@@ -22,6 +22,7 @@
 
 ## Features
 
+- **Getting started** – Choose a provider on first launch or select **Explore first** to try the dashboard with sample accounts. Restart the demo from **Settings → General Settings → Replay tour**.
 - **Multi-Account Management** – Add, rename, mask, import, export, and manage multiple Codex accounts in one place
 - **Claude Accounts (Beta)** – Switch between accounts of Claude Desktop and Claude Code, keep your Claude Code chats, watch the 5-hour and weekly limits, and warm accounts up, see [Claude Accounts](#claude-accounts-beta)
 - **Antigravity (Beta)** – Watch the limits of the account signed in to Google Antigravity and warm it up by hand, automatically or at set times. Switching accounts is not available yet, see [Antigravity](#antigravity-beta)
@@ -96,6 +97,41 @@ pnpm tauri build
 > `tauri:win` script instead: `pnpm tauri:win dev` and `pnpm tauri:win build`.
 
 The built application will be in `src-tauri/target/release/bundle/`.
+
+### Optional model routing diagnostics
+
+Open **Diagnostics** in the Codex desktop view to compare replies with reference
+models. A match is an estimate and cannot confirm which model served a request.
+Checks use subscription quota. API keys are skipped. The limits below apply
+per ChatGPT account. Stopping a check cannot undo requests already sent.
+
+| Mode | Astra 6.3 | Sol 6.2 and Luna |
+| --- | --- | --- |
+| Quick | 1 audio request | 1 sample, ranking only |
+| Standard (default) | 3 samples and 1 audio request | 3 samples |
+| Deep | Up to 19 requests | Up to 18 requests |
+
+Deep repeats the fingerprint and adds 12 tokenizer requests, including two
+baselines. The tokenizer check compares input counts against o200k, which
+several models share. The audio check asks for the number of beeps in three
+random groups. Neither check establishes model identity.
+
+Expand an account to see up to three candidates, response metadata and errors.
+Retry runs just the selected test and keeps the other results. The last five
+checks per account are saved locally without credentials or raw responses.
+Use **Clear history** to remove them.
+
+The desktop app needs Node.js 22 or later on its PATH and a separate local
+installation of [Dubias](https://github.com/Ikaleio/dubias) for fingerprinting.
+Quick audio checks do not require Dubias.
+Run the following command in PowerShell (Windows) or a terminal (macOS or Linux).
+
+```sh
+npm install --prefix "$HOME/.local/share/codex-switcher/dubias" --ignore-scripts --no-audit --no-fund lmfpd@0.0.1797940709991
+```
+
+Switcher sends the requests to ChatGPT and passes only numeric replies and
+expected sample sizes to the local scorer. Other features work without Dubias.
 
 ### Run the Dashboard in a Browser
 

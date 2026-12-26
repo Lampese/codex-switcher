@@ -1,9 +1,8 @@
 //! Window and tray popup management commands.
 
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -16,6 +15,7 @@ use crate::{
 pub const TRAY_WINDOW: &str = "tray";
 pub const CLOSE_BEHAVIOR_REQUESTED_EVENT: &str = "close-behavior-requested";
 
+#[cfg(target_os = "macos")]
 static CLOSE_BEHAVIOR_PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static CLOSE_BEHAVIOR_PROMPT_ACKED: AtomicU64 = AtomicU64::new(0);
 

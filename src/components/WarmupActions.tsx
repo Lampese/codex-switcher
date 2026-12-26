@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { getTimedWarmupLabel, normalizeTimedWarmupTimes } from "../lib/autoWarmup";
+import { SwitcherIcon } from "./SwitcherIcon";
 
 interface WarmupActionsProps {
   warmingAll: boolean;
@@ -19,13 +20,6 @@ interface WarmupActionsProps {
   onTimerTimesChange: (times: string[]) => void;
 }
 
-const BUTTON =
-  "h-9 whitespace-nowrap rounded-lg px-3 text-sm font-medium transition-colors disabled:opacity-50";
-const OFF =
-  "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700";
-const ON =
-  "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900/30 dark:text-emerald-300 dark:hover:bg-emerald-900/50";
-
 /** Warm-up buttons of the selected provider. */
 export function WarmupActions({
   warmingAll,
@@ -43,114 +37,64 @@ export function WarmupActions({
   onTimerEnabledChange,
   onTimerTimesChange,
 }: WarmupActionsProps) {
-  const [isTimerOpen, setIsTimerOpen] = useState(false);
+  const timer = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState("");
-  const timerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!isTimerOpen) return;
-
-    const handleClickOutside = (event: MouseEvent) => {
-      if (!timerRef.current?.contains(event.target as Node)) setIsTimerOpen(false);
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isTimerOpen]);
-
-  const addTime = () => {
-    const [time] = normalizeTimedWarmupTimes([draft]);
-    if (!time) return;
-    onTimerTimesChange(normalizeTimedWarmupTimes([...timerTimes, time]));
-    setDraft("");
-  };
+  const [time] = normalizeTimedWarmupTimes([draft]);
+  const canAdd = !!time && !timerTimes.includes(time);
 
   return (
     <>
-      <button
-        type="button"
-        onClick={onWarmupAll}
-        disabled={warmingAll || warmupDisabled}
-        className={`${BUTTON} bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40`}
-        title={`${warmingAll ? "Warming" : "Warm"} up ${isSingle ? "this account" : "all accounts"}`}
-      >
-        <span className={warmingAll ? "animate-pulse" : ""}>⚡ Warm up{isSingle ? "" : " all"}</span>
-      </button>
-      <button
-        type="button"
-        onClick={onToggleAuto}
-        disabled={autoDisabled}
-        aria-pressed={autoEnabled}
-        className={`${BUTTON} ${autoEnabled ? ON : OFF}`}
-        title={autoTitle}
-      >
-        {autoLabel}
-      </button>
-      <div className="relative" ref={timerRef}>
-        <button
-          type="button"
-          onClick={() => setIsTimerOpen((prev) => !prev)}
-          aria-expanded={isTimerOpen}
-          className={`${BUTTON} ${timerEnabled && timerTimes.length > 0 ? ON : OFF}`}
-          title="Warm up at set times"
-        >
-          {getTimedWarmupLabel(timerEnabled, timerTimes, timerRunning)}
-        </button>
-        {isTimerOpen && (
-          <div className="absolute right-0 z-50 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
-            <label className="flex items-center justify-between text-sm font-medium text-gray-800 dark:text-gray-100">
-              <span>Timed warm-up</span>
-              <input
-                type="checkbox"
-                checked={timerEnabled}
-                onChange={(e) => onTimerEnabledChange(e.target.checked)}
-                className="h-4 w-4 accent-emerald-600"
-              />
-            </label>
-            <div className="mt-3 space-y-1">
-              {timerTimes.length === 0 ? (
-                <p className="text-xs italic text-gray-400 dark:text-gray-500">No times added yet.</p>
-              ) : (
-                timerTimes.map((time) => (
-                  <div
-                    key={time}
-                    className="flex items-center justify-between rounded-md bg-gray-50 px-2 py-1 text-sm dark:bg-gray-800"
-                  >
-                    <span className="font-mono text-gray-800 dark:text-gray-100">{time}</span>
-                    <button
-                      type="button"
-                      onClick={() => onTimerTimesChange(timerTimes.filter((entry) => entry !== time))}
-                      className="text-gray-400 transition-colors hover:text-red-500"
-                      title={`Remove ${time}`}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-            <div className="mt-3 flex items-center gap-2">
-              <input
-                type="time"
-                aria-label="Warm-up time"
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") addTime();
-                }}
-                className="h-8 flex-1 rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-800 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"
-              />
-              <button
-                type="button"
-                onClick={addTime}
-                disabled={!draft}
-                className="h-8 rounded-md bg-gray-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-black dark:hover:bg-neutral-900"
-              >
-                Add
-              </button>
-            </div>
-          </div>
+      {!isSingle && (
+        <div className="control-auto">
+          <span className="setting-update" title={autoLabel}><SwitcherIcon name="bolt" />Auto warm-up</span>
+          <button role="switch" aria-label="Auto warm-up for all accounts" aria-checked={autoEnabled}
+            className="dash-toggle" disabled={autoDisabled} onClick={onToggleAuto} title={autoTitle} />
+        </div>
+      )}
+      <div className="control-actions">
+        {!isSingle && (
+          <button onClick={onWarmupAll} disabled={warmingAll || warmupDisabled} title="Warm up all accounts">
+            <SwitcherIcon name="bolt" />{warmingAll ? "Warming…" : "Warm up all"}
+          </button>
         )}
+        <button onClick={() => timer.current?.showModal()} aria-haspopup="dialog"
+          data-active={timerEnabled && timerTimes.length > 0} title="Warm up at set times">
+          <SwitcherIcon name="clock" />{getTimedWarmupLabel(timerEnabled, timerTimes, timerRunning)}
+        </button>
+        <dialog ref={timer} className="timer-dialog" aria-labelledby="timer-title"
+          onClick={event => { if (event.target === event.currentTarget) timer.current?.close(); }}>
+          <div className="sw-dialog-title">
+            <h2 id="timer-title">Timed warm-up</h2>
+            <button aria-label="Close timed warm-up" onClick={() => timer.current?.close()}>✕</button>
+          </div>
+          <div className="timer-content">
+            <div className="control-auto">
+              <strong className="setting-update"><SwitcherIcon name="clock" />Enable schedule</strong>
+              <button role="switch" aria-label="Enable schedule" aria-checked={timerEnabled}
+                className="dash-toggle" onClick={() => onTimerEnabledChange(!timerEnabled)} />
+            </div>
+            <p>Runs daily at the selected times in your local time zone.</p>
+            <form onSubmit={event => {
+              event.preventDefault();
+              if (!canAdd) return;
+              onTimerTimesChange(normalizeTimedWarmupTimes([...timerTimes, time]));
+              setDraft("");
+            }}>
+              <input type="time" aria-label="Warm-up time" value={draft} onChange={event => setDraft(event.target.value)} />
+              <button className="sw-primary" disabled={!canAdd}><SwitcherIcon name="plus" />Add time</button>
+            </form>
+            {!timerTimes.length && <p>No times added yet.</p>}
+            {timerTimes.map(entry => (
+              <div className="timer-entry" key={entry}>
+                <span>{entry}</span>
+                <button aria-label={`Remove ${entry}`} title={`Remove ${entry}`}
+                  onClick={() => onTimerTimesChange(timerTimes.filter(item => item !== entry))}>
+                  <SwitcherIcon name="trash" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </dialog>
       </div>
     </>
   );

@@ -1,3 +1,4 @@
+import { SwitcherIcon } from "./SwitcherIcon";
 import { useEffect, useState } from "react";
 import type { useAntigravity } from "../hooks/useAntigravity";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
@@ -105,7 +106,7 @@ export function AntigravityTab({
   if (isInstalled === null && !error) return closeDialog || null;
   if (isInstalled === false) {
     return (
-      <div className="py-20 text-center">
+      <div className="provider-empty text-center">
         {closeDialog}
         <h2 className="mb-2 text-xl font-semibold text-gray-900 dark:text-gray-100">
           Antigravity CLI is not installed
@@ -145,9 +146,9 @@ export function AntigravityTab({
       <div className="mb-3 flex min-w-0 items-center gap-2">
         <span className="h-2 w-2 shrink-0 rounded-full bg-green-500" />
         <h3
-          className={`min-w-0 flex-1 truncate font-semibold text-gray-900 dark:text-gray-100 ${isMasked && quota?.email ? "select-none blur-sm" : ""}`}
+          className={"min-w-0 flex-1 truncate font-semibold text-gray-900 dark:text-gray-100"}
         >
-          {quota?.email ?? "Account signed in to Antigravity"}
+          {isMasked ? "Hidden account" : quota?.email ?? "Account signed in to Antigravity"}
         </h3>
         {quota && (
           <button
@@ -182,7 +183,7 @@ export function AntigravityTab({
       )}
 
       <p className="mb-3 text-xs text-gray-400 dark:text-gray-500">
-        {quota ? `Last updated: ${new Date(quota.read_at * 1000).toLocaleTimeString()}` : "Usage not read yet"}
+        {quota ? `Last updated: ${new Date(quota.read_at * 1000).toLocaleTimeString("en-US")}` : "Usage not read yet"}
       </p>
 
       <div className="mt-3 flex gap-2">
@@ -235,17 +236,18 @@ export function AntigravityTab({
         <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
           {auto.problem ? `Auto warm-up is waiting: ${auto.problem}. ` : ""}
           {auto.next_at
-            ? `Next auto warm-up check: ${new Date(auto.next_at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
+            ? `Next auto warm-up check: ${new Date(auto.next_at * 1000).toLocaleString("en-US", { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
             : "Auto warm-up starts in a moment"}
         </p>
       )}
       {isAutoElsewhere && (
         <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
-          Auto is on for <span className={isMasked ? "select-none blur-sm" : ""}>{auto?.email}</span>, not for the
+          Auto is on for {isMasked ? "another account" : auto?.email}, not for the
           account shown. To use this one, switch auto off and on again.
         </p>
       )}
-      <label className="mt-4 flex items-start gap-2 text-sm text-gray-700 dark:text-gray-200">
+      <label className="setting-choice mt-4 flex items-start gap-2 text-sm text-gray-700 dark:text-gray-200">
+        <SwitcherIcon name="bolt" />
         <input
           type="checkbox"
           checked={warmsPartner}

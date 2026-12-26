@@ -743,7 +743,7 @@ fn find_windows_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
 }
 
 // The post-switch cleanup must never touch regular Codex CLI or desktop app PIDs.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub(super) fn find_windows_ide_codex_helper_pids() -> anyhow::Result<Vec<u32>> {
     Ok(select_windows_ide_codex_helper_pids(
         &read_windows_codex_processes()?,

@@ -1,3 +1,4 @@
+import { SwitcherIcon } from "./SwitcherIcon";
 import type { ReactNode } from "react";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import type { useDesktopReopen } from "../hooks/useDesktopReopen";
@@ -68,11 +69,13 @@ export function CloseAppDialog({
               </p>
             ) : (
               <>
-                <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                <label className="setting-choice flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                  <SwitcherIcon name="power" />
                   <input type="checkbox" checked={close.forceClose} onChange={(event) => close.setForceClose(event.target.checked)} disabled={busy} className="h-4 w-4 accent-red-600" />
                   Force close {appName}
                 </label>
-                <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
+                <label className="setting-choice flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
+                  <SwitcherIcon name="check" />
                   <input type="checkbox" checked={close.remember} onChange={(event) => close.setRemember(event.target.checked)} disabled={busy} className="h-4 w-4 accent-orange-600" />
                   Remember this selection
                 </label>
@@ -105,11 +108,13 @@ export function CloseAppDialog({
               </p>
             ) : reopen.available ? (
               <>
-                <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                <label className="setting-choice flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                  <SwitcherIcon name="refresh" />
                   <input type="checkbox" checked={reopen.reopen} onChange={(event) => reopen.setReopen(event.target.checked)} disabled={busy} className="h-4 w-4 accent-orange-600" />
                   Reopen {desktopName} after close
                 </label>
-                <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
+                <label className="setting-choice flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
+                  <SwitcherIcon name="check" />
                   <input type="checkbox" checked={reopen.remember} onChange={(event) => reopen.setRemember(event.target.checked)} disabled={busy} className="h-4 w-4 accent-orange-600" />
                   Remember this selection
                 </label>

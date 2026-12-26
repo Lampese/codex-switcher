@@ -25,21 +25,21 @@ export function SessionRecoveryPanel({ state, onDismiss }: {
   };
 
   return (
-    <section aria-label="Conversation recovery" className="mb-6 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
-      <div className="flex items-start justify-between gap-4">
-        <h2 className="font-semibold">Conversation recovery</h2>
+    <section aria-label="Conversation recovery">
+      <div className="status-heading">
+        <h2>Conversation recovery</h2>
         {state.status !== "running" && (
-          <button onClick={onDismiss} className="text-sm text-gray-600 underline dark:text-gray-300">Dismiss recovery report</button>
+          <button onClick={onDismiss} aria-label="Dismiss recovery report">Dismiss</button>
         )}
       </div>
-      <div role="status" aria-live="polite" className="mt-2 text-sm text-gray-700 dark:text-gray-200">
+      <div role="status" aria-live="polite">
         {state.status === "running" && (
           <>
             <p>{state.progress.current_session_id
               ? `Checking ${state.progress.completed + 1} of ${state.progress.total} conversations…`
               : `${state.progress.completed} of ${state.progress.total} conversations checked…`}</p>
-            <progress aria-label="Recovery progress" value={state.progress.completed} max={Math.max(1, state.progress.total)} className="mt-2 h-2 w-full accent-orange-600" />
-            <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">Recovery checks run for up to two minutes. Queued messages may still start afterward.</p>
+            <progress aria-label="Recovery progress" value={state.progress.completed} max={Math.max(1, state.progress.total)} />
+            <p>Checks take up to two minutes. Queued messages may start later.</p>
           </>
         )}
         {state.status === "error" && <p className="text-red-600 dark:text-red-300">{state.message}</p>}
