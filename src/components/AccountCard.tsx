@@ -595,6 +595,7 @@ export function AccountCard({
         <div className="dash-clip">
           <div className="dash-inside">
             <UsageBar usage={account.usage} loading={isRefreshing || account.usageLoading} isProvider={!account.auth_mode} />
+            {account.auth_mode === "chat_g_p_t" && <RoutingMatch id={account.id} hideEmpty />}
             <div className="dash-footer">
               <button onClick={() => setManaging(true)}>Manage</button>
               {(!isCurrent || needsSignIn) && (
@@ -605,7 +606,6 @@ export function AccountCard({
                 </button>
               )}
             </div>
-            {account.auth_mode === "chat_g_p_t" && <RoutingMatch id={account.id} hideEmpty />}
           </div>
         </div>
       </div>

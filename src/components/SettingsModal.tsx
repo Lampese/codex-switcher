@@ -1,3 +1,4 @@
+import { layoutIconStyle, SwitcherIcon } from "./SwitcherIcon";
 import type { AccountLayout } from "./AccountList";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { KEEP_MINIMIZED_STORAGE_KEY, readKeepMinimized, type DesktopReopenPreference } from "../lib/desktopReopen";
@@ -47,7 +48,7 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
   const reopenId = `${appName.toLowerCase()}-reopen-preference`;
   return (
     <>
-      <label htmlFor={closeId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
+      <label htmlFor={closeId} className="block text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="power" />
         {appName} close method
       </label>
       <select id={closeId} value={canFollowCodex ? close.saved ?? "" : close.preference} onChange={(event) => savePreference(() => close.savePreference((event.target.value || null) as CodexClosePreference | null))} className={SELECT_CLASS_NAME}>
@@ -60,7 +61,7 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
         Graceful close lets {appName} finish cleanup. Force close stops it immediately and may lose unsaved work.
       </p>
       {reopen && <>
-      <label htmlFor={reopenId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
+      <label htmlFor={reopenId} className="block text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="refresh" />
         Reopen {appName} after close
       </label>
       <select id={reopenId} value={canFollowCodex ? reopen.saved ?? "" : reopen.preference} onChange={(event) => savePreference(() => reopen.savePreference((event.target.value || null) as DesktopReopenPreference | null))} className={SELECT_CLASS_NAME}>
@@ -76,6 +77,7 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
 }
 
 interface SettingsModalProps {
+  onReplayTour: () => void;
   routingDiagnostics: React.ReactNode;
   light: boolean;
   onLightChange: (light: boolean) => void;
@@ -97,6 +99,7 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({
+  onReplayTour,
   routingDiagnostics,
   light, onLightChange, layout, onLayoutChange, allMasked, onMaskAll,
   tab,
@@ -231,14 +234,14 @@ export function SettingsModal({
         <div className="p-5 space-y-3 max-h-[65vh] overflow-y-auto">
           <SectionHeading>Appearance</SectionHeading>
           <div className="sw-options">
-            <label>Light theme<input type="checkbox" checked={light} onChange={(e) => onLightChange(e.target.checked)} /></label>
-            <label>Hide account details<input type="checkbox" checked={allMasked} onChange={onMaskAll} /></label>
+            <label><SwitcherIcon name="sun" />Light theme<input type="checkbox" checked={light} onChange={(e) => onLightChange(e.target.checked)} /></label>
+            <label><SwitcherIcon name="privacy" />Hide account details<input type="checkbox" checked={allMasked} onChange={onMaskAll} /></label>
             {tab !== "antigravity" && (
-              <label>Account layout
-                <select value={layout} onChange={(e) => onLayoutChange(e.target.value as AccountLayout)}>
-                  <option value="dashboard">Dashboard</option>
-                  <option value="grid">Grid</option>
-                  <option value="list">List</option>
+              <label><SwitcherIcon name="dashboard" />Account layout
+                <select className="layout-picker" style={layoutIconStyle(layout)} value={layout} onChange={(e) => onLayoutChange(e.target.value as AccountLayout)}>
+                  <option value="dashboard" style={layoutIconStyle("dashboard")}>Dashboard</option>
+                  <option value="grid" style={layoutIconStyle("grid")}>Grid</option>
+                  <option value="list" style={layoutIconStyle("list")}>List</option>
                 </select>
               </label>
             )}
@@ -247,9 +250,12 @@ export function SettingsModal({
           {desktop && (
             <>
               <SectionHeading>General Settings</SectionHeading>
+              <button className="sw-diagnostic-link" disabled={saving} onClick={onReplayTour}>
+                <SwitcherIcon name="resume" />Replay tour<span><SwitcherIcon name="chevron" /></span>
+              </button>
               {displaySettings ? (
                 <>
-                  <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Tray</label>
+                  <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="tray" />Tray</label>
                   <select
                     id="tray-display-mode"
                     value={displaySettings.tray_display_mode}
@@ -263,7 +269,7 @@ export function SettingsModal({
                   </select>
                   {trayTitle && (
                     <>
-                      <label htmlFor="tray-limits" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Limits in the tray</label>
+                      <label htmlFor="tray-limits" className="block text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="limits" />Limits in the tray</label>
                       <select
                         id="tray-limits"
                         value={trayTitle.limits}
@@ -278,7 +284,7 @@ export function SettingsModal({
                       </select>
                       {hasTrayAppChoice(trayTitle, displaySettings.tray_apps) && (
                         <>
-                          <label htmlFor="tray-apps" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Apps in the tray</label>
+                          <label htmlFor="tray-apps" className="block text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="grid" />Apps in the tray</label>
                           <select
                             id="tray-apps"
                             value={trayTitle.follows_tab ? "tab" : "chosen"}
@@ -290,7 +296,7 @@ export function SettingsModal({
                             <option value="tab">Selected tab</option>
                           </select>
                           {trayTitle.follows_tab ? (
-                            <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                            <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200"><SwitcherIcon name="tag" />
                               <input
                                 type="checkbox"
                                 checked={!trayTitle.hides_tab_name}
@@ -301,9 +307,9 @@ export function SettingsModal({
                               Show the app name (GPT, CLD, AGY)
                             </label>
                           ) : (
-                            <div className="flex flex-wrap gap-x-5 gap-y-2">
+                            <div className="grid gap-2">
                               {displaySettings.tray_apps.map((app) => (
-                                <label key={app} className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                                <label key={app} className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200"><SwitcherIcon name={app} />
                                   <input
                                     type="checkbox"
                                     checked={!trayTitle.hidden_apps.includes(app)}
@@ -325,7 +331,7 @@ export function SettingsModal({
                   )}
                   {displaySettings.dock_display_mode !== null && (
                     <>
-                      <label htmlFor="dock-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Dock Icon</label>
+                      <label htmlFor="dock-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="dock" />Dock Icon</label>
                       <select
                         id="dock-display-mode"
                         value={displaySettings.dock_display_mode}
@@ -344,7 +350,7 @@ export function SettingsModal({
               {error && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not update display settings: {error}</p>}
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-sm font-medium text-gray-900 dark:text-gray-100">App updates</p>
+                  <p className="setting-update text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="update" />App updates</p>
                   <p className="text-xs text-gray-500 dark:text-gray-400">
                     {appVersion ? `Version v${appVersion}. ` : ""}Checks automatically on launch and every 6 hours.
                   </p>
@@ -367,7 +373,7 @@ export function SettingsModal({
               />
               {desktop && /Windows/i.test(navigator.userAgent) && (
                 <>
-                  <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                  <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="minimize" />
                     <input type="checkbox" checked={keepMinimized} onChange={(event) => saveKeepMinimized(event.target.checked)} className="h-4 w-4 accent-orange-600" />
                     Keep Codex minimized on restart
                   </label>
@@ -377,7 +383,7 @@ export function SettingsModal({
                   {minimizedError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not save the minimized window preference.</p>}
                 </>
               )}
-              <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+              <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="resume" />
                 <input
                   type="checkbox"
                   checked={autoResumeSessions}
@@ -389,7 +395,7 @@ export function SettingsModal({
               <p className="text-sm text-gray-500 dark:text-gray-400">
                 With desktop reopening enabled, continue recent quota-stopped conversations after switching. On macOS and Windows, also continue running chats interrupted by the restart. Finished chats and chats waiting for input are left alone. Switcher checks that each continuation starts.
               </p>
-              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="swap" />
                 <input type="checkbox" checked={autoSwitchEnabled} onChange={(event) => onAutoSwitchEnabledChange(event.target.checked)} disabled={!desktop} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />
                 Auto-switch when the active account runs out of quota
               </label>
@@ -408,7 +414,7 @@ export function SettingsModal({
                 reopenHint="Applies to Claude Desktop. When switching accounts, it reopens after the switch succeeds."
                 canFollowCodex
               />
-              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100"><SwitcherIcon name="chats" />
                 <input type="checkbox" checked={carryChats} onChange={(event) => saveCarryChats(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600" />
                 Keep Claude Code chats when switching Claude accounts
               </label>

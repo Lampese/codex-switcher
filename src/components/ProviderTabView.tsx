@@ -1,3 +1,4 @@
+import { SwitcherIcon } from "./SwitcherIcon";
 import { useState, useEffect, type MutableRefObject } from "react";
 import type {
   ExternalProvider,
@@ -566,7 +567,8 @@ export function ProviderTabView({
 
                       <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 p-3">
                         {isTauriRuntime() && (
-                          <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                          <label className="setting-choice flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                            <SwitcherIcon name="refresh" />
                             <input
                               type="checkbox"
                               checked={reopenAfterFresh}
@@ -577,7 +579,8 @@ export function ProviderTabView({
                             Reopen {meta.appName} after clearing
                           </label>
                         )}
-                        <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                        <label className="setting-choice flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                          <SwitcherIcon name="power" />
                           <input
                             type="checkbox"
                             checked={freshForceClose}

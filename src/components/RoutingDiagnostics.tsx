@@ -1,20 +1,14 @@
 import { lazy, Suspense, useLayoutEffect, useMemo, useSyncExternalStore, useRef, useState, type ComponentProps } from "react";
 import { invokeBackend } from "../lib/platform";
+import { SwitcherIcon } from "./SwitcherIcon";
 import type { AccountInfo } from "../types";
-import { publishResults, readResults, subscribeResults, type RoutingResult } from "./RoutingMatch";
+import { saveResults, readResults, subscribeResults } from "./RoutingMatch";
 
 type Stage = { percent: number; stage: string };
 type Progress = Stage & { id: string; index: number; total: number };
 
-const errors: Record<string, string> = {
-  auth: "Sign in again",
-  limit: "Rate limit reached",
-  network: "Request failed",
-  unsupported: "Request rejected or model unavailable",
-  setup: "Requires Node.js 22+ and the local Dubias detector",
-  busy: "Another check is running",
-  inconclusive: "Inconclusive",
-};
+import { budget, checks, errors, models, modes, outcome, percent, plan, type Mode, type Check, type RoutingResult, type Report } from "../lib/modelVerification";
+import "./verification.css";
 
 const SettingsModal = lazy(() => import("./SettingsModal").then(m => ({ default: m.SettingsModal })));
 
@@ -59,62 +53,79 @@ export function SettingsWithDiagnostics({ open, diagnosticsOpen, onDiagnosticsCh
     }
   }
 
-  async function run() {
+  const [mode, setMode] = useState<Mode>("Standard");
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState(false);
+  const tasks = plan(model, mode);
+  const cost = budget(tasks);
+
+  async function run(single?: AccountInfo, retry?: Check) {
     if (active.current) return;
-    publishResults({});
+    const queue = single ? [single] : targets;
+    const selected = retry ? [retry] : tasks;
     setSummary("");
     let completed = 0;
+    let stopped = false;
     try {
-      for (const [index, account] of targets.entries()) {
-        const current = { checkId: crypto.randomUUID(), ready: false, stopped: false, finished: false };
-        active.current = current;
-        const position = { id: account.id, index: index + 1, total: targets.length };
-        setProgress({ ...position, percent: 0, stage: "Preparing check" });
-        const result: RoutingResult = { time: "", requested: model };
+      for (const [index, account] of queue.entries()) {
+        const previous = readResults()[account.id] ?? [];
+        const reports: RoutingResult["reports"] = retry ? { ...previous[0]?.reports } : {};
+        let done = 0;
         let halt = false;
-        try {
-          const { Channel } = await import("@tauri-apps/api/core");
-          if (current.stopped) break;
-          const onProgress = new Channel<Stage>((stage) => {
-            if (active.current !== current || current.finished) return;
-            const first = !current.ready;
-            current.ready = true;
-            if (current.stopped) {
-              if (first) cancel();
-              return;
-            }
-            setProgress({ ...position, ...stage });
-          });
-          result.match = await invokeBackend<RoutingResult["match"]>("check_routing", {
-            accountId: account.id, model, checkId: current.checkId, onProgress,
-          });
-        } catch (error) {
-          const code = String(error);
-          if (current.stopped || code === "cancelled") break;
-          result.error = errors[code] ?? "Check failed";
-          halt = code === "setup" || code === "busy";
-        }
-        if (current.stopped) break;
-        result.time = new Date().toLocaleTimeString("en-US");
-        publishResults({ ...readResults(), [account.id]: result });
-        completed++;
-        if (halt) break;
-        if (result.match || result.error === errors.inconclusive) {
+        const position = { id: account.id, index: index + 1, total: queue.length };
+        for (const part of selected) {
+          const current = { checkId: crypto.randomUUID(), ready: false, stopped: false, finished: false };
+          active.current = current;
+          const update = ({ percent, stage }: Stage) => {
+            const overall = Math.floor((done * 100 + percent * checks[part][1]) / budget(selected));
+            setProgress({ ...position, percent: overall, stage });
+          };
+          update({ percent: 0, stage: checks[part][0] });
+          try {
+            const { Channel } = await import("@tauri-apps/api/core");
+            if (current.stopped) return;
+            const onProgress = new Channel<Stage>((stage) => {
+              if (active.current !== current || current.finished) return;
+              const first = !current.ready;
+              current.ready = true;
+              if (current.stopped) {
+                if (first) cancel();
+              } else update(stage);
+            });
+            reports[part] = await invokeBackend<Report>("check_routing", {
+              accountId: account.id, model, part, checkId: current.checkId, onProgress,
+            });
+          } catch (error) {
+            if (current.stopped || String(error) === "cancelled") { stopped = true; return; }
+            reports[part] = { error: Object.prototype.hasOwnProperty.call(errors, String(error)) ? String(error) : "unknown" };
+          }
+          reports[part]!.checkedAt = Date.now();
           current.finished = true;
-          setProgress({ ...position, percent: 100, stage: result.error ?? "Check complete" });
-          await new Promise((resolve) => setTimeout(resolve, 400));
-          if (current.stopped) break;
+          if (current.stopped) return;
+          const code = reports[part]?.error;
+          halt = code === "setup" || code === "busy";
+          if (halt || code === "auth" || code === "limit" || code === "network" ||
+            (code === "unsupported" && part !== "audio")) break;
+          done += checks[part][1];
         }
+        for (const part of selected) reports[part] ??= { error: "skipped" };
+        const result = { time: Date.now(), mode, requested: model, reports };
+        const saved = saveResults({ ...readResults(), [account.id]: [result, ...previous.slice(0, 4)] });
+        if (!saved) setStorageError(true);
+        completed++;
+        setProgress({ ...position, percent: 100, stage: outcome(result).text });
+        if (halt) break;
+        await new Promise(resolve => setTimeout(resolve, 350));
+        if (active.current?.stopped) return;
       }
     } finally {
-      const status = active.current?.stopped ? "Stopped" : "Finished";
-      setSummary(`${status} · ${completed}/${targets.length} accounts processed`);
+      const status = stopped || active.current?.stopped ? "Stopped" : "Finished";
+      setSummary(`${status} · ${completed}/${queue.length} accounts processed`);
       active.current = null;
       setProgress(null);
       setStopping(false);
     }
   }
-
   if (!open && !diagnosticsOpen) return null;
 
   const accountName = progress && !masked.has(progress.id)
@@ -123,7 +134,7 @@ export function SettingsWithDiagnostics({ open, diagnosticsOpen, onDiagnosticsCh
 
   const shortcut = (
     <button className="sw-diagnostic-link" onClick={() => onDiagnosticsChange(true)}>
-      Model routing diagnostics <span>{progress ? `${progress.index}/${progress.total}` : "Open →"}</span>
+      <SwitcherIcon name="pulse" /> Model routing diagnostics <span>{progress ? `${progress.index}/${progress.total}` : "Open →"}</span>
     </button>
   );
 
@@ -138,76 +149,120 @@ export function SettingsWithDiagnostics({ open, diagnosticsOpen, onDiagnosticsCh
         <dialog ref={dialog} className="sw-diagnostics" aria-labelledby="diagnostic-title"
           onCancel={() => onDiagnosticsChange(false)}>
           <div className="sw-dialog-title">
-            <h2 id="diagnostic-title">Model diagnostics</h2>
+            <h2 id="diagnostic-title">Model verification</h2>
             <button aria-label="Close diagnostics" onClick={() => onDiagnosticsChange(false)}>✕</button>
           </div>
-          <div className="sw-diagnostic-body">
-            <p className="text-gray-500 dark:text-gray-400">
-              Dubias compares three replies locally. A 99% match suggests a model but cannot prove which one answered.
-            </p>
-            <p className="text-amber-700 dark:text-amber-300">
-              Uses subscription quota. Up to 3 requests per ChatGPT account ({targets.length * 3} total). API keys are skipped.
-            </p>
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="verify-controls">
+            <div className="verify-row">
               <select aria-label="Model to check" value={model} disabled={!!progress}
-                onChange={(event) => { setModel(event.target.value); publishResults({}); setSummary(""); }}
-                className="rounded-lg border border-gray-300 bg-white p-2 dark:border-gray-600 dark:bg-gray-800 dark:text-white">
-                <option value="gpt-6.3-astra">GPT-6.3 Astra</option>
-                <option value="gpt-6.2-sol">GPT-6.2 Sol</option>
+                onChange={event => { setModel(event.target.value); setSummary(""); }}>
+                {Object.entries(models).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
               </select>
-              <button type="button" disabled={progress ? stopping : !targets.length}
-                onClick={progress ? cancel : run}
-                className={`rounded-lg px-4 py-2 font-medium text-white disabled:opacity-50 ${progress
-                  ? "bg-red-600 hover:bg-red-700" : "bg-orange-600 hover:bg-orange-700"}`}>
-                {progress ? (stopping ? "Stopping…" : "Stop") : "Check all accounts"}
+              <div role="group" aria-label="Verification mode" className="verify-modes">
+                {modes.map(m => <button key={m} disabled={!!progress} aria-pressed={mode === m}
+                  onClick={() => { setMode(m); setSummary(""); }}>{m}</button>)}
+              </div>
+            </div>
+            <p>{tasks.map(task => checks[task][0]).join(" · ")}</p>
+            <p className="verify-note">{mode === "Quick"
+              ? tasks[0] === "audio" ? "Checks sound recognition only. This cannot identify the model." : "One sample gives a ranking without a confidence score."
+              : "Scores estimate similarity to reference models. They cannot prove which model answered."}</p>
+            <div className="verify-row">
+              <div className="verify-note">
+                <strong>Uses subscription quota</strong>
+                <div>Up to {cost} per account · {cost * targets.length} requests total</div>
+              </div>
+              <button className="sw-primary" data-stop={!!progress} disabled={progress ? stopping : !targets.length}
+                onClick={progress ? cancel : () => void run()}>
+                {progress ? stopping ? "Stopping…" : "Stop" : "Check all accounts"}
               </button>
             </div>
             {progress ? (
-              <div className="space-y-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-800">
-                <div className="flex items-center gap-2 font-medium text-gray-900 dark:text-gray-100">
-                  <span className="shrink-0 tabular-nums">Account {progress.index}/{progress.total}</span>
+              <div className="verify-progress">
+                <div className="verify-row">
+                  <strong>Account {progress.index}/{progress.total}</strong>
                   <span className="truncate">{accountName}</span>
-                  <span className="ml-auto tabular-nums">{progress.percent}%</span>
+                  <span>{progress.percent}%</span>
                 </div>
-                <div role="progressbar" aria-label="Current account" aria-valuenow={progress.percent}
-                  className="h-1.5 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
-                  <div key={progress.id} className="h-full rounded-full bg-orange-500 motion-safe:transition-[width]"
-                    style={{ width: `${progress.percent}%` }} />
-                </div>
-                <p role="status" className="text-xs text-gray-500 dark:text-gray-400">
-                  {stopping ? "Cancelling check…" : progress.stage}
-                </p>
+                <progress aria-label="Current account" value={progress.percent} max={100} />
+                <span role="status">{stopping ? "Cancelling check…" : progress.stage}</span>
               </div>
-            ) : <p role="status" className="text-xs text-gray-500 dark:text-gray-400">{summary}</p>}
+            ) : <div className="verify-row verify-note">
+              <span role="status">{summary || (targets.length ? "ChatGPT accounts only · Last 5 checks saved locally" : "No ChatGPT accounts available")}</span>
+              {Object.keys(results).length > 0 && <button onClick={() => { setStorageError(!saveResults({})); setSummary(""); }}>Clear history</button>}
+            </div>}
+            {storageError && <p role="alert">Could not update local history.</p>}
           </div>
-          <div className="sw-results" tabIndex={0} role="region" aria-label="Diagnostic results">
-            <div className="sw-result"><span>Account</span><span>Estimated match</span></div>
-            {targets.map(({ id, name }, index) => {
-              const result = results[id];
+          <div className="sw-results verify-list" role="region" aria-label="Diagnostic results">
+            {targets.map((account, index) => {
+              const { id, name } = account;
+              const rows = results[id] ?? [];
+              const latest = rows[0];
+              const compatible = latest?.requested === model && latest.mode === mode;
+              const status = latest && outcome(latest);
               const label = masked.has(id) ? `Account ${index + 1}` : name;
-              if (!result) return (
-                <div className="sw-result" key={id}>
+              const visible = expanded === id;
+              return <div key={id} className="verify-account">
+                <button className="verify-row" aria-expanded={visible} onClick={() => setExpanded(visible ? null : id)}>
                   <span className="truncate">{label}</span>
-                  <span>{progress?.id === id ? "Checking…" : progress ? "Waiting" : "Not checked"}</span>
-                </div>
-              );
-              const { match } = result;
-              const mismatch = match && match.model !== result.requested;
-              return (
-                <div key={id} className="sw-result">
-                  <div className="grid min-w-0">
-                    <span className="truncate">{label}</span>
-                    <time className="shrink-0 text-xs">{result.time}</time>
-                  </div>
-                  <span className={mismatch ? "sw-warning" : match ? "sw-good" : ""}>
-                    {match ? `${mismatch ? "Possible rerouting" : "Consistent"} · ${match.model} · ${(match.probability * 100).toFixed(2)}%` : result.error}
+                  <span className="verify-state" data-status={status?.status}>
+                    {progress?.id === id ? "Checking…" : status ? (compatible ? "" : "Last · ") + status.text + (status.partial && status.text !== "Check failed" ? " · Partial" : "") : "Not checked"}
                   </span>
-                </div>
-              );
+                  <span aria-hidden="true">{visible ? "−" : "+"}</span>
+                </button>
+                {visible && <section>
+                  <div className="verify-row">
+                    <span className="verify-note">{latest ? stamp(latest) : "This account only"}</span>
+                    <button disabled={!!progress} onClick={() => void run(account)}>{compatible ? "Retest" : "Check"} · {cost}</button>
+                  </div>
+                  {latest && <Details result={latest} retry={compatible && !progress ? part => void run(account, part) : undefined} />}
+                  {rows.slice(1).map(row => <details key={row.time}>
+                    <summary>{stamp(row)} · {outcome(row).text}</summary>
+                    <Details result={row} />
+                  </details>)}
+                </section>}
+              </div>;
             })}
           </div>
         </dialog>
       )}
     </>
   );
+}
+
+function stamp(row: RoutingResult) {
+  return `${row.requested} · ${row.mode} · ${new Date(row.time).toLocaleString("en-US")}`;
+}
+function Details({ result, retry }: { result: RoutingResult; retry?: (part: Check) => void }) {
+  return <>{plan(result.requested, result.mode).map(part => {
+    const report = result.reports[part];
+    if (!report) return null;
+    const { audio, error, ranking, aligned, metadata } = report;
+    const audioLabels = { passed: "Correct sequence", mismatch: "Incorrect sequence", missing: "No audio reported", unreadable: "Unexpected reply" };
+    return <div className="verify-check" key={part}>
+      <div className="verify-row">
+        <strong>{checks[part][0]}</strong>
+        {retry && <button title={`Retry only this test · Up to ${checks[part][1]} requests`} onClick={() => retry(part)}>Retry · {checks[part][1]}</button>}
+      </div>
+      {error && <span className="sw-warning">{errors[error] ?? "Check failed"}
+        {report.used != null && ` · ${report.used}/${checks[part][1]} valid samples`}</span>}
+      {audio && <span className={audio === "passed" ? "sw-good" : "sw-warning"}>{audioLabels[audio]}</span>}
+      {ranking && <>
+        <span className="verify-note">{report.used}/{checks[part][1]} valid samples · {ranking[0].probability == null ? "Uncalibrated" : "Reference confidence"}</span>
+        {ranking.map((candidate, i) => <div key={candidate.model} className="verify-row">
+          <span>{i + 1}. {candidate.model}</span>
+          <span>{candidate.probability == null ? "—" : percent(candidate.probability)}</span>
+        </div>)}
+      </>}
+      {aligned != null && <p>{aligned}/10 within one token of o200k. Shared by multiple GPT models.</p>}
+      {!!metadata?.length && <details>
+        <summary>Response metadata · {metadata.length}</summary>
+        {report.checkedAt && <p>{new Date(report.checkedAt).toLocaleString("en-US")}</p>}
+        <p>Reported model, input tokens, reasoning tokens and buffering flag. These signals do not verify identity.</p>
+        {metadata.map((m, i) => <div key={i}>
+          #{i+1} · {m.echo == null ? "Unknown" : m.echo ? "Matches request" : "Different label"} · {m.input ?? "—"} in · {m.reasoning ?? "—"} reasoning · {m.buffered == null ? "No flag" : m.buffered ? "On" : "Off"}
+        </div>)}
+      </details>}
+    </div>;
+  })}</>;
 }

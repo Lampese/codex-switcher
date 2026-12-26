@@ -36,7 +36,7 @@
 .sw-shell { width: min(1160px,93%); margin-inline: auto; }
 .sw-header, .sw-titlebar { background: var(--panel); border-color: var(--edge); }
 .sw-titlebar { height: 30px; }
-.sw-top,.sw-tools,.sw-nav,.sw-tabs,.sw-warmup,.sw-heading,.sw-filters,.sw-segment,
+.sw-top,.sw-tools,.sw-nav,.sw-tabs,.sw-heading,.sw-filters,.sw-segment,
 .sw-actions,.sw-match,.sw-dialog-title,.sw-result,.sw-options label,.sw-diagnostic-link {
   display: flex;
   align-items: center;
@@ -99,8 +99,6 @@
   font-size: 11px;
   font-weight: 600;
 }
-.sw-warmup { margin-left: auto; flex-wrap: wrap; padding-block: 6px; }
-.sw-warmup > button,.sw-warmup > div > button { height: 30px; font-size: 12px; padding-inline: 9px; }
 .sw-heading { flex-wrap: wrap; margin: 20px 0 17px; }
 .sw-heading h2 { font-size: 25px; letter-spacing: -.8px; font-weight: 620; }
 .sw-filters { margin-left: auto; flex-wrap: wrap; }
@@ -234,7 +232,6 @@
   .sw-tabs { gap: 14px; }
   .sw-top > div:first-child { flex-basis: 100%; }
   .sw-tools { margin-left: auto; }
-  .sw-warmup { padding-top: 0; }
   .sw-heading { margin: 12px 0; }
 }
 @media (max-width: 600px) {

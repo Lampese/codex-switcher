@@ -5,7 +5,7 @@ import claude from "../assets/providers/claudecode-color.svg";
 import antigravity from "../assets/providers/antigravity-color.svg";
 import "./providers.css";
 
-const icons = { codex, claude, antigravity };
+export const providerIcons = { codex, claude, antigravity };
 
 export function ProviderCycle({ active, onSelect }: {
   active: ProviderTab;
@@ -22,8 +22,7 @@ export function ProviderCycle({ active, onSelect }: {
       aria-label={`${PROVIDER_LABELS[active]} · ${hint}`}
       onClick={() => onSelect(next)}
     >
-      <i aria-hidden="true"><span key={active} /></i>
-      <img key={active} src={icons[active]} alt="" />
+      <img key={active} src={providerIcons[active]} alt="" />
       <span aria-live="polite">{PROVIDER_LABELS[active]}</span>
       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
         strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

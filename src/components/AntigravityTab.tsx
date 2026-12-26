@@ -1,3 +1,4 @@
+import { SwitcherIcon } from "./SwitcherIcon";
 import { useEffect, useState } from "react";
 import type { useAntigravity } from "../hooks/useAntigravity";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
@@ -245,7 +246,8 @@ export function AntigravityTab({
           account shown. To use this one, switch auto off and on again.
         </p>
       )}
-      <label className="mt-4 flex items-start gap-2 text-sm text-gray-700 dark:text-gray-200">
+      <label className="setting-choice mt-4 flex items-start gap-2 text-sm text-gray-700 dark:text-gray-200">
+        <SwitcherIcon name="bolt" />
         <input
           type="checkbox"
           checked={warmsPartner}

@@ -26,29 +26,14 @@ export interface ViewOptions {
   listToolbar: HTMLDivElement | null;
   layout: AccountLayout;
   onLayoutChange: (layout: AccountLayout) => void;
-  refresh: { busy: boolean; run: () => void };
-  auto: { enabled: boolean; disabled: boolean; toggle: () => void };
+  controls: ReactNode;
+  statusPanel?: ReactNode;
 }
 
 export interface DashboardRow {
   expanded: boolean;
   toggle: () => void;
   chart: HTMLDivElement | null;
-}
-
-function DashboardControls({ auto, refresh }: Pick<ViewOptions, "auto" | "refresh">) {
-  return (
-    <div className="dash-controls">
-      <div>Auto warm-up
-        <button role="switch" aria-label="Auto warm-up for all accounts" aria-checked={auto.enabled}
-          className="dash-toggle" disabled={auto.disabled} onClick={auto.toggle} />
-      </div>
-      <button className="dash-refresh" title="Refresh all usage" disabled={refresh.busy} onClick={refresh.run}>
-        {refresh.busy ? "Refreshing usage…" : "Refresh all usage"}
-        <SwitcherIcon name="refresh" />
-      </button>
-    </div>
-  );
 }
 
 interface AccountListProps<T extends ListedAccount> extends ViewOptions {
@@ -200,8 +185,8 @@ export function AccountList<T extends ListedAccount>({
   hasExpiry = false,
   layout,
   onLayoutChange,
-  auto,
-  refresh,
+  controls,
+  statusPanel,
   renderCard,
 }: AccountListProps<T>) {
   const [picked, setPicked] = useState<string | null | undefined>();
@@ -261,6 +246,7 @@ export function AccountList<T extends ListedAccount>({
   if (loading && accounts.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20">
+        {statusPanel}
         <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4"></div>
         <p className="text-gray-500 dark:text-gray-400">Loading {accountsLabel}...</p>
       </div>
@@ -270,6 +256,8 @@ export function AccountList<T extends ListedAccount>({
   if (error) {
     return (
       <div className="text-center py-20">
+        {statusPanel}
+        {controls}
         <div className="text-red-600 dark:text-red-300 mb-2">Failed to load {accountsLabel}</div>
         <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
       </div>
@@ -279,6 +267,8 @@ export function AccountList<T extends ListedAccount>({
   if (accounts.length === 0) {
     return (
       <div className="provider-empty text-center">
+        {statusPanel}
+        {controls}
         <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
           No {accountsLabel} yet
         </h2>
@@ -380,8 +370,10 @@ export function AccountList<T extends ListedAccount>({
           )}
 
       </>, listToolbar)}
+      {!dashboard && controls}
       <div className={dashboard ? "dash-board" : undefined} data-interactive={picked !== undefined}>
         <div className={dashboard ? "dash-accounts" : undefined}>
+          {statusPanel}
           <div ref={stack} className={dashboard ? "dash-stack" : layout === "list" ? "sw-list" : "sw-grid"}
             tabIndex={dashboard ? 0 : undefined} aria-label="Accounts" role="region">
             {normalizedQuery && !isActiveVisible && visibleOtherAccounts.length === 0 && (
@@ -408,7 +400,7 @@ export function AccountList<T extends ListedAccount>({
                 <p>{!selected ? "Expand an account to see usage." : "Daily token history is available for ChatGPT accounts only."}</p>
               </>}
             </div>
-            <DashboardControls auto={auto} refresh={refresh} />
+            {controls}
           </aside>
         )}
       </div>

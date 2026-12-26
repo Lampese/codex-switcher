@@ -20,7 +20,8 @@ import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses
 import { AccountList, type AccountSort } from "./components/AccountList";
 import { AccountCard } from "./components/AccountCard";
 import { UpdateChecker } from "./components/UpdateChecker";
-import { WindowResizeBorders } from "./components/WindowResizeBorders";
+import { WindowTitlebar } from "./components/WindowTitlebar";
+import { firstLaunch, pendingMask, rememberPendingMask, type FirstLaunchChoice } from "./lib/onboarding";
 import { SwitcherIcon } from "./components/SwitcherIcon";
 import { BetaBadge } from "./components/BetaBadge";
 import { CloseAppDialog } from "./components/CloseAppDialog";
@@ -60,7 +61,7 @@ import {
   type AutoWarmupWindowKind,
 } from "./lib/autoWarmupPolicy";
 import { readProviderMaskedIds, toggleAllMasks, writeProviderMaskedIds } from "./lib/providerMasks";
-import { getTauriWindow } from "./lib/tauriWindow";
+
 import { finishSessionRecovery, readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState } from "./lib/sessionRecovery";
 import "./App.css";
 import "./switcher.css";
@@ -108,10 +109,6 @@ interface NativeAutoWarmupFinishedPayload {
   entry: AutoWarmupLedger[string] | null;
   error: string | null;
 }
-const isMacOs =
-  typeof navigator !== "undefined" &&
-  /(Mac|iPhone|iPod|iPad)/i.test(navigator.userAgent);
-
 function readStoredStringArray(key: string): string[] {
   if (typeof window === "undefined") return [];
   try {
@@ -213,7 +210,27 @@ interface ListState {
 }
 const INITIAL_LIST_STATE: ListState = { searchQuery: null, sort: "deadline_asc" };
 
+const Onboarding = lazy(() => import("./components/Onboarding"));
+
 function App() {
+  const [welcome, setWelcome] = useState(() => isTauriRuntime() && firstLaunch(THEME_STORAGE_KEY));
+  const [choice, setChoice] = useState<FirstLaunchChoice>();
+  if (welcome) {
+    return (
+      <Suspense fallback={<div className="switcher min-h-screen"><WindowTitlebar /></div>}>
+        <Onboarding onFinish={next => {
+          rememberPendingMask(next.hideDetails ? next.provider : null);
+          setChoice(next);
+          setWelcome(false);
+        }} />
+      </Suspense>
+    );
+  }
+  return <Workspace initial={choice} />;
+}
+
+function Workspace({ initial }: { initial?: FirstLaunchChoice }) {
+  const [replay, setReplay] = useState(false);
   const {
     accounts,
     loading,
@@ -237,7 +254,7 @@ function App() {
   } = useAccounts();
 
   const [onlyAppTab, setOnlyAppTab] = useState<ProviderTab | null>(null);
-  const [pickedTab, setActiveProvider] = useState<ProviderTab | null>(null);
+  const [pickedTab, setActiveProvider] = useState<ProviderTab | null>(initial?.provider ?? null);
   const activeProvider = pickedTab ?? onlyAppTab ?? "codex";
   useEffect(() => {
     void invokeBackend<ProviderTab | null>("get_only_app_tab", { usesAntigravity: readsQuotaAlone() })
@@ -253,6 +270,9 @@ function App() {
     setActiveProvider(tab);
     selectTrayTab(tab, true);
   };
+  useEffect(() => {
+    if (initial) selectTrayTab(initial.provider, true);
+  }, [initial]);
   const activeExternalProvider = activeProvider === "claude" ? activeProvider : null;
   // Its account is chosen in Antigravity itself, so there is no list to manage
   const isAntigravity = activeProvider === "antigravity";
@@ -260,7 +280,7 @@ function App() {
   const claudeAuto = useClaudeAutoWarmup(activeProvider === "claude");
   const [providerMaskedIds, setProviderMaskedIds] = useState(readProviderMaskedIds);
   useEffect(() => writeProviderMaskedIds(providerMaskedIds), [providerMaskedIds]);
-  const [providerAddOpen, setProviderAddOpen] = useState(false);
+  const [providerAddOpen, setProviderAddOpen] = useState(initial?.provider === "claude" && initial.add);
   const [providerCloseOpen, setProviderCloseOpen] = useState(false);
   const [antigravityCloseOpen, setAntigravityCloseOpen] = useState(false);
   const [antigravityOpening, setAntigravityOpening] = useState(false);
@@ -268,7 +288,7 @@ function App() {
   const [providerRefreshing, setProviderRefreshing] = useState(false);
   const [providerWarmingAll, setProviderWarmingAll] = useState(false);
   const [providerOpeningApp, setProviderOpeningApp] = useState(false);
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [isAddModalOpen, setIsAddModalOpen] = useState(initial?.provider === "codex" && initial.add);
   const [reloginAccount, setReloginAccount] = useState<AccountInfo | null>(null);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
@@ -313,6 +333,8 @@ function App() {
   );
   const [timedWarmupRunning, setTimedWarmupRunning] = useState(false);
   const [maskedAccounts, setMaskedAccounts] = useState<Set<string>>(new Set());
+  const [firstMask, setFirstMask] = useState(() => initial?.hideDetails ? initial.provider : pendingMask());
+  const [masksReady, setMasksReady] = useState(false);
   const listedCount = (activeExternalProvider ? providerState.accounts : accounts).length;
   const isAccountSearchEnabled = !isAntigravity && listedCount > 0;
   const [listStates, setListStates] = useState<Record<ProviderTab, ListState>>({
@@ -330,7 +352,6 @@ function App() {
     [activeProvider]
   );
   const [isActionsMenuOpen, setIsActionsMenuOpen] = useState(false);
-  const [isNavMenuOpen, setIsNavMenuOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [layout, setLayout] = useState<AccountLayout>(() => {
     try {
@@ -373,9 +394,7 @@ function App() {
   }, []);
 
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
-  const navMenuRef = useRef<HTMLDivElement | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredTheme);
-  const [isWindowMaximized, setIsWindowMaximized] = useState(false);
   const [closeBehaviorPromptOpen, setCloseBehaviorPromptOpen] = useState(false);
   const [closeBehaviorDontAskAgain, setCloseBehaviorDontAskAgain] = useState(false);
   const [isCompletingCloseBehavior, setIsCompletingCloseBehavior] = useState(false);
@@ -510,19 +529,6 @@ function App() {
     }
   }, [autoWarmupAccountIds]);
 
-  const handleTitlebarDrag = useCallback(
-    (event: React.MouseEvent<HTMLDivElement>) => {
-      if (!isTauriRuntime() || event.button !== 0) return;
-      void getTauriWindow()?.startDragging();
-    },
-    []
-  );
-
-  const handleTitlebarDoubleClick = useCallback(() => {
-    if (!isTauriRuntime()) return;
-    void getTauriWindow()?.toggleMaximize();
-  }, []);
-
   const toggleMask = (accountId: string) => {
     setMaskedAccounts((prev) => {
       const next = new Set(prev);
@@ -568,12 +574,33 @@ function App() {
 
   // Load masked accounts from storage on mount
   useEffect(() => {
+    let active = true;
     loadMaskedAccountIds().then((ids) => {
+      if (!active) return;
       if (ids.length > 0) {
         setMaskedAccounts(new Set(ids));
       }
+      setMasksReady(true);
     });
+    return () => { active = false; };
   }, [loadMaskedAccountIds]);
+
+  // Apply the welcome choice once, before the first account can paint.
+  useLayoutEffect(() => {
+    if (!firstMask) return;
+    if (firstMask === "codex") {
+      if (!accounts.length || !masksReady) return;
+      const next = new Set([...maskedAccounts, ...accounts.map(a => a.id)]);
+      setMaskedAccounts(next);
+      void saveMaskedAccountIds([...next]);
+    } else {
+      const ids = firstMask === "antigravity" ? ["antigravity"] : providerState.accounts.map(a => a.id);
+      if (!ids.length) return;
+      setProviderMaskedIds(prev => new Set([...prev, ...ids]));
+    }
+    rememberPendingMask(null);
+    setFirstMask(null);
+  }, [firstMask, accounts, providerState.accounts, maskedAccounts, masksReady, saveMaskedAccountIds]);
 
   useEffect(() => {
     if (!isActionsMenuOpen) return;
@@ -589,19 +616,6 @@ function App() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [isActionsMenuOpen]);
 
-  useEffect(() => {
-    if (!isNavMenuOpen) return;
-
-    const handleClickOutside = (event: MouseEvent) => {
-      if (!navMenuRef.current) return;
-      if (!navMenuRef.current.contains(event.target as Node)) {
-        setIsNavMenuOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isNavMenuOpen]);
 
   useEffect(() => {
     applyTheme(themeMode);
@@ -617,40 +631,6 @@ function App() {
         .catch((err) => console.error("Failed to sync tray theme:", err));
     }
   }, [themeMode]);
-
-  useEffect(() => {
-    if (!isTauriRuntime() || isMacOs) return;
-
-    const appWindow = getTauriWindow();
-    if (!appWindow) return;
-
-    let unlisten: (() => void) | undefined;
-
-    const syncMaximizedState = async () => {
-      try {
-        setIsWindowMaximized(await appWindow.isMaximized());
-      } catch (err) {
-        console.error("Failed to read window state:", err);
-      }
-    };
-
-    void syncMaximizedState();
-
-    appWindow
-      .onResized(() => {
-        void syncMaximizedState();
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch((err) => {
-        console.error("Failed to watch window resize:", err);
-      });
-
-    return () => {
-      unlisten?.();
-    };
-  }, []);
 
   const handleSwitch = async (accountId: string) => {
     if (autoSwitcher.switching.current || forceCloseInFlightRef.current) return;
@@ -986,7 +966,7 @@ function App() {
 
   const autoSwitcher = useQuotaAutoSwitch({
     enabled: autoSwitchEnabled,
-    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || isSettingsOpen || diagnosticsOpen || !!document.querySelector(".dash-manage[open]") || isAddModalOpen || reloginAccount !== null || loading,
+    blocked: () => forceCloseInFlightRef.current || switchingId !== null || forceCloseConfirmOpen || replay || isSettingsOpen || diagnosticsOpen || !!document.querySelector(".dash-manage[open]") || isAddModalOpen || reloginAccount !== null || loading,
     switchAccount: async (target, sourceId, reopen) => {
       if (reopen) {
         if (forceCloseInFlightRef.current) throw new Error("Another close or switch is in progress");
@@ -1683,19 +1663,105 @@ function App() {
         isRefreshing,
       };
   const [listToolbar, setListToolbar] = useState<HTMLDivElement | null>(null);
+  const controls = (
+    <div className="dash-controls">
+      {activeProvider !== "codex" && (
+        <div className="control-process">
+          <BetaBadge />
+          {shownApp.count !== undefined && <>
+            <span title={shownApp.terminals ? "Terminal sessions stay open when switching" : undefined}>
+              {shownApp.count} {shownApp.name} running
+              {shownApp.terminals > 0 && ` · ${shownApp.terminals} in terminal`}
+            </span>
+            {shownApp.count > 0 ? (
+              <button onClick={shownApp.onClose} disabled={shownApp.isCloseDisabled}
+                title={`Close running ${shownApp.name} processes`}>Close</button>
+            ) : isTauriRuntime() && shownApp.canOpen && (
+              <button onClick={shownApp.onOpen} disabled={shownApp.isOpenDisabled}
+                title={`Open ${shownApp.name} app`}>{shownApp.isOpening ? "Opening…" : "Open"}</button>
+            )}
+          </>}
+        </div>
+      )}
+      {activeExternalProvider ? (
+        <WarmupActions
+          key={activeExternalProvider}
+          warmingAll={providerWarmingAll}
+          warmupDisabled={providerState.accounts.length === 0}
+          onWarmupAll={() => void handleProviderWarmupAll()}
+          autoLabel={
+            claudeAuto.config?.enabled_all || claudeAuto.config?.account_ids.length
+              ? "Auto: on"
+              : "Auto: off"
+          }
+          autoEnabled={!!claudeAuto.config?.enabled_all}
+          autoDisabled={!claudeAuto.config || providerState.accounts.length === 0}
+          autoTitle="Warm up every account when a new limit window opens"
+          onToggleAuto={() =>
+            void changeClaudeAuto({ enabledAll: !claudeAuto.config?.enabled_all })
+          }
+          timerEnabled={claudeTimer.enabled}
+          timerRunning={claudeTimer.running}
+          timerTimes={claudeTimer.times}
+          onTimerEnabledChange={claudeTimer.setEnabled}
+          onTimerTimesChange={claudeTimer.setTimes}
+        />
+      ) : isAntigravity ? antigravity.isInstalled && (
+        <WarmupActions
+          key="antigravity"
+          isSingle
+          warmingAll={antigravity.running === "warmup"}
+          warmupDisabled={antigravity.running !== null || !antigravity.quota?.email}
+          onWarmupAll={antigravity.warmUp}
+          autoLabel={antigravity.auto?.enabled ? "Auto: on" : "Auto: off"}
+          autoEnabled={!!antigravity.auto?.enabled}
+          autoDisabled={!antigravity.canToggleAuto}
+          autoTitle="Warm up when a new limit window opens"
+          onToggleAuto={antigravity.toggleAuto}
+          timerEnabled={antigravity.timer.enabled}
+          timerRunning={antigravity.timer.running}
+          timerTimes={antigravity.timer.times}
+          onTimerEnabledChange={antigravity.timer.setEnabled}
+          onTimerTimesChange={antigravity.timer.setTimes}
+        />
+      ) : (
+        <WarmupActions
+          key="codex"
+          warmingAll={isWarmingAll}
+          warmupDisabled={accounts.length === 0}
+          onWarmupAll={() => void handleWarmupAll()}
+          autoLabel={headerAutoWarmupLabel}
+          autoEnabled={autoWarmupAllEnabled}
+          autoDisabled={accounts.length === 0}
+          autoTitle="Warm up every account when a new limit window opens"
+          onToggleAuto={() => setAutoWarmupAllEnabled((prev) => !prev)}
+          timerEnabled={timedWarmupEnabled}
+          timerRunning={timedWarmupRunning}
+          timerTimes={timedWarmupTimes}
+          onTimerEnabledChange={setTimedWarmupEnabled}
+          onTimerTimesChange={setTimedWarmupTimes}
+        />
+      )}
+      <div className="control-tools">
+        {(!isAntigravity || !!antigravity.quota) && (
+          <button className="dash-refresh" title="Refresh all usage" onClick={shownApp.onRefresh}
+            disabled={shownApp.isRefreshing || (isAntigravity && (!antigravity.isInstalled || antigravity.running !== null))}>
+            <SwitcherIcon name="refresh" />
+            {shownApp.isRefreshing ? "Refreshing usage…" : "Refresh all usage"}
+          </button>
+        )}
+        <button className="control-theme" title="Switch theme" aria-label="Switch theme"
+          onClick={() => setThemeMode(prev => prev === "dark" ? "light" : "dark")}>
+          <SwitcherIcon name={themeMode === "dark" ? "moon" : "sun"} />
+          {themeMode === "dark" ? "Dark" : "Light"}
+        </button>
+      </div>
+    </div>
+  );
   const listControls = {
     listToolbar,
     layout,
-    refresh: { busy: shownApp.isRefreshing, run: shownApp.onRefresh },
-    auto: activeExternalProvider ? {
-      enabled: !!claudeAuto.config?.enabled_all,
-      disabled: !claudeAuto.config || !listedCount,
-      toggle: () => void changeClaudeAuto({ enabledAll: !claudeAuto.config?.enabled_all }),
-    } : {
-      enabled: autoWarmupAllEnabled,
-      disabled: !listedCount,
-      toggle: () => setAutoWarmupAllEnabled((prev) => !prev),
-    },
+    controls,
     onLayoutChange: changeLayout,
     searchQuery: isAccountSearchEnabled ? searchQuery : null,
     onSearchChange: (query: string) => changeListState({ searchQuery: query }),
@@ -1705,60 +1771,8 @@ function App() {
 
   return (
     <div data-provider-theme={activeProvider} data-dashboard={!isAntigravity && layout === "dashboard"} className="switcher min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
-      <WindowResizeBorders isMaximized={isWindowMaximized} />
       <header className="sw-header sticky top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-        <div className="sw-titlebar flex h-9 items-center bg-white px-3 dark:bg-gray-900">
-          <div
-            onMouseDown={handleTitlebarDrag}
-            onDoubleClick={handleTitlebarDoubleClick}
-            className={`h-full flex-1 select-none cursor-default ${isMacOs ? "ml-18 mr-2" : "mr-3"}`}
-          />
-          {isTauriRuntime() && !isMacOs && (
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => {
-                  void getTauriWindow()?.minimize();
-                }}
-                className="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
-                title="Minimize"
-              >
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                  <path d="M5 12h14" strokeWidth="2" strokeLinecap="round" />
-                </svg>
-              </button>
-              <button
-                onClick={() => {
-                  void getTauriWindow()?.toggleMaximize();
-                }}
-                className="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
-                title={isWindowMaximized ? "Restore" : "Maximize"}
-              >
-                {isWindowMaximized ? (
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                    <path d="M9 9h10v10H9z" strokeWidth="2" />
-                    <path d="M5 15V5h10" strokeWidth="2" strokeLinecap="round" />
-                  </svg>
-                ) : (
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                    <rect x="5" y="5" width="14" height="14" strokeWidth="2" />
-                  </svg>
-                )}
-              </button>
-              <button
-                onClick={() => {
-                  void getTauriWindow()?.close();
-                }}
-                className="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-red-500 hover:text-white dark:text-gray-400 dark:hover:bg-red-500 dark:hover:text-white"
-                title="Close"
-              >
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                  <path d="M6 6l12 12M18 6L6 18" strokeWidth="2" strokeLinecap="round" />
-                </svg>
-              </button>
-            </div>
-          )}
-        </div>
-
+        <WindowTitlebar />
         <div className="sw-shell">
           <div className="sw-top">
             <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -1801,160 +1815,6 @@ function App() {
               </button>
 
               <button title="Settings" onClick={() => setIsSettingsOpen(true)}><SwitcherIcon name="settings" /></button>
-              <div className="relative" ref={navMenuRef}>
-                <button
-                  onClick={() => {
-                    setIsNavMenuOpen((prev) => !prev);
-                  }}
-                  className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
-                    isNavMenuOpen
-                      ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-white dark:hover:bg-neutral-900"
-                      : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-                  }`}
-                  title="Menu"
-                >
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
-                    <circle cx="12" cy="5" r="1.6" />
-                    <circle cx="12" cy="12" r="1.6" />
-                    <circle cx="12" cy="19" r="1.6" />
-                  </svg>
-                </button>
-                {isNavMenuOpen && (
-                  <div className="dash-menu absolute right-0 z-50 mt-2 w-80 rounded-xl border border-gray-200 bg-white p-2 text-gray-700 shadow-xl dark:border-neutral-800 dark:bg-black dark:text-white">
-                    <div className="flex items-center flex-wrap gap-2 p-2">
-                  {activeProvider !== "codex" && <BetaBadge />}
-                  {shownApp.count !== undefined && (
-                    <div className="inline-flex items-center gap-1">
-                      <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border ${shownApp.count > 0
-                            ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700"
-                            : "text-gray-500 border-gray-300 dark:text-gray-400 dark:border-gray-700"
-                          }`}
-                      >
-                        <span
-                          className={`inline-block w-1.5 h-1.5 rounded-full ${shownApp.count > 0 ? "bg-amber-500" : "bg-gray-400"
-                            }`}
-                        ></span>
-                        <span
-                          title={
-                            shownApp.terminals > 0
-                              ? "Claude Code in a terminal does not get in the way of a switch and is not closed"
-                              : undefined
-                          }
-                        >
-                          {shownApp.count} {shownApp.name} running
-                          {shownApp.terminals > 0 && ` · ${shownApp.terminals} in terminal`}
-                        </span>
-                      </span>
-                      {shownApp.count > 0 && (
-                        <button
-                          onClick={shownApp.onClose}
-                          disabled={shownApp.isCloseDisabled}
-                          className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30"
-                          title={`Close running ${shownApp.name} processes`}
-                        >
-                          Close
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {isTauriRuntime() && shownApp.count === 0 && shownApp.canOpen && (
-                    <button
-                      onClick={shownApp.onOpen}
-                      disabled={shownApp.isOpenDisabled}
-                      className="inline-flex items-center rounded-md border border-green-200 bg-green-50 px-2 py-0.5 text-xs font-medium text-green-700 transition-colors hover:bg-green-100 disabled:opacity-50 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300 dark:hover:bg-green-900/30"
-                      title={`Open ${shownApp.name} app`}
-                    >
-                      {shownApp.isOpening ? "Opening..." : `Open ${shownApp.name}`}
-                    </button>
-                  )}
-                    </div>
-              <button
-                onClick={shownApp.onRefresh}
-                disabled={shownApp.isRefreshing || (isAntigravity && (!antigravity.isInstalled || antigravity.running !== null))}
-                className="flex gap-2 h-10 w-full items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 disabled:opacity-50 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
-                title={shownApp.isRefreshing ? "Refreshing all usage" : "Refresh all usage"}
-              >
-                <span className={shownApp.isRefreshing ? "animate-spin inline-block" : ""}>↻</span> Refresh all usage
-              </button>
-
-            <div className="sw-warmup">
-              {activeExternalProvider ? (
-                <WarmupActions
-                  key={activeExternalProvider}
-                  warmingAll={providerWarmingAll}
-                  warmupDisabled={providerState.accounts.length === 0}
-                  onWarmupAll={() => void handleProviderWarmupAll()}
-                  autoLabel={
-                    claudeAuto.config?.enabled_all || claudeAuto.config?.account_ids.length
-                      ? "Auto: on"
-                      : "Auto: off"
-                  }
-                  autoEnabled={!!claudeAuto.config?.enabled_all}
-                  autoDisabled={!claudeAuto.config || providerState.accounts.length === 0}
-                  autoTitle="Warm up every account when a new limit window opens"
-                  onToggleAuto={() =>
-                    void changeClaudeAuto({ enabledAll: !claudeAuto.config?.enabled_all })
-                  }
-                  timerEnabled={claudeTimer.enabled}
-                  timerRunning={claudeTimer.running}
-                  timerTimes={claudeTimer.times}
-                  onTimerEnabledChange={claudeTimer.setEnabled}
-                  onTimerTimesChange={claudeTimer.setTimes}
-                />
-              ) : isAntigravity ? antigravity.isInstalled && (
-                <WarmupActions
-                  key="antigravity"
-                  isSingle
-                  warmingAll={antigravity.running === "warmup"}
-                  warmupDisabled={antigravity.running !== null || !antigravity.quota?.email}
-                  onWarmupAll={antigravity.warmUp}
-                  autoLabel={antigravity.auto?.enabled ? "Auto: on" : "Auto: off"}
-                  autoEnabled={!!antigravity.auto?.enabled}
-                  autoDisabled={!antigravity.canToggleAuto}
-                  autoTitle="Warm up when a new limit window opens"
-                  onToggleAuto={antigravity.toggleAuto}
-                  timerEnabled={antigravity.timer.enabled}
-                  timerRunning={antigravity.timer.running}
-                  timerTimes={antigravity.timer.times}
-                  onTimerEnabledChange={antigravity.timer.setEnabled}
-                  onTimerTimesChange={antigravity.timer.setTimes}
-                />
-              ) : (
-                <WarmupActions
-                  key="codex"
-                  warmingAll={isWarmingAll}
-                  warmupDisabled={accounts.length === 0}
-                  onWarmupAll={() => void handleWarmupAll()}
-                  autoLabel={headerAutoWarmupLabel}
-                  autoEnabled={autoWarmupAllEnabled}
-                  autoDisabled={accounts.length === 0}
-                  autoTitle="Warm up every account when a new limit window opens"
-                  onToggleAuto={() => setAutoWarmupAllEnabled((prev) => !prev)}
-                  timerEnabled={timedWarmupEnabled}
-                  timerRunning={timedWarmupRunning}
-                  timerTimes={timedWarmupTimes}
-                  onTimerEnabledChange={setTimedWarmupEnabled}
-                  onTimerTimesChange={setTimedWarmupTimes}
-                />
-              )}
-            </div>
-
-                    <button
-                      onClick={() => {
-                        setIsNavMenuOpen(false);
-                        setThemeMode((prev) => (prev === "dark" ? "light" : "dark"));
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
-                    >
-                      <span>Switch theme</span>
-                      <span className="text-[11px] text-gray-400 dark:text-gray-500">
-                        {themeMode === "dark" ? "☾ Dark" : "☀ Light"}
-                      </span>
-                    </button>
-                  </div>
-                )}
-              </div>
 
             </div>
           </div>
@@ -1963,8 +1823,25 @@ function App() {
       </header>
       {!isAntigravity && (
         <div className="sw-shell dash-title">
-          <h2>Accounts <span>{listedCount}</span></h2>
+          <h2><span className="dash-caption">Accounts</span> <span className="dash-count">{listedCount}</span></h2>
           <div className="list-toolbar" ref={setListToolbar} />
+          {isTauriRuntime() && activeProvider === "codex" && shownApp.count !== undefined && (
+            <div className="dash-process" data-running={hasRunningProcesses}>
+              <span role="status" title={`${shownApp.count} Codex processes running`}>
+                <span className="dash-process-name">Codex </span>
+                {hasRunningProcesses ? "running" : "stopped"}
+                {shownApp.count > 1 && ` (${shownApp.count})`}
+              </span>
+              <button
+                type="button"
+                onClick={hasRunningProcesses ? shownApp.onClose : shownApp.onOpen}
+                disabled={hasRunningProcesses ? shownApp.isCloseDisabled : shownApp.isOpenDisabled}
+                title={hasRunningProcesses ? "Close running Codex processes" : "Open Codex app"}
+              >
+                {hasRunningProcesses ? "Close" : shownApp.isOpening ? "Opening…" : "Open"}
+              </button>
+            </div>
+          )}
           {isTauriRuntime() && activeProvider === "codex" && (
             <button className="dash-diagnostics" aria-label="Diagnostics" title="Diagnostics"
               onClick={() => setDiagnosticsOpen(true)}>
@@ -2047,6 +1924,7 @@ function App() {
       <main className="sw-shell pb-8">
         {isAntigravity && (
           <Suspense fallback={<p role="status">Loading Antigravity…</p>}>
+            {controls}
             <AntigravityTab
               antigravity={antigravity}
               isMasked={providerMaskedIds.has("antigravity")}
@@ -2119,20 +1997,23 @@ function App() {
             />
           </Suspense>
         ) : activeProvider === "codex" && (
-        <>
-        {autoSwitchEnabled && (
-          <section aria-label="Automatic account switching" className="mb-4 rounded-xl border border-gray-200 bg-white p-4 text-sm dark:border-gray-700 dark:bg-gray-900">
-            <div className="flex justify-between gap-4">
-              <h2 className="font-semibold">Automatic account switching</h2>
-              <button onClick={() => saveAutoSwitchEnabled(false)} className="underline">Turn off auto-switch</button>
-            </div>
-            <p role="status" className="mt-2 text-gray-600 dark:text-gray-300">{autoSwitcher.status}</p>
-          </section>
-        )}
-        {recoveryState && (
-          <SessionRecoveryPanel state={recoveryState} onDismiss={() => setRecoveryState(null)} />
-        )}
         <AccountList
+          statusPanel={(autoSwitchEnabled || recoveryState) && (
+            <div className="account-status">
+              {autoSwitchEnabled && (
+                <section aria-label="Automatic account switching">
+                  <div className="status-heading">
+                    <h2>Automatic account switching</h2>
+                    <button aria-label="Turn off auto-switch" onClick={() => saveAutoSwitchEnabled(false)}>Turn off</button>
+                  </div>
+                  <p role="status">{autoSwitcher.status}</p>
+                </section>
+              )}
+              {recoveryState && (
+                <SessionRecoveryPanel state={recoveryState} onDismiss={() => setRecoveryState(null)} />
+              )}
+            </div>
+          )}
           accounts={accounts}
           activeAccount={accounts.find((account) => account.is_active)}
           loading={loading}
@@ -2159,7 +2040,7 @@ function App() {
                 warmingUpId === account.id ||
                 autoWarmupRunningIds.has(account.id)
               }
-              masked={maskedAccounts.has(account.id)}
+              masked={firstMask === "codex" || maskedAccounts.has(account.id)}
               searchResult={!!listControls.searchQuery?.trim()}
               onToggleMask={() => toggleMask(account.id)}
               autoWarmupEnabled={autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id)}
@@ -2173,7 +2054,6 @@ function App() {
             />
           )}
         />
-        </>
         )}
       </main>
 
@@ -2204,7 +2084,13 @@ function App() {
         </div>
       )}
 
+      {replay && (
+        <Suspense fallback={null}>
+          <Onboarding replay={activeProvider} onFinish={() => setReplay(false)} />
+        </Suspense>
+      )}
       <SettingsWithDiagnostics
+        onReplayTour={() => { setIsSettingsOpen(false); setReplay(true); }}
         open={isSettingsOpen}
         diagnosticsOpen={diagnosticsOpen}
         onDiagnosticsChange={setDiagnosticsOpen}
@@ -2248,7 +2134,8 @@ function App() {
         >
           {pendingSwitchAccount && (
             <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
-              <label className="flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+              <label className="setting-choice flex items-start gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
+                <SwitcherIcon name="resume" />
                 <input
                   type="checkbox"
                   checked={autoResumeSessions}
@@ -2295,7 +2182,8 @@ function App() {
               <p className="text-sm text-gray-600 dark:text-gray-300">
                 You can always change this later from the tray popup.
               </p>
-              <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+              <label className="setting-choice flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                <SwitcherIcon name="check" />
                 <input
                   type="checkbox"
                   checked={closeBehaviorDontAskAgain}

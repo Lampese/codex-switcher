@@ -100,6 +100,8 @@ header {
 }
 
 h1 {
+  text-box: trim-both cap alphabetic;
+  line-height: 1;
   font-size: 15px;
   font-weight: 650;
   letter-spacing: -.45px;
@@ -256,6 +258,7 @@ main {
 }
 
 .badge {
+  line-height: 1;
   font-size: 11px;
   display: flex;
   align-items: center;

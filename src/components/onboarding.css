@@ -1,0 +1,107 @@
+dialog.tour-replay {
+  position:fixed; inset:0; margin:0; padding:0; border:0; border-radius:0;
+  width:100%; height:100%; max-width:none; max-height:none;
+}
+.tour-replay::backdrop { background:var(--canvas); }
+.switcher.onboarding {
+  height:100dvh; display:flex; flex-direction:column; color:var(--ink);
+  font-size:14px; background-color:var(--canvas);
+}
+.onboarding .sw-titlebar { flex:none; position:relative; z-index:50; }
+.onboarding .sw-titlebar:has(button)>div:last-child { top:0; }
+.welcome-stage { flex:1; display:flex; padding:18px 16px 38px; overflow:auto; }
+.tour-panel {
+  background:var(--panel); border:1px solid var(--edge);
+  border-radius:22px; box-shadow:0 20px 65px #0003;
+}
+.welcome-card {
+  width:min(498px,100%); margin:auto; padding:clamp(18px,3.8vh,28px) 26px 14px;
+  font-weight:600;
+}
+.welcome-card .switcher-mark {
+  --mark-size:clamp(60px,12vh,90px); margin:0 auto 16px;
+}
+.welcome-card h1 {
+  text-align:center; font-size:clamp(26px,4.6vw,35px); letter-spacing:-1.25px;
+  line-height:1.16; font-weight:700;
+}
+.welcome-card p { color:var(--muted); font-size:16px; text-align:center; margin:7px 0 26px; font-weight:400; }
+.welcome-providers {
+  display:grid; grid-template-columns:repeat(3,1fr); isolation:isolate;
+  position:relative; margin-top:9px; border:1px solid var(--edge); border-radius:13px;
+}
+.welcome-providers>span {
+  position:absolute; inset:0 auto 0 0; width:calc(100% / 3); z-index:-1;
+  border-radius:12px; box-shadow:0 0 0 1px var(--accent);
+  background:color-mix(in srgb,var(--accent) 17%,var(--panel));
+  transition:transform .28s var(--ease),background .2s;
+}
+.welcome-providers button,.welcome-privacy,.tour-buttons button,.demo-brand,
+.demo-links,.demo-tools,.demo-bottom,.demo-board .dash-controls>div:last-child button {
+  display:flex; align-items:center; gap:9px;
+}
+.welcome-providers button { height:48px; justify-content:center; border-radius:12px; }
+.welcome-providers button:hover { background:#80808012; }
+.welcome-providers img { width:22px; height:22px; }
+.dark .welcome-providers .codex { filter:brightness(0) invert(1); }
+.welcome-privacy { width:100%; min-height:62px; font-weight:500; border-bottom:1px solid var(--line); }
+.welcome-privacy svg,.welcome-skip,.demo-bottom span { color:var(--muted); }
+.tour-toggle { margin-left:auto; background:var(--rail); border-radius:20px; width:42px; padding:2px; transition:background .2s; }
+.tour-toggle:before { content:""; display:block; width:20px; height:20px; border-radius:100%; background:white; transition:transform .2s; }
+[aria-checked=true]>.tour-toggle { background:var(--brand); }
+[aria-checked=true]>.tour-toggle:before { transform:translateX(18px); }
+.tour-buttons { display:flex; gap:12px; margin-top:20px; }
+.tour-buttons button { flex:1; justify-content:center; min-height:40px; font-weight:600; border-radius:22px; }
+.tour-buttons button:not(.sw-primary) { background:var(--face); }
+.tour-buttons button:not(.sw-primary):hover,.demo-tools button:hover { background:var(--rail); }
+.welcome-skip { display:block; padding:5px 12px; margin:8px auto 0; font-size:13px; }
+.welcome-skip:hover,.demo-bottom button:hover,.tour-guide .dash-split button:hover { color:var(--brand); }
+.demo-stage { flex:1; min-height:0; overflow:auto; }
+.demo-board { display:flex; flex-direction:column; height:100%; min-height:510px; margin:auto; }
+.demo-top { display:grid; align-items:center; grid-template-columns:1fr auto 1fr; padding:4px 0 12px; border-bottom:1px solid var(--line); }
+.demo-brand { font-size:23px; font-weight:700; letter-spacing:-1px; }
+.demo-tools { justify-self:end; border-radius:10px; }
+.demo-tools button { padding:8px; border-radius:10px; }
+.demo-tools button[aria-pressed=true] { color:var(--brand); }
+.demo-board .dash-title { height:clamp(52px,9vh,76px); flex:none; }
+.demo-board .dash-inside { margin:0 var(--account-inset); }
+.demo-board .demo-auto { width:100%; justify-content:flex-start; }
+.demo-bottom { height:48px; flex:none; font-size:13px; font-weight:600; gap:18px; }
+.demo-bottom span { margin-right:auto; font-weight:400; }
+.tour-overlay { position:fixed; inset:30px 0 0; z-index:42; overflow:auto; }
+.tour-overlay.centered { display:flex; padding:16px; background:#0405099e; }
+.tour-spot {
+  position:fixed; z-index:41; pointer-events:none;
+  box-shadow:inset 0 0 0 2px var(--accent),0 0 0 300vmax #030407aa;
+}
+.tour-guide { width:min(320px,calc(46vw - 24px)); padding:20px; position:fixed; }
+.centered .tour-guide { position:relative; margin:auto; width:min(380px,100%); }
+.tour-guide small { color:var(--brand); font-weight:650; }
+.tour-guide h2 { font-size:21px; font-weight:650; letter-spacing:-.6px; margin:6px 0; }
+.tour-guide p,.tour-guide .dash-split button { color:var(--muted); }
+.tour-guide .dash-split button { font-size:13px; }
+.tour-guide .tour-buttons button { min-height:34px; padding:0 8px; }
+@media (max-width:700px) {
+  .tour-guide { padding:14px; font-size:13px; }
+  .tour-guide h2 { font-size:18px; }
+  .demo-brand .switcher-mark { display:none; }
+  .demo-brand { font-size:16px; }
+  .demo-bottom { font-size:12px; gap:8px; }
+  .welcome-providers button { flex-direction:column; height:62px; gap:4px; font-size:12px; }
+}
+@media (max-height:550px) {
+  .welcome-stage { padding-block:8px; }
+  .welcome-card { padding-block:14px 8px; }
+  .welcome-card .switcher-mark { margin-bottom:8px; }
+  .welcome-card p { margin-bottom:14px; }
+  .welcome-privacy { min-height:50px; }
+  .tour-buttons { margin-top:12px; }
+  .demo-board { min-height:470px; }
+  .demo-bottom { height:36px; }
+  .demo-top { padding-bottom:6px; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .welcome-card,.tour-guide { animation:tour-enter .22s var(--ease); }
+  .demo-board { animation:dash-fade .22s var(--ease); }
+}
+@keyframes tour-enter { from { opacity:0; translate:0 7px; } }

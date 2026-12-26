@@ -338,8 +338,8 @@ function InvocationRow({ invocation }: { invocation: AccountTopInvocation }) {
   );
 }
 
-function UsageChart({ stats, enabled, onManage }: {
-  stats: AccountUsageStatsInfo | null;
+export function UsageChart({ stats, enabled, onManage }: {
+  stats: Pick<AccountUsageStatsInfo, "available" | "daily" | "error"> | null;
   enabled: boolean;
   onManage: () => void;
 }) {

@@ -1,48 +1,39 @@
 import { useSyncExternalStore } from "react";
-import { SwitcherIcon } from "./SwitcherIcon";
+import { outcome, type RoutingResult } from "../lib/modelVerification";
 
-export type RoutingResult = {
-  time: string;
-  requested: string;
-  match?: { model: string; probability: number };
-  error?: string;
-};
-
-// One session in the main window. Progress events never notify account cards.
-let results: Record<string, RoutingResult> = {};
-const listeners = new Set<() => void>();
-
-export function publishResults(next: Record<string, RoutingResult>) {
-  results = next;
-  listeners.forEach((notify) => notify());
+const key = "switcher.verification.v1";
+type History = Record<string, RoutingResult[]>;
+function load(): History {
+  try {
+    const data = JSON.parse(localStorage.getItem(key) ?? "{}");
+    if (data && typeof data === "object" && Object.values(data).every(rows =>
+      Array.isArray(rows) && rows.every(r => r?.reports && r.requested && Number.isFinite(r.time)))) return data;
+  } catch { /* History is optional. */ }
+  return {};
 }
-
+let history = load();
+const listeners = new Set<() => void>();
+export function saveResults(next: History) {
+  history = next;
+  listeners.forEach(notify => notify());
+  try {
+    if (Object.keys(next).length) localStorage.setItem(key, JSON.stringify(next));
+    else localStorage.removeItem(key);
+    return true;
+  } catch { return false; }
+}
 export function subscribeResults(notify: () => void) {
   listeners.add(notify);
   return () => { listeners.delete(notify); };
 }
-
-export function readResults() {
-  return results;
-}
+export function readResults() { return history; }
 
 export function RoutingMatch({ id, hideEmpty }: { id: string; hideEmpty?: boolean }) {
-  const result = useSyncExternalStore(subscribeResults, () => results[id]);
+  const result = useSyncExternalStore(subscribeResults, () => history[id]?.[0]);
   if (!result) return hideEmpty ? null : <small className="sw-match">Diagnostics · Not checked</small>;
-  const { match, requested, time } = result;
-  const mismatch = match && match.model !== requested;
-  const label = match?.model.replace(/^gpt-([\d.]+)-(\w)(\w*)$/, (_, version, first, rest) =>
-    `${first.toUpperCase()}${rest} ${version}`
-  );
-  return (
-    <small className="sw-match" data-status={match ? mismatch ? "warning" : "ok" : ""}
-      title={`${requested} · ${time} · ${match?.model ?? result.error}`}>
-      {match ? (
-        <>
-          <SwitcherIcon name={mismatch ? "alert" : "check"} />
-          {label} · {(match.probability * 100).toFixed(2)}%
-        </>
-      ) : result.error}
-    </small>
-  );
+  const { text, status, partial } = outcome(result);
+  return <small className="sw-match" data-status={status}
+    title={result.requested + " · " + new Date(result.time).toLocaleString("en-US")}>
+    {text}{partial && text !== "Check failed" && " · Partial"}
+  </small>;
 }
