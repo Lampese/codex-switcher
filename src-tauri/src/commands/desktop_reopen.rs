@@ -1,6 +1,8 @@
 //! Reopen only desktop apps observed immediately before a force close.
 //! Launch targets stay in the backend; the frontend receives a one-use token.
 
+#[cfg(any(windows, target_os = "macos"))]
+use super::BoundedCommand;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,7 @@ enum DesktopTarget {
     WindowsAppId(String),
 }
 
+#[derive(Clone)]
 pub(super) struct CapturedDesktop {
     pid: u32,
     target: DesktopTarget,
@@ -43,6 +46,7 @@ impl CapturedDesktop {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
     desktops.iter().map(|desktop| desktop.pid).collect()
 }
@@ -74,7 +78,44 @@ struct ReopenTicket {
     desktops: Vec<CapturedDesktop>,
 }
 
-static PENDING_REOPEN: Mutex<Option<ReopenTicket>> = Mutex::new(None);
+static PENDING_REOPEN: Mutex<Vec<ReopenTicket>> = Mutex::new(Vec::new());
+const TICKET_TTL: Duration = Duration::from_secs(300);
+
+#[cfg(all(windows, not(test)))]
+pub(super) fn is_desktop_install(process: &super::WindowsCodexProcess) -> bool {
+    windows_desktop_executable(process)
+        .is_some_and(|path| has_desktop_resources(std::path::Path::new(&path)))
+}
+
+pub(super) fn ready_desktops() -> Result<Vec<CapturedDesktop>, String> {
+    let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let desktops = capture_desktops(&pids)?;
+    #[cfg(windows)]
+    let desktops = desktops
+        .into_iter()
+        .filter(|d| {
+            WindowProcess::open(d.pid, &d.windows_executable)
+                .ok()
+                .and_then(|process| process.capture())
+                .is_some()
+        })
+        .collect();
+    Ok(desktops)
+}
+
+pub(super) fn wait_until_ready() -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if ready_desktops().is_ok_and(|d| !d.is_empty()) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err("Codex did not become ready. Check the app before trying again.".into())
+}
 
 #[derive(serde::Serialize)]
 pub struct CodexReopenInfo {
@@ -103,11 +144,11 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
 
     #[cfg(target_os = "macos")]
     {
-        let names = super::read_unix_process_names();
+        let names = super::read_unix_process_names().map_err(|e| e.to_string())?;
         for &pid in pids {
             let output = super::Command::new("ps")
                 .args(["-p", &pid.to_string(), "-o", "command="])
-                .output()
+                .bounded_output()
                 .map_err(|e| e.to_string())?;
             if !output.status.success() {
                 continue;
@@ -257,7 +298,7 @@ exit 1
         .creation_flags(super::CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("CODEX_SWITCHER_REOPEN_EXE", executable)
-        .output()
+        .bounded_output()
         .ok()?;
     let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (output.status.success() && valid_windows_app_id(&id)).then_some(id)
@@ -303,12 +344,12 @@ pub(super) fn remember_closed_desktops(
 ) -> Option<String> {
     let desktops = closed_desktops(desktops, killed_pids);
     let mut pending = PENDING_REOPEN.lock().ok()?;
-    *pending = None;
+    pending.retain(|t| t.created_at.elapsed() < TICKET_TTL);
     if desktops.is_empty() {
         return None;
     }
     let token = uuid::Uuid::new_v4().to_string();
-    *pending = Some(ReopenTicket {
+    pending.push(ReopenTicket {
         token: token.clone(),
         created_at: Instant::now(),
         desktops,
@@ -316,17 +357,12 @@ pub(super) fn remember_closed_desktops(
     Some(token)
 }
 
-fn take_desktops(
-    pending: &mut Option<ReopenTicket>,
-    token: &str,
-) -> Result<Vec<CapturedDesktop>, String> {
-    let valid = pending.as_ref().is_some_and(|ticket| {
-        ticket.token == token && ticket.created_at.elapsed() < Duration::from_secs(120)
-    });
-    if !valid {
-        return Err("The desktop reopen request expired or is no longer available".into());
-    }
-    Ok(pending.take().expect("validated ticket").desktops)
+fn ticket_desktops(pending: &[ReopenTicket], token: &str) -> Result<Vec<CapturedDesktop>, String> {
+    pending
+        .iter()
+        .find(|t| t.token == token && t.created_at.elapsed() < TICKET_TTL)
+        .map(|t| t.desktops.clone())
+        .ok_or_else(|| "The desktop reopen request expired or is no longer available".to_string())
 }
 
 #[tauri::command]
@@ -335,13 +371,17 @@ pub async fn reopen_closed_codex_desktop(
     keep_minimized: Option<bool>,
     recover_goals: Option<bool>,
     expected_account_id: Option<String>,
+    operation_id: Option<String>,
 ) -> Result<(), String> {
+    let _operation = super::super::lifecycle::enter(operation_id.as_deref())?;
     // Keep the account stable during Goal reactivation and desktop startup.
     let auth_guard = crate::auth::AUTH_OPERATION_LOCK.lock().await;
-    let desktops = take_desktops(
-        &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
-        &token,
-    )?;
+    let desktops = ticket_desktops(&*PENDING_REOPEN.lock().map_err(|e| e.to_string())?, &token)?;
+    if let Some(expected) = expected_account_id.as_deref() {
+        if !goal_account_matches(Some(expected)).await {
+            return Err("The active account changed before reopening Codex.".into());
+        }
+    }
     if recover_goals == Some(true) {
         tokio::task::spawn_blocking(super::ensure_codex_not_running)
             .await
@@ -361,14 +401,12 @@ pub async fn reopen_closed_codex_desktop(
         let running = wait_for_desktops(
             &desktops,
             Duration::from_secs(20),
-            || {
-                let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
-                capture_desktops(&pids)
-            },
+            ready_desktops,
         );
         let Some(running) = running else {
             return Err("Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".into());
         };
+        PENDING_REOPEN.lock().map_err(|e| e.to_string())?.retain(|t| t.token != token);
         drop(auth_guard);
         #[cfg(windows)]
         restore_window_placements(&desktops, &running, keep_minimized.unwrap_or(false));
@@ -492,6 +530,7 @@ mod tests {
             "unknown".into(),
             Some(true),
             None,
+            None,
             None
         ));
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut reopen)
@@ -518,7 +557,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(running[0].pid, 2);
-        assert!(wait_for_desktops(&expected, Duration::ZERO, || Ok(vec![])).is_none());
+        for _ in 0..30 {
+            assert!(wait_for_desktops(&expected, Duration::ZERO, || Ok(vec![])).is_none());
+        }
         assert!(
             wait_for_desktops(&expected, Duration::ZERO, || Err("query failed".into())).is_none()
         );
@@ -641,26 +682,28 @@ mod tests {
 
     #[test]
     fn reopen_tickets_are_one_use_and_expire() {
-        let mut ticket = Some(ReopenTicket {
+        let mut ticket = vec![ReopenTicket {
             token: "token".into(),
             created_at: Instant::now(),
             desktops: vec![CapturedDesktop::new(
                 1,
                 DesktopTarget::WindowsAppId("OpenAI.Codex_2p2nqsd0c76g0!App".into()),
             )],
-        });
-        assert!(take_desktops(&mut ticket, "wrong").is_err());
-        assert_eq!(take_desktops(&mut ticket, "token").unwrap().len(), 1);
-        assert!(take_desktops(&mut ticket, "token").is_err());
-        let mut expired = Some(ReopenTicket {
+        }];
+        assert!(ticket_desktops(&ticket, "wrong").is_err());
+        assert_eq!(ticket_desktops(&ticket, "token").unwrap().len(), 1);
+        assert!(ticket_desktops(&ticket, "token").is_ok());
+        ticket.retain(|t| t.token != "token");
+        assert!(ticket_desktops(&ticket, "token").is_err());
+        let expired = vec![ReopenTicket {
             token: "expired".into(),
-            created_at: Instant::now() - Duration::from_secs(121),
+            created_at: Instant::now() - TICKET_TTL,
             desktops: vec![CapturedDesktop::new(
                 1,
                 DesktopTarget::WindowsExecutable("C:\\Codex.exe".into()),
             )],
-        });
-        assert!(take_desktops(&mut expired, "expired").is_err());
+        }];
+        assert!(ticket_desktops(&expired, "expired").is_err());
     }
 
     #[cfg(target_os = "macos")]

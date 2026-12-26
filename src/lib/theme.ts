@@ -6,7 +6,7 @@ export type ThemeMode = "light" | "dark";
 export function readStoredTheme(): ThemeMode {
   if (typeof window === "undefined") return "light";
   try {
-    return window.localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
   } catch {
     return "light";
   }

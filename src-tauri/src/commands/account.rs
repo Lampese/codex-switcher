@@ -1,16 +1,17 @@
 //! Account management Tauri commands
 
 use crate::auth::{
-    add_account, create_chatgpt_account_from_refresh_token, ensure_chatgpt_tokens_fresh_locked,
-    get_active_account, import_from_auth_json, import_from_auth_json_contents, load_accounts,
-    read_current_auth, remove_account, save_accounts, set_active_account, switch_to_account,
-    sync_active_account_tokens, touch_account, AUTH_OPERATION_LOCK,
+    add_account, commit_switch, create_chatgpt_account_from_refresh_token,
+    ensure_chatgpt_tokens_fresh_locked, get_active_account, import_from_auth_json,
+    import_from_auth_json_contents, load_accounts, load_accounts_locked, read_current_auth,
+    remove_account, save_accounts, store_writer, sync_active_account_tokens, AUTH_OPERATION_LOCK,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AccountsStore, AuthData, AuthDotJson,
     ImportAccountsSummary, StoredAccount,
 };
 
+#[cfg(not(test))]
 use super::process::ensure_codex_not_running;
 
 use anyhow::Context;
@@ -145,14 +146,14 @@ pub async fn add_account_from_auth_json_text(
 
 /// Switch to a different account
 #[tauri::command]
-pub async fn switch_account(account_id: String) -> Result<(), String> {
+pub async fn switch_account(account_id: String) -> Result<Option<String>, String> {
     switch_account_by_id(&account_id).await
 }
 
 /// A checked active account is a no-op only when the live auth really belongs
 /// to it. A workspace ID alone does not identify a ChatGPT user, so require
 /// matching emails when available (or exactly the same ID token otherwise).
-pub(super) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
+pub(crate) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
     match &account.auth_data {
         AuthData::ApiKey { key } => {
             live.tokens.is_none() && live.openai_api_key.as_deref() == Some(key.as_str())
@@ -172,11 +173,16 @@ pub(super) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJ
             let current = parse_chatgpt_id_token_claims(&tokens.id_token);
             let stored_id = stored.account_id.as_ref().or(account_id.as_ref());
             let current_id = current.account_id.as_ref().or(tokens.account_id.as_ref());
-            if stored_id.is_none() || stored_id != current_id {
+            if stored_id.is_none_or(|id| id.is_empty()) || stored_id != current_id {
                 return false;
             }
+            if let (Some(a), Some(b)) = (&stored.subject, &current.subject) {
+                if !a.is_empty() && !b.is_empty() {
+                    return a == b;
+                }
+            }
             match (stored.email.as_ref(), current.email.as_ref()) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (Some(a), Some(b)) if !a.trim().is_empty() => a.eq_ignore_ascii_case(b),
                 _ => id_token == &tokens.id_token,
             }
         }
@@ -187,125 +193,159 @@ pub(super) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJ
 pub async fn switch_account_if_current(
     account_id: String,
     expected_active_id: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    let _operation = super::lifecycle::enter(None)?;
     switch_account_checked(&account_id, Some(&expected_active_id)).await
 }
 
-pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
+pub async fn switch_account_by_id(account_id: &str) -> Result<Option<String>, String> {
+    let _operation = super::lifecycle::enter(None)?;
     switch_account_checked(account_id, None).await
+}
+
+#[tauri::command]
+pub async fn switch_during_transition(
+    operation_id: String,
+    account_id: String,
+    expected_active_id: Option<String>,
+) -> Result<Option<String>, String> {
+    let _operation = super::lifecycle::enter(Some(&operation_id))?;
+    switch_account_checked(&account_id, expected_active_id.as_deref()).await
 }
 
 async fn switch_account_checked(
     account_id: &str,
     expected_active_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
-    let mut store = load_accounts().map_err(|e| e.to_string())?;
-    // Check under the same auth lock used by native tray switches.
-    if expected_active_id.is_some() && store.active_account_id.as_deref() != expected_active_id {
-        return Err("The active account changed; automatic switch cancelled".into());
-    }
+    let target = {
+        let _writer = store_writer().map_err(|e| e.to_string())?;
+        let mut store = load_accounts_locked().map_err(|e| e.to_string())?;
+        // Check under the same auth lock used by native tray switches.
+        if expected_active_id.is_some() && store.active_account_id.as_deref() != expected_active_id
+        {
+            return Err("The active account changed; automatic switch cancelled".into());
+        }
 
-    let target_index = store
-        .accounts
-        .iter()
-        .position(|account| account.id == account_id)
-        .ok_or_else(|| format!("Account not found: {account_id}"))?;
-
-    // Healthy active account clicks (including native tray clicks) must stay a
-    // no-op. Read auth before process checks: no write, process interruption,
-    // token refresh or last-used update is needed when it already matches.
-    let already_active = store.active_account_id.as_deref() == Some(account_id);
-    let live_auth = read_current_auth().map_err(|e| e.to_string())?;
-    if let Some(source_id) = expected_active_id {
-        let source = store
+        let target_index = store
             .accounts
             .iter()
-            .find(|account| account.id == source_id);
-        let signed_in = source
-            .zip(live_auth.as_ref())
-            .is_some_and(|(source, live)| live_auth_matches_account(source, live));
-        if !signed_in {
-            return Err(
-                "Codex is signed in to a different account; automatic switch cancelled".into(),
-            );
+            .position(|account| account.id == account_id)
+            .ok_or_else(|| format!("Account not found: {account_id}"))?;
+
+        // Healthy active account clicks (including native tray clicks) must stay a
+        // no-op. Read auth before process checks: no write, process interruption,
+        // token refresh or last-used update is needed when it already matches.
+        let already_active = store.active_account_id.as_deref() == Some(account_id);
+        let live_auth = match read_current_auth() {
+            Ok(auth) => auth,
+            // A manual selection can repair malformed JSON, never a permission error.
+            Err(err) if expected_active_id.is_none() && err.is::<serde_json::Error>() => None,
+            Err(err) => return Err(err.to_string()),
+        };
+        if let Some(source_id) = expected_active_id {
+            let source = store
+                .accounts
+                .iter()
+                .find(|account| account.id == source_id);
+            let signed_in = source
+                .zip(live_auth.as_ref())
+                .is_some_and(|(source, live)| live_auth_matches_account(source, live));
+            if !signed_in {
+                return Err(
+                    "Codex is signed in to a different account; automatic switch cancelled".into(),
+                );
+            }
+            #[cfg(not(test))]
+            super::process::ensure_no_codex_sessions()?;
         }
-        #[cfg(not(test))]
-        super::process::ensure_no_codex_sessions()?;
-    }
-    if already_active {
-        if let Some(auth) = live_auth.as_ref() {
-            if live_auth_matches_account(&store.accounts[target_index], auth) {
-                // Codex may have rotated tokens for the same authenticated user.
-                if sync_active_account_tokens(&mut store, auth) {
-                    save_accounts(&store).map_err(|e| e.to_string())?;
+        if already_active {
+            if let Some(auth) = live_auth.as_ref() {
+                if live_auth_matches_account(&store.accounts[target_index], auth) {
+                    // Codex may have rotated tokens for the same authenticated user.
+                    if sync_active_account_tokens(&mut store, auth) {
+                        save_accounts(&store).map_err(|e| e.to_string())?;
+                    }
+                    return Ok(None);
                 }
-                return Ok(());
             }
         }
-    }
 
-    // Tests must never inspect or terminate a developer's real Codex process.
-    #[cfg(not(test))]
-    ensure_codex_not_running()?;
+        // Tests must never inspect or terminate a developer's real Codex process.
+        #[cfg(not(test))]
+        ensure_codex_not_running()?;
 
-    // ChatGPT rotates single-use refresh tokens. Preserve the latest token
-    // before replacing auth.json, otherwise switching back restores a stale one.
-    // Never import a different user's tokens solely because of a shared team
-    // workspace ID. A mismatched active account must take the repair path.
-    if let Some(auth) = live_auth.as_ref() {
-        let can_sync = store
-            .active_account_id
-            .as_deref()
-            .and_then(|id| store.accounts.iter().find(|account| account.id == id))
-            .is_some_and(|account| live_auth_matches_account(account, auth));
-        if can_sync && sync_active_account_tokens(&mut store, auth) {
-            save_accounts(&store).map_err(|e| e.to_string())?;
+        // ChatGPT rotates single-use refresh tokens. Preserve the latest token
+        // before replacing auth.json, otherwise switching back restores a stale one.
+        // Never import a different user's tokens solely because of a shared team
+        // workspace ID. A mismatched active account must take the repair path.
+        if let Some(auth) = live_auth.as_ref() {
+            let can_sync = store
+                .active_account_id
+                .as_deref()
+                .and_then(|id| store.accounts.iter().find(|account| account.id == id))
+                .is_some_and(|account| live_auth_matches_account(account, auth));
+            if can_sync && sync_active_account_tokens(&mut store, auth) {
+                save_accounts(&store).map_err(|e| e.to_string())?;
+            }
         }
-    }
 
-    let account = ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
+        store.accounts[target_index].clone()
+    };
+    let account = ensure_chatgpt_tokens_fresh_locked(&target)
         .await
         .map_err(|e| e.to_string())?;
 
-    // Write to ~/.codex/auth.json
-    switch_to_account(&account).map_err(|e| e.to_string())?;
-
-    // A repeated switch repairs auth.json without changing the active ID.
-    if !already_active {
-        set_active_account(account_id).map_err(|e| e.to_string())?;
+    // A refresh may take seconds. Recheck immediately before replacing credentials.
+    #[cfg(not(test))]
+    if expected_active_id.is_some() {
+        super::process::ensure_no_codex_sessions()?;
+    } else {
+        ensure_codex_not_running()?;
     }
-
-    // Update last_used_at
-    touch_account(account_id).map_err(|e| e.to_string())?;
+    commit_switch(&account, expected_active_id).map_err(|e| format!("{e:#}"))?;
 
     // Restart only positively identified IDE app-server helpers after switching.
     // Never terminate an interactive Codex CLI process, on either platform.
-    #[cfg(all(unix, not(test)))]
-    if let Ok(pids) = find_antigravity_processes() {
-        for pid in pids {
-            let _ = std::process::Command::new("kill")
-                .arg("-9")
-                .arg(pid.to_string())
-                .output();
-        }
+    #[cfg(not(test))]
+    if !restart_helpers() {
+        return Ok(Some(
+            "Account switched. Restart the IDE extension to refresh its login.".into(),
+        ));
     }
-    #[cfg(all(windows, not(test)))]
-    if let Ok(pids) = super::process::find_windows_ide_codex_helper_pids() {
-        for pid in pids {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/PID"])
-                .arg(pid.to_string())
-                .output();
-        }
-    }
+    Ok(None)
+}
 
-    Ok(())
+#[cfg(not(test))]
+fn restart_helpers() -> bool {
+    #[cfg(unix)]
+    let pids = find_antigravity_processes();
+    #[cfg(windows)]
+    let pids = super::process::find_windows_ide_codex_helper_pids();
+    let Ok(pids) = pids else { return false };
+    let mut success = true;
+    for pid in pids {
+        #[cfg(unix)]
+        let mut command = std::process::Command::new("/bin/kill");
+        #[cfg(unix)]
+        command.arg("-9");
+        #[cfg(windows)]
+        let mut command = std::process::Command::new("taskkill");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000).args(["/F", "/PID"]);
+        }
+        success &= super::process::bounded_output(command.arg(pid.to_string()))
+            .is_ok_and(|o| o.status.success());
+    }
+    success
 }
 
 /// Remove an account
 #[tauri::command]
 pub async fn delete_account(account_id: String) -> Result<(), String> {
+    let _operation = super::lifecycle::enter(None)?;
     remove_account(&account_id).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -344,6 +384,8 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
         })?;
     validate_imported_store(&imported).map_err(|e| format!("{e:#}"))?;
 
+    let _writer = store_writer().map_err(|e| e.to_string())?;
+    let current = load_accounts_locked().map_err(|e| e.to_string())?;
     let (merged, summary) = merge_accounts_store(current, imported);
     save_accounts(&merged).map_err(|e| e.to_string())?;
     Ok(ImportAccountsSummary {
@@ -379,7 +421,8 @@ pub async fn import_accounts_full_encrypted_file(
         .map_err(|e| e.to_string())?;
     validate_imported_store(&imported).map_err(|e| e.to_string())?;
 
-    let current = load_accounts().map_err(|e| e.to_string())?;
+    let _writer = store_writer().map_err(|e| e.to_string())?;
+    let current = load_accounts_locked().map_err(|e| e.to_string())?;
     let (merged, summary) = merge_accounts_store(current, imported);
     save_accounts(&merged).map_err(|e| e.to_string())?;
     Ok(summary)
@@ -393,7 +436,8 @@ pub async fn import_accounts_full_encrypted_bytes(
         decode_full_encrypted_store(&bytes, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
     validate_imported_store(&imported).map_err(|e| e.to_string())?;
 
-    let current = load_accounts().map_err(|e| e.to_string())?;
+    let _writer = store_writer().map_err(|e| e.to_string())?;
+    let current = load_accounts_locked().map_err(|e| e.to_string())?;
     let (merged, summary) = merge_accounts_store(current, imported);
     save_accounts(&merged).map_err(|e| e.to_string())?;
     Ok(summary)
@@ -407,9 +451,10 @@ fn find_antigravity_processes() -> anyhow::Result<Vec<u32>> {
     #[cfg(unix)]
     {
         // Use ps with custom format to get the pid and full command line
-        let output = std::process::Command::new("ps")
-            .args(["-eo", "pid,command"])
-            .output()?;
+        let output = super::process::bounded_output(
+            std::process::Command::new("ps").args(["-eo", "pid,command"]),
+        )?;
+        anyhow::ensure!(output.status.success(), "Cannot inspect IDE helpers");
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines().skip(1) {

@@ -14,6 +14,14 @@ pub fn sync_active_account_tokens(store: &mut AccountsStore, auth: &AuthDotJson)
     let Some(active_id) = store.active_account_id.as_deref() else {
         return false;
     };
+    if !store
+        .accounts
+        .iter()
+        .find(|a| a.id == *active_id)
+        .is_some_and(|a| crate::commands::account::live_auth_matches_account(a, auth))
+    {
+        return false;
+    }
     let Some(tokens) = auth.tokens.as_ref() else {
         return false;
     };
@@ -89,6 +97,39 @@ pub fn get_settings_file() -> Result<PathBuf> {
 
 /// Load the accounts store from disk
 pub fn load_accounts() -> Result<AccountsStore> {
+    let _writer = store_writer()?;
+    load_accounts_locked()
+}
+
+pub(crate) struct StoreGuard {
+    _file: fs::File,
+    _local: std::sync::MutexGuard<'static, ()>,
+}
+
+// Serialize read/modify/write across threads and Switcher instances.
+// No guard is kept over a network await.
+pub(crate) fn store_writer() -> Result<StoreGuard> {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let local = WRITER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Account storage unavailable"))?;
+    let dir = get_config_dir()?;
+    fs::create_dir_all(&dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("accounts.lock"))?;
+    file.try_lock()
+        .context("Account storage is busy in another instance")?;
+    Ok(StoreGuard {
+        _file: file,
+        _local: local,
+    })
+}
+
+pub(crate) fn load_accounts_locked() -> Result<AccountsStore> {
     let path = get_accounts_file()?;
 
     if !path.exists() {
@@ -101,7 +142,7 @@ pub fn load_accounts() -> Result<AccountsStore> {
     let store: AccountsStore = serde_json::from_str(&content)
         .with_context(|| format!("Failed to parse accounts file: {}", path.display()))?;
 
-    Ok(store)
+    super::transaction::recover(store)
 }
 
 pub fn load_app_settings() -> Result<AppSettings> {
@@ -155,23 +196,44 @@ pub fn save_accounts(store: &AccountsStore) -> Result<()> {
     let content =
         serde_json::to_string_pretty(store).context("Failed to serialize accounts store")?;
 
-    fs::write(&path, content)
-        .with_context(|| format!("Failed to write accounts file: {}", path.display()))?;
+    super::transaction::atomic_write(&path, content.as_bytes())
+}
 
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&path, perms)?;
+/// Account metadata and activation must be committed together.
+pub(crate) fn commit_switch(account: &StoredAccount, expected: Option<&str>) -> Result<()> {
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
+    if let Some(id) = expected {
+        let source = store
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .context("Source account removed")?;
+        let live = super::read_current_auth()?.context("Signed out during switch")?;
+        if store.active_account_id.as_deref() != Some(id)
+            || !crate::commands::account::live_auth_matches_account(source, &live)
+        {
+            anyhow::bail!("The active account changed during switch")
+        }
+        sync_active_account_tokens(&mut store, &live);
     }
-
-    Ok(())
+    let target = store
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == account.id)
+        .context("Account removed during switch")?;
+    if serde_json::to_value(&target.auth_data)? != serde_json::to_value(&account.auth_data)? {
+        anyhow::bail!("Account changed during switch. Try again.")
+    }
+    target.last_used_at = Some(Utc::now());
+    store.active_account_id = Some(account.id.clone());
+    super::transaction::commit(account, &store, save_accounts)
 }
 
 /// Add a new account to the store
 pub fn add_account(account: StoredAccount) -> Result<StoredAccount> {
-    let mut store = load_accounts()?;
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
 
     let stored = add_account_to_store(&mut store, account)?;
     save_accounts(&store)?;
@@ -194,7 +256,8 @@ fn add_account_to_store(
 
 /// Remove an account by ID
 pub fn remove_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
 
     let initial_len = store.accounts.len();
     store.accounts.retain(|a| a.id != account_id);
@@ -203,9 +266,9 @@ pub fn remove_account(account_id: &str) -> Result<()> {
         anyhow::bail!("Account not found: {account_id}");
     }
 
-    // If we removed the active account, clear it or set to first available
+    // Deletion does not sign Codex into a replacement account.
     if store.active_account_id.as_deref() == Some(account_id) {
-        store.active_account_id = store.accounts.first().map(|a| a.id.clone());
+        store.active_account_id = None;
     }
 
     save_accounts(&store)?;
@@ -214,7 +277,8 @@ pub fn remove_account(account_id: &str) -> Result<()> {
 
 /// Update the active account ID
 pub fn set_active_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
 
     // Verify the account exists
     if !store.accounts.iter().any(|a| a.id == account_id) {
@@ -244,7 +308,8 @@ pub fn get_active_account() -> Result<Option<StoredAccount>> {
 
 /// Update an account's last_used_at timestamp
 pub fn touch_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
 
     if let Some(account) = store.accounts.iter_mut().find(|a| a.id == account_id) {
         account.last_used_at = Some(chrono::Utc::now());
@@ -262,7 +327,8 @@ pub fn update_account_metadata(
     plan_type: Option<String>,
     subscription_expires_at: Option<Option<DateTime<Utc>>>,
 ) -> Result<StoredAccount> {
-    let mut store = load_accounts()?;
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
 
     // Check for duplicate names first (if renaming)
     if let Some(ref new_name) = name {
@@ -331,7 +397,8 @@ pub fn update_account_chatgpt_tokens(
     plan_type: Option<String>,
     subscription_expires_at: Option<DateTime<Utc>>,
 ) -> Result<StoredAccount> {
-    let mut store = load_accounts()?;
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
 
     let account = store
         .accounts
@@ -383,7 +450,8 @@ pub fn get_masked_account_ids() -> Result<Vec<String>> {
 
 /// Set the list of masked account IDs
 pub fn set_masked_account_ids(ids: Vec<String>) -> Result<()> {
-    let mut store = load_accounts()?;
+    let _writer = store_writer()?;
+    let mut store = load_accounts_locked()?;
     store.masked_account_ids = ids;
     save_accounts(&store)?;
     Ok(())
@@ -401,7 +469,7 @@ mod tests {
             None,
             None,
             None,
-            format!("id-{suffix}"),
+            id_token_with_account_id(account_id, suffix),
             format!("access-{suffix}"),
             format!("refresh-{suffix}"),
             Some(account_id.into()),
@@ -412,7 +480,7 @@ mod tests {
         AuthDotJson {
             openai_api_key: None,
             tokens: Some(TokenData {
-                id_token: format!("id-{suffix}"),
+                id_token: id_token_with_account_id(account_id, suffix),
                 access_token: format!("access-{suffix}"),
                 refresh_token: format!("refresh-{suffix}"),
                 account_id: Some(account_id.into()),
@@ -429,8 +497,9 @@ mod tests {
     }
 
     fn id_token_with_account_id(account_id: &str, suffix: &str) -> String {
-        let payload =
-            format!(r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#);
+        let payload = format!(
+            r#"{{"sub":"test-user","https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#
+        );
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
         format!("header.{encoded}.{suffix}")
     }
@@ -491,6 +560,7 @@ mod tests {
 
         let mut auth_without_identity = auth("workspace-a", "unknown");
         auth_without_identity.tokens.as_mut().unwrap().account_id = None;
+        auth_without_identity.tokens.as_mut().unwrap().id_token = "unknown".into();
         assert!(!sync_active_account_tokens(
             &mut store,
             &auth_without_identity

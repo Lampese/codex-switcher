@@ -105,6 +105,14 @@ struct PendingRecovery {
 
 static PENDING_RECOVERY: LazyLock<Mutex<PendingRecovery>> =
     LazyLock::new(|| Mutex::new(PendingRecovery::default()));
+static STOP_RECOVERY: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+#[tauri::command]
+pub fn stop_codex_session_recovery() {
+    STOP_RECOVERY.send_replace(true);
+}
+
 static RECOVERY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -154,6 +162,7 @@ fn store_pending_sessions(sessions: Vec<StoppedSession>) -> Result<usize, String
     let _guard = RECOVERY_LOCK
         .try_lock()
         .map_err(|_| "Conversation recovery is already running")?;
+    STOP_RECOVERY.send_replace(false);
     *PENDING_RECOVERY.lock().map_err(|error| error.to_string())? = PendingRecovery {
         sessions,
         ..Default::default()
@@ -206,6 +215,17 @@ async fn resume_pending_sessions(
     .await)
 }
 
+async fn until_stopped<T>(
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    attempt: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|requested| *requested) => None,
+        result = attempt => Some(result),
+    }
+}
+
 async fn recover_sessions<F, Fut>(
     mut sessions: Vec<StoppedSession>,
     mut goals: HashMap<String, GoalRecovery>,
@@ -219,6 +239,7 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    let mut stop = STOP_RECOVERY.subscribe();
     let mut report = SessionRecoveryReport::default();
     // Waiting for two Goal turns can consume the entire shared deadline.
     sessions.sort_by_key(|session| matches!(goals.get(&session.id), Some(GoalRecovery::Open(_))));
@@ -265,7 +286,7 @@ where
             report.skipped.push(session.id);
         } else {
             // Dropping an overdue attempt keeps its receipt and kills any CLI child.
-            let result = tokio::time::timeout_at(deadline, async {
+            let attempt = tokio::time::timeout_at(deadline, async {
                 if let Some(goal) = goal {
                     resume_goal_session(&session, goal, &open_thread).await
                 } else {
@@ -273,8 +294,14 @@ where
                         .await
                         .map(|()| RecoveryConfirmation::Started)
                 }
-            })
-            .await;
+            });
+            let Some(result) = until_stopped(&mut stop, attempt).await else {
+                report.unconfirmed.push(RecoveryNotice {
+                    session_id: session.id,
+                    reason: "Recovery stopped. Check the conversation before retrying. Queued messages may still start.".into(),
+                });
+                continue;
+            };
             match result {
                 Ok(Ok(RecoveryConfirmation::Started)) => report.resumed.push(session.id),
                 Ok(Ok(RecoveryConfirmation::Unconfirmed(reason))) => {
@@ -1486,6 +1513,31 @@ mod tests {
         let error = quota_failure();
         std::fs::write(&path, format!("{old}\n{user}\n{goal}\n{error}\n")).unwrap();
         assert!(read_goal_turn(&path, offset).is_err());
+    }
+
+    #[tokio::test]
+    async fn stress_recovery_interrupts_in_flight_without_dispatching_next() {
+        for _ in 0..30 {
+            let (tx, mut stop) = tokio::sync::watch::channel(false);
+            let mut attempts = 0;
+            let first = super::until_stopped(&mut stop, async {
+                attempts += 1;
+                tx.send_replace(true);
+                std::future::pending::<()>().await
+            });
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), first)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(super::until_stopped(&mut stop, async {
+                attempts += 1;
+            })
+            .await
+            .is_none());
+            assert_eq!(attempts, 1);
+        }
     }
 
     #[tokio::test]

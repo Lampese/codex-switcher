@@ -145,6 +145,7 @@ async function failingRun(options: {
         return 1 as T;
       }
       if (command === "reopen_closed_codex_desktop") {
+        assert.equal(args?.expectedAccountId, options.switchFails || options.closeUnverified ? "source" : "next");
         assert.equal(args?.token, "reopen-1");
         assert.equal(args?.keepMinimized, false);
         assert.equal(args?.recoverGoals, options.switchFails || options.closeUnverified ? undefined : true);
@@ -302,4 +303,13 @@ test("automatic desktop switch preserves conversation recovery when enabled and 
     "prepare_codex_session_recovery",
     "cancel_codex_session_recovery",
   ]);
+});
+
+test("30 simulated token failures reopen only the verified source and never replay a turn", async () => {
+  for (let i = 0; i < 30; i++) {
+    const { events, message } = await failingRun({ switchFails: true });
+    assert.match(message, /token refresh failed.*reopened/);
+    assert.equal(events.filter(event => event === "switch").length, 1);
+    assert.equal(events.filter(event => event === "reopen_closed_codex_desktop").length, 1);
+  }
 });

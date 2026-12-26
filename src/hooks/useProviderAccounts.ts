@@ -10,6 +10,7 @@ import type {
   WarmupOutcome,
 } from "../types";
 import { readCarryChats } from "../lib/claudeChats";
+import { keepProcessInfo } from "../lib/processInfo";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import { createUsageReader, keepValidUsage } from "../lib/usageSchedule";
 
@@ -222,7 +223,7 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
       // A newer check may still fail, so only a newer answer outdates this one
       if (request > shownProcessRequestRef.current && providerRef.current === provider) {
         shownProcessRequestRef.current = request;
-        setProcessInfo(info);
+          setProcessInfo((prev) => keepProcessInfo(prev, info));
       }
       return info;
     } catch (err) {

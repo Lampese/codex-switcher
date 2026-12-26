@@ -10,6 +10,7 @@ import {
 } from "../lib/antigravity";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import { useProviderTimedWarmup } from "./useProviderTimedWarmup";
+import { keepProcessInfo } from "../lib/processInfo";
 
 const CHECK_INTERVAL_MS = 30_000;
 const PROCESS_INTERVAL_MS = 5_000;
@@ -177,7 +178,7 @@ export function useAntigravity(
   const checkProcesses = useCallback(async () => {
     try {
       const info = await invokeBackend<ProviderProcessInfo>("antigravity_check_processes");
-      setProcessInfo(info);
+      setProcessInfo((prev) => keepProcessInfo(prev, info));
       return info;
     } catch (err) {
       console.error("Failed to check Antigravity processes:", err);

@@ -50,7 +50,6 @@ test("available reset credits exclude redeemed and expired rows and sort by expi
 test("reset expiry includes both date and local time", () => {
   assert.equal(
     formatResetCreditDateTime("2026-07-28T08:30:00Z", {
-      locale: "en-US",
       timeZone: "UTC",
     }),
     "Jul 28, 2026, 8:30 AM",

@@ -20,7 +20,8 @@ use crate::types::{
 const CHATGPT_BACKEND_API: &str = "https://chatgpt.com/backend-api";
 const CHATGPT_ACCOUNTS_CHECK_API: &str =
     "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
-const CHATGPT_CODEX_RESPONSES_API: &str = "https://chatgpt.com/backend-api/codex/responses";
+pub(crate) const CHATGPT_CODEX_RESPONSES_API: &str =
+    "https://chatgpt.com/backend-api/codex/responses";
 const OPENAI_API: &str = "https://api.openai.com/v1";
 const CHATGPT_ORIGIN: &str = "https://chatgpt.com";
 
@@ -287,7 +288,7 @@ fn build_warmup_payload(stream: bool, include_max_output_tokens: bool) -> serde_
     payload
 }
 
-fn build_chatgpt_headers(
+pub(crate) fn build_chatgpt_headers(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> Result<HeaderMap> {
@@ -337,7 +338,7 @@ fn build_chatgpt_headers(
     Ok(headers)
 }
 
-fn extract_chatgpt_auth(account: &StoredAccount) -> Result<(&str, Option<&str>)> {
+pub(crate) fn extract_chatgpt_auth(account: &StoredAccount) -> Result<(&str, Option<&str>)> {
     match &account.auth_data {
         AuthData::ChatGPT {
             access_token,

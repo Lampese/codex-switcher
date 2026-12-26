@@ -6,8 +6,7 @@ use tokio::sync::oneshot;
 
 use crate::auth::oauth_server::{start_oauth_login, wait_for_oauth_login, OAuthLoginResult};
 use crate::auth::{
-    add_account, load_accounts, read_current_auth, save_accounts, switch_to_account,
-    AUTH_OPERATION_LOCK,
+    add_account, load_accounts, read_current_auth, save_accounts, AUTH_OPERATION_LOCK,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AuthData, AuthDotJson, OAuthLoginInfo,
@@ -143,7 +142,8 @@ fn save_relogin_with_check(
     new: StoredAccount,
     check_active: impl FnOnce() -> Result<(), String>,
 ) -> Result<StoredAccount, String> {
-    let mut store = load_accounts().map_err(|e| e.to_string())?;
+    let _writer = crate::auth::store_writer().map_err(|e| e.to_string())?;
+    let mut store = crate::auth::load_accounts_locked().map_err(|e| e.to_string())?;
     let active = store.active_account_id.as_deref() == Some(id);
     let account = store
         .accounts
@@ -161,19 +161,11 @@ fn save_relogin_with_check(
     account.subscription_expires_at = new.subscription_expires_at;
     let updated = account.clone();
     if active {
-        // Live auth is the source of truth during reconciliation. Write it first
-        // so an I/O failure cannot later replace renewed tokens with stale ones.
-        switch_to_account(&updated).map_err(|e| {
-            format!("Could not update Codex auth; saved account was not changed: {e}")
-        })?;
+        crate::auth::transaction::commit(&updated, &store, save_accounts)
+            .map_err(|e| format!("Could not renew Codex login: {e:#}"))?;
+    } else {
+        save_accounts(&store).map_err(|e| e.to_string())?;
     }
-    save_accounts(&store).map_err(|e| {
-        if active {
-            format!("Codex login renewed, but saving the account failed: {e}. Refresh usage to sync it again.")
-        } else {
-            e.to_string()
-        }
-    })?;
     Ok(updated)
 }
 
@@ -202,6 +194,7 @@ pub(crate) async fn complete_login_queued(
     let result = async {
         let account = wait_for_oauth_login(rx).await.map_err(|e| e.to_string())?;
         let _queued = queue.lock().await;
+        let _operation = super::lifecycle::enter(None)?;
         let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
         if cancelled.load(Ordering::Relaxed) {
             return Err("OAuth login cancelled".into());

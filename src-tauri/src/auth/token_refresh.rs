@@ -6,7 +6,7 @@ use chrono::Utc;
 use tokio::time::{sleep, Duration};
 
 use super::{
-    load_accounts, read_current_auth, save_accounts, switch_to_account, sync_active_account_tokens,
+    read_current_auth, save_accounts, switch_to_account, sync_active_account_tokens,
     update_account_chatgpt_tokens, AUTH_OPERATION_LOCK,
 };
 use crate::types::{
@@ -134,10 +134,23 @@ async fn refresh_chatgpt_tokens_locked(account: &StoredAccount) -> Result<Stored
     }
 
     // Re-read active state after the network request before touching auth.json.
-    let is_active = load_accounts()?.active_account_id.as_deref() == Some(account.id.as_str());
-    if is_active {
-        if let Err(err) = switch_to_account(&updated) {
-            println!("[Auth] Failed to sync active auth.json after token refresh: {err}");
+    let _writer = super::store_writer()?;
+    if super::load_accounts_locked()?.active_account_id.as_deref() == Some(account.id.as_str()) {
+        // A login outside Switcher may have replaced auth.json while we waited.
+        if let Some(live) = read_current_auth()? {
+            if crate::commands::account::live_auth_matches_account(&current, &live)
+                && live
+                    .tokens
+                    .as_ref()
+                    .is_some_and(|tokens| match &current.auth_data {
+                        AuthData::ChatGPT { refresh_token, .. } => {
+                            tokens.refresh_token == *refresh_token
+                        }
+                        _ => false,
+                    })
+            {
+                switch_to_account(&updated)?;
+            }
         }
     }
 
@@ -157,11 +170,17 @@ fn reconcile_active_account_from_auth(
 }
 
 fn load_account_reconciling_live_auth(account_id: &str) -> Result<(StoredAccount, bool)> {
-    let mut store = load_accounts()?;
+    let _writer = super::store_writer()?;
+    let mut store = super::load_accounts_locked()?;
     let is_active = store.active_account_id.as_deref() == Some(account_id);
 
     if is_active {
-        if let Some(auth) = read_current_auth()? {
+        let live = match read_current_auth() {
+            Ok(auth) => auth,
+            Err(e) if e.is::<serde_json::Error>() => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(auth) = live {
             if reconcile_active_account_from_auth(&mut store, account_id, &auth) {
                 save_accounts(&store)?;
             }
@@ -354,7 +373,7 @@ mod tests {
 
     fn account_jwt(account_id: &str, exp: i64, signature: &str) -> String {
         let payload = URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"exp":{exp},"https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#
+            r#"{{"sub":"test-user","exp":{exp},"https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#
         ));
         format!("header.{payload}.{signature}")
     }

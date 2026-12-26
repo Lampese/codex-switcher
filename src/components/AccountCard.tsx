@@ -1,4 +1,7 @@
-import { useCallback, useState, useRef, useEffect } from "react";
+import type { DashboardRow } from "./AccountList";
+import { SwitcherIcon } from "./SwitcherIcon";
+import { RoutingMatch } from "./RoutingMatch";
+import { useCallback, useLayoutEffect, useState, useRef, useEffect } from "react";
 import type { AccountResetCredits, AccountWithUsage } from "../types";
 import { invokeBackend } from "../lib/platform";
 import { AccountUsageStats } from "./AccountUsageStats";
@@ -14,6 +17,8 @@ const USAGE_STATS_OPEN_STORAGE_KEY_PREFIX = "usage-stats-open:";
 type CodexOnly = "auth_mode" | "subscription_expires_at";
 
 interface AccountCardProps {
+  deletePending?: boolean;
+  dashboard?: DashboardRow;
   /** Accounts of other providers than Codex have no auth mode. */
   account: Omit<AccountWithUsage, CodexOnly> & Partial<Pick<AccountWithUsage, CodexOnly>>;
   /** Shown as the active account, though a switch may still have something to do. */
@@ -35,6 +40,7 @@ interface AccountCardProps {
   appRunning?: boolean;
   warmingUp?: boolean;
   masked?: boolean;
+  searchResult?: boolean;
   onToggleMask?: () => void;
   autoWarmupEnabled?: boolean;
   autoWarmupManagedByAll?: boolean;
@@ -50,8 +56,10 @@ function formatLastRefresh(date: Date | null): string {
   if (diff < 60) return `${diff}s ago`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return date.toLocaleDateString();
+  return date.toLocaleDateString("en-US");
 }
+
+let expiryFormatter: Intl.DateTimeFormat | undefined;
 
 function getSubscriptionStatus(timestamp: string | null | undefined): {
   label: string;
@@ -65,11 +73,12 @@ function getSubscriptionStatus(timestamp: string | null | undefined): {
   }
 
   const expiryDate = new Date(timestamp);
-  const formattedDate = new Intl.DateTimeFormat(undefined, {
+  expiryFormatter ??= new Intl.DateTimeFormat("en-US", {
     month: "short",
     day: "numeric",
     year: "numeric",
-  }).format(expiryDate);
+  });
+  const formattedDate = expiryFormatter.format(expiryDate);
 
   const remainingMs = expiryDate.getTime() - Date.now();
   if (remainingMs <= 0) {
@@ -99,18 +108,10 @@ function getSubscriptionStatus(timestamp: string | null | undefined): {
   };
 }
 
-function BlurredText({ children, blur }: { children: React.ReactNode; blur: boolean }) {
-  return (
-    <span
-      className={`transition-all duration-200 select-none ${blur ? "blur-sm" : ""}`}
-      style={blur ? { userSelect: "none" } : undefined}
-    >
-      {children}
-    </span>
-  );
-}
 
 export function AccountCard({
+  dashboard,
+  deletePending,
   account,
   isCurrent = account.is_active,
   appName = "Codex",
@@ -127,16 +128,50 @@ export function AccountCard({
   switchDisabled,
   appRunning = false,
   warmingUp,
-  masked = false,
+  masked: maskEnabled = false,
+  searchResult = false,
   onToggleMask,
   autoWarmupEnabled = false,
   autoWarmupManagedByAll = false,
   autoWarmupLabel,
   onToggleAutoWarmup,
 }: AccountCardProps) {
+  const [managing, setManaging] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const entry = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (managing) dialog.current?.showModal();
+    else dialog.current?.close();
+  }, [managing]);
+  useEffect(() => { setManaging(false); }, [account.id, !!dashboard]);
+  useLayoutEffect(() => {
+    const row = entry.current;
+    const stack = row?.parentElement;
+    if (!dashboard?.expanded || !row || !stack) return;
+    // Keep the selected row visible as both accordion panels resize.
+    const follow = () => {
+      const area = stack.getBoundingClientRect();
+      const bounds = row.getBoundingClientRect();
+      const delta = bounds.top < area.top || bounds.height > area.height
+        ? bounds.top - area.top : Math.max(0, bounds.bottom - area.bottom);
+      if (Math.abs(delta) >= 1) stack.scrollTop += delta;
+    };
+    follow();
+    const transitions = row.querySelector(".dash-detail")?.getAnimations() ?? [];
+    if (!transitions.length) return;
+    const observer = new ResizeObserver(follow);
+    observer.observe(row);
+    const stop = () => observer.disconnect();
+    void Promise.allSettled(transitions.map(animation => animation.finished)).then(stop);
+    stack.addEventListener("wheel", stop, { once: true });
+    return () => {
+      stop();
+      stack.removeEventListener("wheel", stop);
+    };
+  }, [dashboard?.expanded]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastRefresh, setLastRefresh] = useState<Date | null>(
-    account.usage && !account.usage.error ? new Date() : null
+    () => account.usage && !account.usage.error ? new Date() : null
   );
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState(account.name);
@@ -226,19 +261,6 @@ export function AccountCard({
       ? "API Key"
       : "Unknown";
 
-  const planColors: Record<string, string> = {
-    max: "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-900/30 dark:text-purple-300 dark:border-purple-700",
-    pro: "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-300 dark:border-indigo-700",
-    plus: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-700",
-    team: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-900/30 dark:text-blue-300 dark:border-blue-700",
-    enterprise: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700",
-    free: "bg-gray-50 text-gray-600 border-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-700",
-    api_key: "bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700",
-  };
-
-  const planKey = account.plan_type?.toLowerCase() || (account.auth_mode ? "api_key" : "free");
-  // "max 20x" has the color of "max"
-  const planColorClass = planColors[planKey.split(" ")[0]] || planColors.free;
   const showSubscriptionStatus =
     account.auth_mode === "chat_g_p_t" && account.plan_type?.toLowerCase() !== "free";
   const subscriptionStatus = getSubscriptionStatus(account.subscription_expires_at);
@@ -283,6 +305,7 @@ export function AccountCard({
     setResetCreditsFailures(0);
 
     void loadResetCredits();
+    if (account.auth_mode !== "chat_g_p_t") return;
     const timer = window.setInterval(() => {
       void loadResetCredits();
     }, RESET_CREDITS_REFRESH_INTERVAL_MS);
@@ -291,7 +314,7 @@ export function AccountCard({
       resetRequestSeq.current += 1;
       window.clearInterval(timer);
     };
-  }, [loadResetCredits]);
+  }, [account.auth_mode, loadResetCredits]);
 
   useEffect(() => {
     if (!resetCreditsError || resetCreditsFailures < 1 || resetCreditsFailures > 3) return;
@@ -304,27 +327,16 @@ export function AccountCard({
     return () => window.clearTimeout(timer);
   }, [loadResetCredits, resetCreditsError, resetCreditsFailures]);
 
-  return (
-    <div
-      className={`relative rounded-xl border p-5 transition-all duration-200 ${
-        isCurrent
-          ? "bg-white dark:bg-gray-900 border-emerald-400 shadow-sm"
-          : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600"
-      }`}
-    >
-      {/* Header: only action buttons and plan badge reserve space beside the name.
-          On the narrow cards the reset-credit pill gets a row of its own; on the
-          full-width active card it sits beside the plan badge and wraps to its
-          own line when the window is too narrow for both. */}
-      <div className="mb-3 min-w-0">
+  const masked = maskEnabled && (!searchResult || managing);
+  const controls = (!dashboard || managing) && (
+    <>
+      <div className="sw-identity">
+        <span className="sw-avatar" aria-hidden="true">
+          {masked ? "••" : Array.from(account.name).slice(0, 2).join("").toUpperCase()}
+        </span>
         <div className="mb-1 flex min-w-0 flex-wrap items-center gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            {isCurrent && (
-              <span className="flex h-2 w-2 shrink-0">
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-green-500"></span>
-              </span>
-            )}
-            {isEditing ? (
+            {isEditing && !masked ? (
               <input
                 ref={inputRef}
                 type="text"
@@ -344,7 +356,7 @@ export function AccountCard({
                 }}
                 title={masked ? undefined : `${account.name} — click to rename`}
               >
-                <BlurredText blur={masked}>{account.name}</BlurredText>
+                {masked ? "Hidden account" : account.name}
               </h3>
             )}
           </div>
@@ -357,21 +369,21 @@ export function AccountCard({
               className="p-1 text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 transition-colors disabled:opacity-50"
               title="Refresh usage"
             >
-              <span className={`inline-block h-4 w-4 text-base leading-none ${isRefreshing ? "animate-spin" : ""}`}>↻</span>
+              <span className={isRefreshing ? "block animate-spin" : "block"}><SwitcherIcon name="refresh" /></span>
             </button>
             {/* Eye toggle */}
             {onToggleMask && (
               <button
                 onClick={onToggleMask}
                 className="p-1 text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
-                title={masked ? "Show info" : "Hide info"}
+                title={maskEnabled ? "Show info" : "Hide info"}
               >
-                <MaskIcon masked={masked} />
+                <MaskIcon masked={maskEnabled} />
               </button>
             )}
             {/* Plan badge */}
             <span
-              className={`px-2.5 py-1 text-xs font-medium rounded-full border ${planColorClass}`}
+              className="sw-plan"
             >
               {planDisplay}
             </span>
@@ -384,12 +396,12 @@ export function AccountCard({
           )}
         </div>
 
-        {account.email && (
-          <p className="min-w-0 truncate text-sm text-gray-500 dark:text-gray-400">
-            <BlurredText blur={masked}>{account.email}</BlurredText>
+        {!masked && account.email && account.email !== account.name && (
+          <p className="sw-email truncate">
+            {account.email}
           </p>
         )}
-        {details && <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{details}</p>}
+        {!masked && details && <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{details}</p>}
         {hasResetCredits && compactResetCredits && (
           <div className="mt-1 flex min-w-0 justify-end">
             <ResetCreditsMenu
@@ -412,7 +424,7 @@ export function AccountCard({
       </div>
 
       {/* Usage */}
-      <div className="mb-3">
+      <div className="sw-usage">
         <UsageBar
           usage={account.usage}
           loading={isRefreshing || account.usageLoading}
@@ -421,10 +433,10 @@ export function AccountCard({
       </div>
 
       {account.auth_mode === "chat_g_p_t" && needsRelogin(account.usage?.error) && (
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+        <div className="sw-wide flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
           <span>Your login needs renewing.</span>
           <button
-            onClick={onRelogin}
+            onClick={() => { setManaging(false); onRelogin?.(); }}
             disabled={switching || switchDisabled}
             className="rounded-lg border border-amber-300 px-3 py-1.5 font-medium hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900/40 disabled:opacity-50"
           >
@@ -434,9 +446,9 @@ export function AccountCard({
       )}
 
       {/* Last refresh time */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-3">
+      <div className="sw-meta">
         <div className="text-gray-400 dark:text-gray-500">
-          Last updated: {formatLastRefresh(lastRefresh)}
+          Updated {formatLastRefresh(lastRefresh)}
         </div>
         {showSubscriptionStatus && (
           <div className={`text-right ${subscriptionStatus.className}`}>
@@ -446,23 +458,20 @@ export function AccountCard({
       </div>
 
       {/* Actions */}
-      <div className="flex gap-2 mt-3">
+      <div className="sw-actions">
+        {account.auth_mode === "chat_g_p_t" && <RoutingMatch id={account.id} />}
         {account.is_active ? (
           <button
             disabled
-            className="flex-1 px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border border-gray-200 dark:border-gray-700 cursor-default"
+            className="sw-current"
           >
-            ✓ Active
+            Active
           </button>
         ) : (
           <button
-            onClick={onSwitch}
+            onClick={() => { setManaging(false); onSwitch(); }}
             disabled={switching || switchDisabled || needsSignIn}
-            className={`flex-1 flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-              appRunning
-                ? "bg-blue-100 hover:bg-blue-200 dark:bg-blue-900/30 dark:hover:bg-blue-900/50 text-blue-800 dark:text-blue-300"
-                : "bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900"
-            }`}
+            className="sw-switch"
             title={
               needsSignIn
                 ? `Sign in to this account once in ${appName}, then it can be switched to`
@@ -491,7 +500,7 @@ export function AccountCard({
           }`}
           title={warmingUp ? "Sending warm-up request..." : "Send minimal warm-up request"}
         >
-          ⚡
+          <SwitcherIcon name="bolt" />
         </button>
         {onToggleAutoWarmup && (
           <button
@@ -511,7 +520,7 @@ export function AccountCard({
             }
           >
             <span className="flex items-center gap-1">
-              <span>♻</span>
+              <SwitcherIcon name="refresh" />
               <span>{autoWarmupLabel ?? (autoWarmupEnabled ? "on" : "off")}</span>
             </span>
           </button>
@@ -544,19 +553,72 @@ export function AccountCard({
           className="px-3 py-2 text-sm rounded-lg bg-red-50 dark:bg-red-900/20 hover:bg-red-100 dark:hover:bg-red-900/40 text-red-600 dark:text-red-300 transition-colors"
           title="Remove account"
         >
-          ✕
+          {managing && deletePending ? "Confirm removal" : <SwitcherIcon name="trash" />}
         </button>
       </div>
 
-      {account.auth_mode && (
-        <AccountUsageStats
-          accountId={account.id}
-          enabled={account.auth_mode === "chat_g_p_t"}
-          open={statsOpen}
-          usage={account.usage}
-          usageLoading={account.usageLoading}
-        />
-      )}
-    </div>
+    </>
+  );
+
+  const stats = account.auth_mode && (
+    <AccountUsageStats
+      chart={dashboard?.chart}
+      onManage={() => setManaging(true)}
+      accountId={account.id}
+      enabled={account.auth_mode === "chat_g_p_t"}
+      open={statsOpen && (!dashboard || managing)}
+      usage={account.usage}
+      usageLoading={account.usageLoading}
+    />
+  );
+
+  if (!dashboard) {
+    return <div className="sw-card" data-active={isCurrent}>{controls}{stats}</div>;
+  }
+
+  return (
+    <article ref={entry} className="dash-entry" data-open={dashboard.expanded}>
+      <button className="dash-head" aria-expanded={dashboard.expanded} onClick={dashboard.toggle}>
+        <SwitcherIcon name="chevron" />
+        <span className="dash-avatar" aria-hidden="true">
+          {masked ? "••" : Array.from(account.name).slice(0, 2).join("").toUpperCase()}
+        </span>
+        <span className="dash-who">
+          <b title={masked ? undefined : account.name}>{masked ? "Hidden account" : account.name}</b>
+          <small title={masked ? undefined : account.email || undefined}>
+            {masked ? appName : account.email && account.email !== account.name ? account.email : details || planDisplay || appName}
+          </small>
+        </span>
+        {isCurrent ? <span className="dash-active">Active</span> : <span className="dash-plan">{planDisplay}</span>}
+      </button>
+      <div className="dash-detail" inert={!dashboard.expanded}>
+        <div className="dash-clip">
+          <div className="dash-inside">
+            <UsageBar usage={account.usage} loading={isRefreshing || account.usageLoading} isProvider={!account.auth_mode} />
+            {account.auth_mode === "chat_g_p_t" && <RoutingMatch id={account.id} hideEmpty />}
+            <div className="dash-footer">
+              <button onClick={() => setManaging(true)}>Manage</button>
+              {(!isCurrent || needsSignIn) && (
+                <button onClick={onSwitch} disabled={switching || switchDisabled || needsSignIn}
+                  title={appRunning ? `Close running ${appName} processes and switch account` : undefined}>
+                  {appRunning && <SwitcherIcon name="alert" />}
+                  {switching ? "Switching…" : needsSignIn ? "Sign-in needed" : switchLabel}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+      <dialog className="dash-manage" ref={dialog} aria-label="Manage account"
+        onClose={() => setManaging(false)}>
+        {managing && <div className="dash-manage-title"><h2>Manage account</h2>
+          <button onClick={() => dialog.current?.close()} aria-label="Close account details">✕</button>
+        </div>}
+        <div className="manage-scroll">
+          {controls}
+          {stats}
+        </div>
+      </dialog>
+    </article>
   );
 }

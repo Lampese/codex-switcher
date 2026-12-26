@@ -31,11 +31,18 @@ use commands::{
     set_dock_display_mode, set_masked_account_ids, start_login, switch_account, warmup_account,
     warmup_all_accounts,
 };
+#[cfg(target_os = "macos")]
 use tauri::Emitter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        commands::restore_main_window(app);
+    }));
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -79,6 +86,9 @@ pub fn run() {
             commands::set_tray_title,
             commands::select_tray_tab,
             commands::open_codex_app,
+            commands::lifecycle::begin_codex_transition,
+            commands::lifecycle::end_codex_transition,
+            commands::switch_during_transition,
             commands::get_codex_reopen_info,
             commands::reopen_closed_codex_desktop,
             // Account management
@@ -103,6 +113,8 @@ pub fn run() {
             cancel_login,
             // Usage
             get_usage,
+            commands::routing::check_routing,
+            commands::routing::stop_routing,
             get_account_usage_stats,
             get_account_reset_credits,
             refresh_account_metadata,
@@ -114,6 +126,7 @@ pub fn run() {
             check_codex_processes,
             kill_codex_processes,
             prepare_codex_session_recovery,
+            commands::stop_codex_session_recovery,
             cancel_codex_session_recovery,
             resume_codex_session_recovery,
             open_codex_recovery_conversation,

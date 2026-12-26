@@ -239,7 +239,7 @@ fn main_window(pid: u32, foreground: HWND) -> Option<MainWindow> {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        closed_desktops, restore_window_placements, take_desktops, with_window_placements,
+        closed_desktops, restore_window_placements, ticket_desktops, with_window_placements,
         CapturedDesktop, DesktopTarget, ReopenTicket,
     };
     use super::*;
@@ -398,12 +398,12 @@ mod tests {
                 CapturedDesktop::new(pid, DesktopTarget::WindowsExecutable(executable.clone()));
             desktop.windows_executable = executable.clone();
             let desktops = closed_desktops(with_window_placements(vec![desktop]), &[pid]);
-            let mut ticket = Some(ReopenTicket {
+            let ticket = [ReopenTicket {
                 token: "test".into(),
                 created_at: Instant::now(),
                 desktops,
-            });
-            let desktops = take_desktops(&mut ticket, "test").unwrap();
+            }];
+            let desktops = ticket_desktops(&ticket, "test").unwrap();
             let saved = desktops[0]
                 .window_placement
                 .expect("the reopen ticket should retain main window placement");

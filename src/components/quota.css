@@ -1,0 +1,48 @@
+.sw-track {
+  display: block;
+  border-radius: 8px;
+  --deep: #0756f5;
+  --surface: #399aff;
+  --foam: #36edff;
+}
+
+[data-provider-theme="claude"] .sw-normal {
+  --deep: #c65330;
+  --surface: #fa8d54;
+  --foam: #ffe4bb;
+}
+[data-provider-theme="antigravity"] .sw-normal {
+  --deep: #693af2;
+  --surface: #9681ff;
+  --foam: #79ecff;
+}
+
+.sw-track.sw-low {
+  --deep: #e69805;
+  --surface: #ffd13b;
+  --foam: #fff59b;
+}
+
+.sw-track.sw-critical {
+  --deep: #db1732;
+  --surface: #ff5358;
+  --foam: #ffb799;
+}
+
+.sw-track::before {
+  content: "";
+  display: block;
+  width: var(--remaining);
+  height: 6px;
+  border-radius: inherit;
+  background:
+    radial-gradient(circle at 9px 58%, transparent 1px, #fff7 1.4px, transparent 2px) right / 49px 100%,
+    radial-gradient(circle at 4px 35%, #fff9 .5px, transparent 1.2px) right / 31px 100%,
+    linear-gradient(#ffffff40, transparent 36%, #0001 68%, #ffffff30),
+    linear-gradient(95deg, var(--surface), var(--deep) 46%, var(--surface) 81%, var(--foam));
+  box-shadow: inset 0 0 2px #ffffff80;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sw-track::before { transition: width .3s; }
+}

@@ -142,6 +142,42 @@ fn process_details(
     )))
 }
 
+pub(super) fn process_exists(pid: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    match open_process(pid) {
+        Some(handle) => !has_exited(handle.as_raw_handle()),
+        None => std::io::Error::last_os_error().raw_os_error() != Some(87),
+    }
+}
+
+#[cfg(not(test))]
+pub(super) fn recently_started(pid: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let Some(handle) = open_process(pid) else {
+        return false;
+    };
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    let seconds = (ticks / 10_000_000).saturating_sub(11_644_473_600);
+    chrono::Utc::now().timestamp().abs_diff(seconds as i64) < 20
+}
+
 fn open_process(process_id: u32) -> Option<OwnedHandle> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
     (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })

@@ -71,6 +71,7 @@ export async function runAutomaticDesktopSwitch(options: {
   autoResumeSessions: boolean;
   isAutoSwitchEnabled: () => boolean;
   invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+  onReopenFailure?: (token: string, accountId: string) => void;
   closeProcesses: (
     reopenDesktop: boolean,
     forceClose: boolean,
@@ -121,6 +122,7 @@ export async function runAutomaticDesktopSwitch(options: {
       async () => {
         const activeBeforeSwitch = await invoke<AccountInfo | null>("get_live_active_account_info");
         if (activeBeforeSwitch?.id !== sourceId) throw new Error("The active account changed before switching");
+        if (!isAutoSwitchEnabled()) throw new Error("Auto-switch was turned off before switching");
         await switchAccount(accountId, sourceId);
         showToast(`Switched account after ${forceClose ? "force closing" : "closing"} Codex.`);
       },
@@ -130,6 +132,9 @@ export async function runAutomaticDesktopSwitch(options: {
           ...desktopReopenArgs(token),
           recoverGoals: preparedRecoveryCount > 0,
           expectedAccountId: accountId,
+        }).catch(error => {
+          options.onReopenFailure?.(token, accountId);
+          throw error;
         });
         reopened = true;
         showToast("Account switched. Codex desktop reopened.");
@@ -161,7 +166,7 @@ export async function runAutomaticDesktopSwitch(options: {
     let message = formatError(err);
     // Nobody may be at the computer, so do not leave Codex closed.
     if (pendingReopenToken) {
-      message += await invoke("reopen_closed_codex_desktop", desktopReopenArgs(pendingReopenToken)).then(
+      message += await invoke("reopen_closed_codex_desktop", { ...desktopReopenArgs(pendingReopenToken), expectedAccountId: sourceId }).then(
         () => ". Codex desktop was reopened",
         (reopenErr) => `. Codex desktop could not be reopened: ${formatError(reopenErr)}`,
       );

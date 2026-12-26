@@ -3,6 +3,61 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+trait BoundedCommand {
+    fn bounded_output(&mut self) -> std::io::Result<std::process::Output>;
+}
+impl BoundedCommand for Command {
+    fn bounded_output(&mut self) -> std::io::Result<std::process::Output> {
+        bounded_output(self)
+    }
+}
+
+pub(super) fn bounded_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    // Drain both streams while waiting. A descendant inheriting the pipe must
+    // not keep the caller blocked after its parent exits.
+    fn drain(
+        mut stream: impl Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let result = stream.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(result);
+        });
+        rx
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let timeout = || std::io::Error::new(std::io::ErrorKind::TimedOut, "System command timed out");
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Err(timeout());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.recv_timeout(remaining()).map_err(|_| timeout())??,
+        stderr: stderr.recv_timeout(remaining()).map_err(|_| timeout())??,
+    })
+}
+
 #[path = "desktop_reopen.rs"]
 mod desktop_reopen;
 pub use desktop_reopen::*;
@@ -73,7 +128,10 @@ const CODEX_RUNNING_SWITCH_BLOCKED_PREFIX: &str = "Cannot switch accounts while 
 /// Check for running Codex processes
 #[tauri::command]
 pub async fn check_codex_processes() -> Result<CodexProcessInfo, String> {
-    let (pids, bg_count) = find_codex_processes().map_err(|e| e.to_string())?;
+    let (pids, bg_count) = tokio::task::spawn_blocking(find_codex_processes)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let count = pids.len();
 
     Ok(CodexProcessInfo {
@@ -120,11 +178,22 @@ fn find_codex_sessions() -> Result<Vec<u32>, String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(all(windows, not(test)))]
+pub(super) fn ensure_no_windows_terminal() -> Result<(), String> {
+    let processes = read_windows_codex_processes().map_err(|e| e.to_string())?;
+    if !select_windows_cli_pids(&processes, desktop_reopen::has_desktop_resources).is_empty() {
+        return Err(
+            "Close Codex terminal sessions before switching. Codex Desktop was left open.".into(),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_no_codex_sessions() -> Result<(), String> {
     if find_codex_sessions()?.is_empty() {
         Ok(())
     } else {
-        Err("A Codex session is still running; automatic switch cancelled".into())
+        Err("A Codex session is still running. Switch cancelled".into())
     }
 }
 
@@ -139,7 +208,9 @@ pub async fn kill_codex_processes(
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
     require_all_desktops: Option<bool>,
+    operation_id: Option<String>,
 ) -> Result<KillCodexProcessesResult, String> {
+    let _operation = super::lifecycle::enter(operation_id.as_deref())?;
     tokio::task::spawn_blocking(move || {
         close_codex_processes_blocking(
             reopen_desktop.unwrap_or(false),
@@ -169,7 +240,7 @@ fn close_codex_processes_blocking(
                 .map_err(|e| e.to_string())
         },
         desktop_reopen::capture_desktops,
-        terminate_codex_processes,
+        |pids, desktops, force| terminate_codex_processes(pids, desktops, force, reopen_desktop),
     )
 }
 
@@ -207,23 +278,35 @@ fn close_codex_processes_with(
     } else {
         desktops
     };
-    Ok(terminate(&pids, desktops, force_close))
+    let mut result = terminate(&pids, desktops, force_close);
+    if !reopen_desktop {
+        result.reopen_token = None;
+    }
+    Ok(result)
 }
 
 fn terminate_codex_processes(
     pids: &[u32],
     desktops: Vec<desktop_reopen::CapturedDesktop>,
     force_close: bool,
+    reopen: bool,
 ) -> KillCodexProcessesResult {
     let targeted_count = pids.len();
-    let mut killed_pids = Vec::new();
-    let mut failed_pids = Vec::new();
 
     #[cfg(target_os = "macos")]
     let mut admin_targets: Vec<u32> = Vec::new();
 
     #[cfg(unix)]
     let snapshot = read_unix_process_snapshot();
+    #[cfg(unix)]
+    if snapshot.is_none() {
+        return KillCodexProcessesResult {
+            targeted_count,
+            killed_pids: vec![],
+            failed_pids: pids.to_vec(),
+            reopen_token: None,
+        };
+    }
 
     #[cfg(unix)]
     let targets = expand_process_targets(pids, snapshot.as_ref());
@@ -266,54 +349,30 @@ fn terminate_codex_processes(
             continue;
         }
 
-        if close_process(pid, force_close) {
-            killed_pids.push(pid);
-        } else {
-            failed_pids.push(pid);
+        let _sent = close_process(pid, force_close);
+        #[cfg(target_os = "macos")]
+        if !_sent {
+            admin_targets.push(pid);
         }
     }
 
     #[cfg(target_os = "macos")]
-    {
-        admin_targets.extend(failed_pids.iter().copied());
+    if !admin_targets.is_empty() {
         admin_targets.sort_unstable();
         admin_targets.dedup();
-
-        let mut still_failed = Vec::new();
-        if close_processes_with_admin_privileges(&admin_targets, force_close) {
-            for pid in admin_targets.iter().copied() {
-                if process_exists(pid) {
-                    still_failed.push(pid);
-                } else if !killed_pids.contains(&pid) {
-                    killed_pids.push(pid);
-                }
-            }
-        } else {
-            still_failed.extend(
-                admin_targets
-                    .iter()
-                    .copied()
-                    .filter(|pid| process_exists(*pid)),
-            );
-        }
-        failed_pids = still_failed;
+        let _ = close_processes_with_admin_privileges(&admin_targets, force_close);
     }
 
-    if !force_close {
-        wait_for_processes_to_exit(&targets, Duration::from_secs(8));
-        killed_pids = targets
-            .iter()
-            .copied()
-            .filter(|pid| !process_exists(*pid))
-            .collect();
-        failed_pids = targets
-            .iter()
-            .copied()
-            .filter(|pid| process_exists(*pid))
-            .collect();
-    }
+    // A successful signal is not proof of exit. Classify each PID once after waiting.
+    wait_for_processes_to_exit(&targets, Duration::from_secs(8), process_exists);
+    let (failed_pids, killed_pids): (Vec<_>, Vec<_>) =
+        targets.into_iter().partition(|pid| process_exists(*pid));
 
-    let reopen_token = desktop_reopen::remember_closed_desktops(desktops, &killed_pids);
+    let reopen_token = if reopen {
+        desktop_reopen::remember_closed_desktops(desktops, &killed_pids)
+    } else {
+        None
+    };
     KillCodexProcessesResult {
         targeted_count,
         killed_pids,
@@ -393,9 +452,12 @@ fn expand_process_targets(root_pids: &[u32]) -> Vec<u32> {
 fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
     let output = Command::new("ps")
         .args(["-axo", "pid=,ppid=,uid="])
-        .output()
+        .bounded_output()
         .ok()?;
 
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut children_by_parent = HashMap::new();
     let mut uid_by_pid = HashMap::new();
@@ -426,6 +488,9 @@ fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
         uid_by_pid.insert(pid, uid);
     }
 
+    if uid_by_pid.is_empty() {
+        return None;
+    }
     Some(UnixProcessSnapshot {
         children_by_parent,
         uid_by_pid,
@@ -438,8 +503,8 @@ fn close_process(pid: u32, force: bool) -> bool {
         let killed = Command::new("/bin/kill")
             .arg(if force { "-9" } else { "-TERM" })
             .arg(pid.to_string())
-            .status()
-            .map(|status| status.success())
+            .bounded_output()
+            .map(|output| output.status.success())
             .unwrap_or(false);
         return killed || !process_exists(pid);
     }
@@ -453,8 +518,8 @@ fn close_process(pid: u32, force: bool) -> bool {
         }
         let killed = command
             .args(["/T", "/PID", &pid.to_string()])
-            .status()
-            .map(|status| status.success())
+            .bounded_output()
+            .map(|output| output.status.success())
             .unwrap_or(false);
         return killed || !process_exists(pid);
     }
@@ -483,8 +548,8 @@ fn close_processes_with_admin_privileges(pids: &[u32], force: bool) -> bool {
     Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)
-        .status()
-        .map(|status| status.success())
+        .bounded_output()
+        .map(|output| output.status.success())
         .unwrap_or(false)
 }
 
@@ -492,23 +557,31 @@ fn close_processes_with_admin_privileges(pids: &[u32], force: bool) -> bool {
 fn request_macos_codex_quit() -> bool {
     Command::new("/usr/bin/osascript")
         .args(["-e", r#"tell application id "com.openai.codex" to quit"#])
-        .status()
-        .map(|status| status.success())
+        .bounded_output()
+        .map(|output| output.status.success())
         .unwrap_or(false)
 }
 
-fn wait_for_processes_to_exit(pids: &[u32], timeout: Duration) {
+fn wait_for_processes_to_exit(
+    pids: &[u32],
+    timeout: Duration,
+    exists: impl Fn(u32) -> bool,
+) -> bool {
     let started = Instant::now();
-    while pids.iter().any(|pid| process_exists(*pid)) && started.elapsed() < timeout {
+    while pids.iter().any(|pid| exists(*pid)) {
+        if started.elapsed() >= timeout {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
+    true
 }
 
 #[cfg(target_os = "macos")]
 fn current_unix_uid() -> Option<u32> {
     Command::new("id")
         .arg("-u")
-        .output()
+        .bounded_output()
         .ok()
         .and_then(|output| {
             if output.status.success() {
@@ -525,28 +598,19 @@ fn current_unix_uid() -> Option<u32> {
 fn process_exists(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        return Command::new("ps")
-            .arg("-p")
-            .arg(pid.to_string())
-            .args(["-o", "pid="])
-            .output()
-            .map(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .split_whitespace()
-                        .any(|value| value == pid.to_string())
-            })
-            .unwrap_or(false);
+        // Signal zero checks liveness without sending a signal. A permission
+        // error still means that the process may be running.
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        return pid <= 0
+            || unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
     }
 
     #[cfg(windows)]
     {
-        return Command::new("tasklist")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-            .unwrap_or(false);
+        return super::windows_native::process_exists(pid);
     }
 
     #[allow(unreachable_code)]
@@ -559,15 +623,20 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
     {
         let mut pids = Vec::new();
         let mut bg_count = 0;
-        let process_names = read_unix_process_names();
+        let process_names = read_unix_process_names()?;
 
         // Include TTY so we can distinguish interactive CLI sessions from
         // background helper processes such as lingering app-server instances.
         let output = Command::new("ps")
             .args(["-axo", "pid=,tty=,command="])
-            .output();
+            .bounded_output();
 
-        if let Ok(output) = output {
+        {
+            let output = output?;
+            anyhow::ensure!(
+                output.status.success() && !output.stdout.is_empty(),
+                "Could not inspect running processes"
+            );
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
                 let line = line.trim();
@@ -657,12 +726,15 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
 }
 
 #[cfg(unix)]
-fn read_unix_process_names() -> HashMap<u32, String> {
-    let Ok(output) = Command::new("ps").args(["-axo", "pid=,ucomm="]).output() else {
-        return HashMap::new();
-    };
-
-    String::from_utf8_lossy(&output.stdout)
+fn read_unix_process_names() -> anyhow::Result<HashMap<u32, String>> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,ucomm="])
+        .bounded_output()?;
+    anyhow::ensure!(
+        output.status.success() && !output.stdout.is_empty(),
+        "Could not read process names"
+    );
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
             let mut parts = line.trim().splitn(2, char::is_whitespace);
@@ -670,7 +742,7 @@ fn read_unix_process_names() -> HashMap<u32, String> {
             let name = parts.next()?.trim();
             (!name.is_empty()).then(|| (pid, name.to_string()))
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(unix)]
@@ -743,7 +815,7 @@ fn find_windows_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
 }
 
 // The post-switch cleanup must never touch regular Codex CLI or desktop app PIDs.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub(super) fn find_windows_ide_codex_helper_pids() -> anyhow::Result<Vec<u32>> {
     Ok(select_windows_ide_codex_helper_pids(
         &read_windows_codex_processes()?,
@@ -837,7 +909,7 @@ Get-CimInstance -ClassName Win32_Process -Filter "Name='Codex.exe' OR Name='Chat
             "-Command",
             POWERSHELL_SCRIPT,
         ])
-        .output()
+        .bounded_output()
         .context("failed to query Windows process list")?;
 
     if !output.status.success() {
@@ -894,7 +966,15 @@ fn classify_windows_codex_processes(processes: &[WindowsCodexProcess]) -> (Vec<u
                 command.contains("resources\\codex.exe") && command.contains("app-server")
             });
 
-        if has_window || has_renderer || has_app_server {
+        #[cfg(all(windows, not(test)))]
+        let starting = !has_window
+            && !has_renderer
+            && !has_app_server
+            && desktop_reopen::is_desktop_install(process)
+            && super::windows_native::recently_started(process.process_id);
+        #[cfg(any(not(windows), test))]
+        let starting = false;
+        if has_window || has_renderer || has_app_server || starting {
             active_pids.push(process.process_id);
         } else {
             // Ignore stale helper trees left behind after the window has already closed.
@@ -1451,6 +1531,39 @@ mod tests {
     }
 
     #[test]
+    fn stress_close_modes_with_injected_processes() {
+        for i in 0..100 {
+            let force = i % 2 == 0;
+            let result = super::close_codex_processes_with(
+                false,
+                force,
+                false,
+                || Ok(vec![101]),
+                |_| Ok(vec![]),
+                |pids, _, mode| {
+                    assert_eq!(mode, force);
+                    super::KillCodexProcessesResult {
+                        targeted_count: pids.len(),
+                        killed_pids: pids.to_vec(),
+                        failed_pids: vec![],
+                        reopen_token: Some("unused".into()),
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(result.killed_pids, vec![101]);
+            assert!(result.reopen_token.is_none());
+        }
+        for _ in 0..30 {
+            assert!(!super::wait_for_processes_to_exit(
+                &[101],
+                std::time::Duration::ZERO,
+                |_| true
+            ));
+        }
+    }
+
+    #[test]
     fn automatic_close_rejects_mixed_desktop_and_terminal_sessions_before_termination() {
         let mut terminated = false;
         let err = super::close_codex_processes_with(
@@ -1555,9 +1668,23 @@ where
 /// Open the Codex desktop app if it is installed.
 #[tauri::command]
 pub async fn open_codex_app() -> Result<(), String> {
-    tokio::task::spawn_blocking(open_codex_app_blocking)
-        .await
-        .map_err(|e| e.to_string())?
+    let _operation = super::lifecycle::enter(None)?;
+    let _auth = crate::auth::AUTH_OPERATION_LOCK.lock().await;
+    tokio::task::spawn_blocking(|| {
+        if desktop_reopen::ready_desktops()?.is_empty() {
+            if find_codex_processes()
+                .map_err(|e| e.to_string())?
+                .0
+                .is_empty()
+            {
+                open_codex_app_blocking()?;
+            }
+            desktop_reopen::wait_until_ready()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn open_codex_app_blocking() -> Result<(), String> {
@@ -1601,8 +1728,8 @@ fn open_codex_app_blocking() -> Result<(), String> {
 
 fn command_succeeds(command: &mut Command) -> bool {
     command
-        .status()
-        .map(|status| status.success())
+        .bounded_output()
+        .map(|output| output.status.success())
         .unwrap_or(false)
 }
 
@@ -1681,6 +1808,7 @@ fn spawn_windows_codex_exe(path: &std::path::Path) -> bool {
 #[cfg(windows)]
 fn open_windows_registered_app() -> bool {
     let script = r#"
+$ErrorActionPreference = 'Stop'
 $app = Get-StartApps |
   Where-Object {
     $name = [string]$_.Name

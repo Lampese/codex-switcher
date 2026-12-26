@@ -22,6 +22,7 @@ tauri-plugin-updater = "2.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+tempfile = "3"
 reqwest = { version = "0.12", features = ["json"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -52,6 +53,7 @@ sha1 = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 aes-gcm = "0.10"
+tauri-plugin-single-instance = "2"
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
