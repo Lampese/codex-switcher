@@ -1,9 +1,11 @@
 //! Local OAuth server for handling ChatGPT login flow
 
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -25,6 +27,7 @@ const DEFAULT_PORT: u16 = REGISTERED_PORTS[0]; // Same as official Codex
 /// Defaults to loopback; set e.g. `0.0.0.0` when the app runs in a container
 /// and the browser callback is published on host loopback.
 const BIND_HOST_ENV: &str = "CODEX_SWITCHER_OAUTH_HOST";
+const CALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// PKCE codes for OAuth
 #[derive(Debug, Clone)]
@@ -144,28 +147,36 @@ pub struct OAuthLoginResult {
     pub account: StoredAccount,
 }
 
-/// Start the OAuth login flow
-pub async fn start_oauth_login(
-    account_name: String,
-) -> Result<(
+type OAuthLogin = (
     OAuthLoginInfo,
     oneshot::Receiver<Result<OAuthLoginResult>>,
     Arc<AtomicBool>,
-)> {
+);
+
+/// Start the OAuth login flow
+pub async fn start_oauth_login(account_name: String) -> Result<OAuthLogin> {
+    let configured = std::env::var(BIND_HOST_ENV).ok();
+    start_oauth_login_on(account_name, configured.as_deref()).await
+}
+
+async fn start_oauth_login_on(
+    account_name: String,
+    configured: Option<&str>,
+) -> Result<OAuthLogin> {
     let pkce = generate_pkce();
     let state = generate_state();
 
     println!("[OAuth] Starting login for account: {account_name}");
     println!("[OAuth] PKCE challenge: {}", &pkce.code_challenge[..20]);
 
-    let server = start_callback_server()?;
+    let server = start_callback_server(configured).await?;
 
     let actual_port = match server.server_addr().to_ip() {
         Some(addr) => addr.port(),
         None => anyhow::bail!("Failed to determine server port"),
     };
 
-    let redirect_uri = format!("http://127.0.0.1:{actual_port}/auth/callback");
+    let redirect_uri = format!("http://{}:{actual_port}/auth/callback", Ipv4Addr::LOCALHOST);
     let auth_url = build_authorize_url(DEFAULT_ISSUER, CLIENT_ID, &redirect_uri, &pkce, &state);
 
     println!("[OAuth] Server started on port {actual_port}");
@@ -203,21 +214,39 @@ pub async fn start_oauth_login(
     Ok((login_info, rx, cancelled))
 }
 
-fn callback_host(configured: Option<&str>) -> &str {
-    configured
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .unwrap_or("127.0.0.1")
+fn callback_host(configured: Option<&str>) -> Result<Ipv4Addr> {
+    // The registered redirect always targets IPv4 loopback. A successful
+    // bind on ::1 or a different interface could send the code elsewhere.
+    let host = configured.unwrap_or_default().trim();
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" {
+        Ok(Ipv4Addr::LOCALHOST)
+    } else if host == "0.0.0.0" {
+        Ok(Ipv4Addr::UNSPECIFIED)
+    } else {
+        anyhow::bail!("{BIND_HOST_ENV} must cover IPv4 loopback (localhost, 127.0.0.1 or 0.0.0.0)")
+    }
 }
 
-fn start_callback_server() -> Result<Server> {
-    let configured = std::env::var(BIND_HOST_ENV).ok();
-    let host = callback_host(configured.as_deref());
-    bind_registered_port(|port| Server::http(format!("{host}:{port}"))).map_err(|err| {
+async fn start_callback_server(configured: Option<&str>) -> Result<Server> {
+    let host = callback_host(configured)?;
+    // A cancelled login can still be in recv_timeout. Try both ports immediately,
+    // then allow one polling interval plus a little time for socket teardown.
+    let deadline = Instant::now() + CALLBACK_POLL_INTERVAL + Duration::from_millis(250);
+    let listener = loop {
+        match bind_registered_port(|port| TcpListener::bind((host, port))) {
+            Err(err) if err.kind() == ErrorKind::AddrInUse && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => break result,
+        }
+    }
+    .map_err(|err| {
         anyhow::anyhow!(
             "Could not bind OAuth callback on {host} at ports {REGISTERED_PORTS:?}: {err}"
         )
-    })
+    })?;
+    Server::from_listener(listener, None)
+        .map_err(|err| anyhow::anyhow!("Could not start OAuth callback server: {err}"))
 }
 
 fn bind_registered_port<T, E>(mut bind: impl FnMut(u16) -> Result<T, E>) -> Result<T, E> {
@@ -234,7 +263,7 @@ async fn run_oauth_server(
     cancelled: Arc<AtomicBool>,
 ) -> Result<OAuthLoginResult> {
     let timeout = Duration::from_secs(600); // 10 minute timeout
-    let start = std::time::Instant::now();
+    let start = Instant::now();
 
     loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -246,7 +275,7 @@ async fn run_oauth_server(
         }
 
         // Use recv_timeout to allow checking the timeout
-        let request = match server.recv_timeout(Duration::from_secs(1)) {
+        let request = match server.recv_timeout(CALLBACK_POLL_INTERVAL) {
             Ok(Some(req)) => req,
             Ok(None) => continue,
             Err(_) => continue,
@@ -424,10 +453,73 @@ mod callback_tests {
     use super::*;
 
     #[test]
-    fn blank_bind_host_uses_loopback() {
-        assert_eq!(callback_host(None), "127.0.0.1");
-        assert_eq!(callback_host(Some("  ")), "127.0.0.1");
-        assert_eq!(callback_host(Some(" 0.0.0.0 ")), "0.0.0.0");
+    fn callback_host_must_cover_ipv4_loopback() {
+        for host in [None, Some("  "), Some(" LocalHost "), Some("127.0.0.1")] {
+            assert_eq!(callback_host(host).unwrap(), Ipv4Addr::LOCALHOST);
+        }
+        assert_eq!(
+            callback_host(Some(" 0.0.0.0 ")).unwrap(),
+            Ipv4Addr::UNSPECIFIED
+        );
+        for host in ["::1", "[::1]", "::", "127.0.0.2", "192.0.2.1"] {
+            assert!(callback_host(Some(host))
+                .unwrap_err()
+                .to_string()
+                .contains(BIND_HOST_ENV));
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_fallback_receives_redirect_after_immediate_retry() {
+        let _busy = TcpListener::bind("127.0.0.1:1455").unwrap();
+        let login = || start_oauth_login_on("test".into(), Some("localhost"));
+        let fallback = TcpListener::bind("127.0.0.1:1457").unwrap();
+        let blocked = tokio::time::timeout(Duration::from_secs(5), login())
+            .await
+            .expect("binding must stop retrying if both ports stay busy");
+        assert!(blocked.is_err_and(|err| err.to_string().contains("Could not bind")));
+        drop(fallback);
+
+        let (first, previous, cancelled) = login().await.unwrap();
+        assert_eq!(first.callback_port, 1457);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        // Ensure the server is running and waiting for the real callback.
+        let probe = client.get("http://127.0.0.1:1457/").send().await.unwrap();
+        assert_eq!(probe.status(), 404);
+        drop(probe);
+        cancelled.store(true, Ordering::Relaxed);
+
+        let (second, result, _) = login().await.unwrap();
+        assert_eq!(second.callback_port, 1457);
+        let redirect = url::Url::parse(&second.auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(redirect, "http://127.0.0.1:1457/auth/callback");
+        // Exercise the callback without exchanging a code with the provider.
+        let response = client
+            .get(redirect)
+            .query(&[("error", "access_denied")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert!(response.text().await.unwrap().contains("access_denied"));
+        for (rx, expected) in [(previous, "cancelled"), (result, "access_denied")] {
+            let outcome = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(outcome.is_err_and(|err| err.to_string().contains(expected)));
+        }
     }
 
     #[test]
