@@ -329,6 +329,7 @@ function App() {
   const autoSwitchEnabledRef = useRef(autoSwitchEnabled);
   autoSwitchEnabledRef.current = autoSwitchEnabled;
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
+  const [codexCloseError, setCodexCloseError] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const forceCloseInFlightRef = useRef(false);
   const providerSwitchInFlightRef = useRef(false);
@@ -882,9 +883,12 @@ function App() {
     }
   };
 
-  const handleForceCloseConfirm = async () => {
+  const handleForceCloseConfirm = async (forceNow = false) => {
     if (forceCloseInFlightRef.current || desktopReopen.checking) return;
     forceCloseInFlightRef.current = true;
+    const forceClose = forceNow || codexClose.forceClose;
+    let isStillRunning = false;
+    setCodexCloseError(null);
     const accountId = pendingSwitchAccountId;
     const shouldReopen = desktopReopen.available && desktopReopen.reopen;
     let preparedRecoveryCount = 0;
@@ -901,15 +905,22 @@ function App() {
         showWarmupToast(`Could not save preference: ${formatWarmupError(err)}`, true);
       }
       try {
-        codexClose.rememberSelection();
+        // The Force close button counts for this time only.
+        if (!forceNow) codexClose.rememberSelection();
       } catch (err) {
         showWarmupToast(`Could not save close preference: ${formatWarmupError(err)}`, true);
       }
       closeStarted = true;
-      const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
+      const result = await closeCodexProcesses(shouldReopen, forceClose);
       if (!result?.processInfo?.can_switch) {
         if (preparedRecoveryCount > 0) {
           await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
+        }
+        if (result?.processInfo) {
+          isStillRunning = true;
+          setCodexCloseError(forceClose
+            ? "Codex is still running. Close it in Task Manager, then try again."
+            : "Codex is still running, possibly hidden in the system tray. Use Force close to stop it.");
         }
         return;
       }
@@ -919,7 +930,7 @@ function App() {
         accountId ? async () => {
           setSwitchingId(accountId);
           await switchAccount(accountId);
-          showWarmupToast(`Switched account after ${codexClose.forceClose ? "force closing" : "closing"} Codex.`);
+          showWarmupToast(`Switched account after ${forceClose ? "force closing" : "closing"} Codex.`);
         } : null,
         async (token) => {
           try {
@@ -960,7 +971,8 @@ function App() {
         ? `Switch failed after closing Codex: ${formatWarmupError(err)}`
         : `Could not check running conversations, so Codex was left open and the account was not switched: ${formatWarmupError(err)}`, true);
     } finally {
-      setPendingSwitchAccountId(null);
+      // The dialog stays open then, still for the same account.
+      if (!isStillRunning) setPendingSwitchAccountId(null);
       setSwitchingId(null);
       setIsCompletingForceClose(false);
       forceCloseInFlightRef.current = false;
@@ -2202,11 +2214,14 @@ function App() {
           isClosing={isForceClosingCodex}
           busy={isForceClosingCodex || autoSwitcher.busy}
           reopenNote="Terminal and IDE sessions will not reopen."
+          error={codexCloseError}
           onCancel={() => {
             setPendingSwitchAccountId(null);
+            setCodexCloseError(null);
             setForceCloseConfirmOpen(false);
           }}
           onConfirm={() => void handleForceCloseConfirm()}
+          onForceClose={() => void handleForceCloseConfirm(true)}
         >
           {pendingSwitchAccount && (
             <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
