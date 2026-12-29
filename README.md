@@ -381,13 +381,13 @@ also avoids refreshing the active account while Codex or ChatGPT is running;
 close the running app before switching accounts.
 
 If an older Codex Switcher version already saved an invalid refresh token, use
-**Re-login** on that card to renew it in place, or remove and re-add it once. An
+**Sign in again** on that card to renew it in place, or remove and re-add it once. An
 invalidated token cannot be recovered locally.
 
-### Re-login after an authentication error
+### Sign in again after an authentication error
 
-When a saved ChatGPT login expires, choose **Re-login** on the account card,
-select **Start re-login** and open the link. Sign in as the original user in
+When a saved ChatGPT login expires, choose **Sign in again** on the account card,
+select **Generate Login Link** and open the link. Sign in as the original user in
 the same workspace. Your saved name, ID and preferences stay intact.
 
 If a manual switch failed because the login expired, Switcher offers the

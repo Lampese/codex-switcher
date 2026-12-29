@@ -690,10 +690,10 @@ function App() {
     }
   };
 
-  const showWarmupToast = useCallback((message: string, isError = false) => {
+  const showWarmupToast = useCallback((message: string, isError = false, duration = isError ? 10000 : 2500) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setWarmupToast({ message, isError });
-    toastTimerRef.current = setTimeout(() => setWarmupToast(null), isError ? 10000 : 2500);
+    toastTimerRef.current = setTimeout(() => setWarmupToast(null), duration);
   }, []);
 
   const formatWarmupError = useCallback((err: unknown) => {
@@ -795,7 +795,7 @@ function App() {
           const accountId = event.payload?.accountId;
           if (accountId && switchNeedsLogin(event.payload.error)) {
             if (!offerSwitchLogin(accountId, event.payload.error)) {
-              showWarmupToast(t("Re-login on the account card before switching."), true);
+              showWarmupToast(t("Sign in again from the account card before switching."), true);
             }
             return;
           }
@@ -983,7 +983,7 @@ function App() {
       setSwitchingId(retry.accountId);
       const switched = await retryRenewedSwitch(retry, savedId, checkProcesses, switchAccount);
       if (!switched) {
-        showWarmupToast(t("Login saved. Switch manually after checking that Codex is closed."), true);
+        showWarmupToast(t("Login saved. Switch manually after checking that Codex is closed."), false, 7000);
         return;
       }
       showWarmupToast(t("Login saved and account switched."));
@@ -997,7 +997,13 @@ function App() {
         }
       }
     } catch (err) {
-      showWarmupToast(t("Login saved. Switch failed: {0}", formatWarmupError(err)), true);
+      const reason = formatWarmupError(err);
+      showWarmupToast(
+        switchNeedsLogin(err)
+          ? t("The new login was rejected. Check the account before switching again.")
+          : t("Login saved. Switch failed: {0}", t(reason)),
+        true,
+      );
     } finally {
       setSwitchingId(null);
       void loadAccounts().then(refreshUsage).catch(() => {});
@@ -2216,10 +2222,11 @@ function App() {
       {/* Warm-up Toast */}
       {warmupToast && (
         <div
-          className={`fixed bottom-20 left-1/2 -translate-x-1/2 px-4 py-3 rounded-lg shadow-lg text-sm ${
+          role={warmupToast.isError ? "alert" : "status"}
+          className={`pointer-events-none fixed bottom-24 left-1/2 z-40 w-max max-w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 rounded-lg border px-4 py-3 text-balance text-center text-sm shadow-lg [overflow-wrap:anywhere] ${
             warmupToast.isError
-              ? "bg-red-600 text-white"
-              : "bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-900/30 dark:text-amber-200 dark:border-amber-700"
+              ? "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+              : "border-gray-200 bg-white text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"
           }`}
         >
           {warmupToast.message}

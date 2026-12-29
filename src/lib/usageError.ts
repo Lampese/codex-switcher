@@ -9,7 +9,7 @@ export function formatUsageError(error: string): { title: string; message: strin
   if (needsRelogin(error)) {
     return {
       title: "Switcher sign-in needs renewal",
-      message: "Use Re-login on this card to renew the saved login in place; other apps may still be signed in.",
+      message: "Sign in again to update your saved login. Other apps may still be signed in.",
     };
   }
   if (/\b429\b|too many requests/i.test(error)) {
