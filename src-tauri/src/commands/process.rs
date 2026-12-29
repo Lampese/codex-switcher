@@ -3,6 +3,10 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[path = "linux_process.rs"]
+mod linux_process;
+
 #[path = "desktop_reopen.rs"]
 mod desktop_reopen;
 pub use desktop_reopen::*;
@@ -263,6 +267,11 @@ fn terminate_codex_processes(
             .is_some_and(|(owner_uid, current_uid)| owner_uid != current_uid)
         {
             admin_targets.push(pid);
+            continue;
+        }
+
+        #[cfg(target_os = "linux")]
+        if !linux_process::owned_by_caller(pid) {
             continue;
         }
 
@@ -555,7 +564,10 @@ fn process_exists(pid: u32) -> bool {
 
 /// Find all running codex processes. Returns (active_pids, background_count)
 fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    return linux_process::find().map_err(Into::into);
+
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let mut pids = Vec::new();
         let mut bg_count = 0;
@@ -656,7 +668,7 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
     Ok((Vec::new(), 0))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn read_unix_process_names() -> HashMap<u32, String> {
     let Ok(output) = Command::new("ps").args(["-axo", "pid=,ucomm="]).output() else {
         return HashMap::new();
@@ -673,7 +685,7 @@ fn read_unix_process_names() -> HashMap<u32, String> {
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 fn is_macos_codex_desktop_process(
     command: &str,
     process_name: Option<&str>,
