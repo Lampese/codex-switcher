@@ -1,3 +1,5 @@
+import { shownWindows, type ShownWindow } from "./lib/trayWindows";
+import { resetCountdown } from "./lib/usageTime";
 import { formatClock } from "./lib/clockFormat";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "./i18n";
@@ -75,30 +77,16 @@ function remainingTone(remaining: number): { text: string; bar: string; dot: str
   };
 }
 
-// "time until reset" label, e.g. "4h 55m" / "4d 18h" / "now".
-function formatResetAt(resetAt: number | null | undefined): string | null {
-  if (!resetAt) return null;
-
-  const diff = resetAt - Math.floor(Date.now() / 1000);
-  if (diff <= 0) return t("now");
-  if (diff < 60) return `${diff}s`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86_400) {
-    return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
-  }
-  return `${Math.floor(diff / 86_400)}d ${Math.floor((diff % 86_400) / 3600)}h`;
-}
-
 function formatExactResetTime(
   resetAt: number | null | undefined,
-  isWeekly: boolean,
+  isLongWindow: boolean,
 ): string | null {
   if (!resetAt) return null;
 
   const date = new Date(resetAt * 1000);
   const diff = resetAt - Math.floor(Date.now() / 1000);
 
-  if (isWeekly && diff > 86_400) {
+  if (isLongWindow && diff > 86_400) {
     return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
   }
 
@@ -137,41 +125,6 @@ function retainUsageForAccounts<T extends { id: string }>(
       usageById[account.id] ? [[account.id, usageById[account.id]]] : []
     )
   );
-}
-
-interface ShownWindow {
-  label: string;
-  used: number;
-  resetAt: number | null;
-  isWeekly: boolean;
-}
-
-function shownWindows(usage: UsageInfo | undefined): ShownWindow[] {
-  if (!usage || usage.error) return [];
-  const windows = [
-    {
-      label: t("Session"),
-      used: usage.primary_used_percent,
-      resetAt: usage.primary_resets_at,
-      isWeekly: false,
-    },
-    {
-      label: t("Weekly"),
-      used: usage.secondary_used_percent,
-      resetAt: usage.secondary_resets_at,
-      isWeekly: true,
-    },
-    // The limits of single models come on top of these two
-    ...(usage.windows ?? [])
-      .filter((window) => !["five_hour", "seven_day"].includes(window.id))
-      .map((window) => ({
-        label: window.label,
-        used: window.used_percent,
-        resetAt: window.resets_at,
-        isWeekly: (window.window_minutes ?? 0) >= 1440,
-      })),
-  ];
-  return windows.filter((window): window is ShownWindow => window.used != null);
 }
 
 function TrayMenu() {
@@ -601,8 +554,8 @@ function TrayMenu() {
       {windows.map((w) => {
         const remaining = Math.max(0, 100 - w.used);
         const tone = remainingTone(remaining);
-        const reset = formatResetAt(w.resetAt);
-        const exactReset = formatExactResetTime(w.resetAt, w.isWeekly);
+        const reset = resetCountdown(w.resetAt);
+        const exactReset = formatExactResetTime(w.resetAt, w.isLongWindow);
         return (
           <span key={w.label} className="block">
             <span className="flex items-center gap-1">
@@ -618,10 +571,10 @@ function TrayMenu() {
               />
             </span>
             <span className="mt-0.5 flex justify-between text-[11px] text-gray-500 dark:text-gray-400">
-              <span className={tone.text}>{remaining.toFixed(0)}{t("% left")}</span>
+              <span className={tone.text}>{t("{0}% left", remaining.toFixed(0))}</span>
               {reset && (
-                <span className="shrink-0 whitespace-nowrap">
-                  {reset === "now" ? t("Resets now") : t("Resets in {0}", reset)}
+                <span className="text-right">
+                  {reset}
                   {exactReset && ` • ${exactReset}`}
                 </span>
               )}

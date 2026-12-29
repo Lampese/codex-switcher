@@ -1,3 +1,5 @@
+mod native_menu;
+
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -8,11 +10,14 @@ use std::time::Duration;
 use std::time::Instant;
 
 use tauri::{
-    menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem, Submenu},
+    menu::{Menu, MenuItemBuilder, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindowBuilder,
     WindowEvent,
 };
+
+#[cfg(target_os = "macos")]
+use tauri::menu::{CheckMenuItemBuilder, Submenu};
 
 use crate::{
     api::usage::get_account_usage,
@@ -59,15 +64,16 @@ struct SwitchAccountBlockedPayload {
 }
 
 // Retain the existing menu so a language change never reloads the account store.
-struct CurrentMenu<R: Runtime>(Mutex<Menu<R>>);
+struct CurrentMenu<R: Runtime> {
+    menu: Menu<R>,
+    display: Mutex<Option<(TrayDisplayMode, String)>>,
+}
 
 pub fn relabel(app: &AppHandle) {
     let Some(state) = app.try_state::<CurrentMenu<tauri::Wry>>() else {
         return;
     };
-    let Ok(guard) = state.0.lock() else { return };
-    let menu = guard.clone();
-    drop(guard);
+    let menu = &state.menu;
     for (id, label) in [
         (
             "empty",
@@ -114,7 +120,10 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     create_tray_window(app)?;
 
     let menu = build_menu(app, &load_accounts().unwrap_or_default())?;
-    app.manage(CurrentMenu(Mutex::new(menu.clone())));
+    app.manage(CurrentMenu {
+        menu: menu.clone(),
+        display: Mutex::new(None),
+    });
 
     #[cfg(target_os = "linux")]
     let icon = app
@@ -434,26 +443,7 @@ fn position_near_cursor<R: Runtime>(
 fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::Result<Menu<R>> {
     let menu = Menu::new(app)?;
 
-    if store.accounts.is_empty() {
-        menu.append(
-            &MenuItemBuilder::with_id(
-                "empty",
-                crate::language::label("No accounts configured", "暂无账号"),
-            )
-            .enabled(false)
-            .build(app)?,
-        )?;
-    } else {
-        for account in &store.accounts {
-            let label = format!("{}{}", account.name, usage_suffix(&account.id));
-            let item =
-                CheckMenuItemBuilder::with_id(account_menu_id(&account.id), menu_label(&label))
-                    .checked(store.active_account_id.as_deref() == Some(&account.id))
-                    .build(app)?;
-            menu.append(&item)?;
-        }
-    }
-
+    native_menu::sync(app, &menu, store, &load_app_settings().unwrap_or_default())?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     #[cfg(target_os = "macos")]
     append_dock_settings_menu(app, &menu)?;
@@ -559,103 +549,75 @@ fn refresh_menu_on_main_thread<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
 
-    match load_accounts()
-        .map_err(|error| error.to_string())
-        .and_then(|store| {
-            let settings = load_app_settings().unwrap_or_default();
-            let antigravity = antigravity::last_usage();
-            let is_shown = antigravity.is_some()
-                && settings.tray_display_mode != TrayDisplayMode::Hidden
-                && settings
-                    .tray_title
-                    .shows(TrayApp::Antigravity, selected_tab());
-            IS_ANTIGRAVITY_SHOWN.store(is_shown, Ordering::Relaxed);
-            let title = tray_title(
-                codex_in_use(store.active_account_id.as_deref()),
-                claude_in_use(),
-                antigravity.map(Some),
-                settings.tray_display_mode,
-                &settings.tray_title,
-                selected_tab(),
-            );
-            let menu = build_menu(app, &store).map_err(|error| error.to_string())?;
-            Ok((menu, title, settings.tray_display_mode))
-        }) {
-        Ok((menu, title, mode)) => {
-            if let Err(error) = tray.set_menu(Some(menu.clone())) {
-                eprintln!("Failed to refresh tray menu: {error}");
-            } else if let Some(state) = app.try_state::<CurrentMenu<R>>() {
-                if let Ok(mut current) = state.0.lock() {
-                    *current = menu;
-                }
-            }
-            refresh_tray_display(&tray, mode, title.as_deref());
+    let Some(state) = app.try_state::<CurrentMenu<R>>() else {
+        return;
+    };
+    let store = match load_accounts() {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("Failed to read tray accounts: {error}");
+            return;
         }
-        Err(error) => eprintln!("Failed to build tray menu: {error}"),
+    };
+    let settings = load_app_settings().unwrap_or_default();
+    let mode = settings.tray_display_mode;
+    let antigravity = antigravity::last_usage();
+    let is_shown = antigravity.is_some()
+        && mode != TrayDisplayMode::Hidden
+        && settings
+            .tray_title
+            .shows(TrayApp::Antigravity, selected_tab());
+    IS_ANTIGRAVITY_SHOWN.store(is_shown, Ordering::Relaxed);
+    let title = tray_title(
+        codex_in_use(store.active_account_id.as_deref()),
+        claude_in_use(),
+        antigravity.map(Some),
+        mode,
+        &settings.tray_title,
+        selected_tab(),
+    )
+    .unwrap_or_default();
+    if let Err(error) = native_menu::sync(app, &state.menu, &store, &settings) {
+        eprintln!("Failed to update tray menu: {error}");
     }
+    let last = state.display.lock().unwrap().clone();
+    if let Err(error) = refresh_tray_display(&tray, mode, &title, last.as_ref()) {
+        eprintln!("Failed to refresh tray display: {error}");
+        return;
+    }
+    *state.display.lock().unwrap() = Some((mode, title));
 }
 
 fn refresh_tray_display<R: Runtime>(
     tray: &tauri::tray::TrayIcon<R>,
     mode: TrayDisplayMode,
-    title: Option<&str>,
-) {
-    // On macOS `None` would leave the old text in place.
-    let title = title.unwrap_or_default();
-    match mode {
-        TrayDisplayMode::IconAndSession => {
-            if let Err(error) = tray.set_visible(true) {
-                eprintln!("Failed to show tray icon: {error}");
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(error) = tray.set_icon(Some(TRAY_ICON)) {
-                    eprintln!("Failed to refresh tray icon: {error}");
-                }
-                if let Err(error) = tray.set_icon_as_template(true) {
-                    eprintln!("Failed to refresh tray icon template mode: {error}");
-                }
-            }
-            #[cfg(target_os = "windows")]
-            if let Err(error) = tray.set_icon(Some(tray_icon_for_theme(current_system_theme()))) {
-                eprintln!("Failed to refresh tray icon: {error}");
-            }
-            if let Err(error) = tray.set_title(Some(title)) {
-                eprintln!("Failed to refresh tray title: {error}");
-            }
-        }
-        TrayDisplayMode::ActiveUsageText => {
-            if let Err(error) = tray.set_visible(true) {
-                eprintln!("Failed to show tray icon: {error}");
-            }
-            // Without a text there would be nothing left to click.
-            #[cfg(target_os = "macos")]
-            {
-                let icon = title.is_empty().then_some(TRAY_ICON);
-                if let Err(error) = tray.set_icon(icon) {
-                    eprintln!("Failed to refresh tray icon: {error}");
-                }
-                if let Err(error) = tray.set_icon_as_template(true) {
-                    eprintln!("Failed to refresh tray icon template mode: {error}");
-                }
-            }
-            #[cfg(target_os = "windows")]
-            if let Err(error) = tray.set_icon(Some(tray_icon_for_theme(current_system_theme()))) {
-                eprintln!("Failed to refresh tray icon: {error}");
-            }
-            if let Err(error) = tray.set_title(Some(title)) {
-                eprintln!("Failed to refresh tray title: {error}");
-            }
-        }
-        TrayDisplayMode::Hidden => {
-            if let Err(error) = tray.set_title(None::<&str>) {
-                eprintln!("Failed to clear tray title: {error}");
-            }
-            if let Err(error) = tray.set_visible(false) {
-                eprintln!("Failed to hide tray icon: {error}");
-            }
+    title: &str,
+    last: Option<&(TrayDisplayMode, String)>,
+) -> tauri::Result<()> {
+    let hidden = mode == TrayDisplayMode::Hidden;
+    if last.is_none_or(|(previous, _)| (*previous == TrayDisplayMode::Hidden) != hidden) {
+        tray.set_visible(!hidden)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Text-only mode needs an icon when there is no title left to click.
+        let show_icon =
+            |mode, title: &str| mode == TrayDisplayMode::IconAndSession || title.is_empty();
+        let icon = show_icon(mode, title);
+        if !hidden
+            && last.is_none_or(|(prev, text)| {
+                *prev == TrayDisplayMode::Hidden || show_icon(*prev, text) != icon
+            })
+        {
+            tray.set_icon(icon.then_some(TRAY_ICON))?;
+            tray.set_icon_as_template(true)?;
         }
     }
+    // An empty string clears the title on macOS. None would leave it in place.
+    if last.is_none_or(|(_, previous)| previous != title) {
+        tray.set_title(Some(title))?;
+    }
+    Ok(())
 }
 
 fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
@@ -704,10 +666,21 @@ fn tray_title(
         .filter_map(|(_, name, usage)| Some((name, usage?)))
         .collect();
     let is_single = shown.len() == 1;
-    let text = |usage| match (choice.limits, mode) {
-        (TrayLimits::Auto, TrayDisplayMode::IconAndSession) if is_single => session_title(usage),
-        (TrayLimits::Auto | TrayLimits::Both, _) if is_single => Some(active_usage_title(usage)),
-        (limits, _) => Some(short_usage_title(usage, limits)),
+    let text = |usage: Option<UsageInfo>| {
+        if matches!(choice.limits, TrayLimits::Auto | TrayLimits::Both) {
+            if let Some(monthly) = usage.as_ref().and_then(monthly_only_title) {
+                return Some(monthly);
+            }
+        }
+        match (choice.limits, mode) {
+            (TrayLimits::Auto, TrayDisplayMode::IconAndSession) if is_single => {
+                session_title(usage)
+            }
+            (TrayLimits::Auto | TrayLimits::Both, _) if is_single => {
+                Some(active_usage_title(usage))
+            }
+            (limits, _) => Some(short_usage_title(usage, limits)),
+        }
     };
     if is_single && (!choice.follows_tab || choice.hides_tab_name) {
         return shown.into_iter().find_map(|(_, usage)| text(usage));
@@ -717,6 +690,36 @@ fn tray_title(
         .map(|(name, usage)| format!("{name} {}", text(usage).as_deref().unwrap_or("--")))
         .collect();
     (!texts.is_empty()).then(|| texts.join(" · "))
+}
+
+// The monthly window can occupy either slot. Explicit window lists can
+// also carry it on their own. Keep the period visible even in compact mode.
+fn monthly_only_title(usage: &UsageInfo) -> Option<String> {
+    if usage.error.is_some() {
+        return None;
+    }
+    let monthly = |minutes: Option<i64>| {
+        minutes.is_some_and(|value| (28 * 1440..=31 * 1440).contains(&value))
+    };
+    let (used, minutes) = match (usage.primary_used_percent, usage.secondary_used_percent) {
+        (Some(value), None) if monthly(usage.primary_window_minutes) => {
+            (value, usage.primary_window_minutes)
+        }
+        (None, Some(value)) if monthly(usage.secondary_window_minutes) => {
+            (value, usage.secondary_window_minutes)
+        }
+        (None, None) => {
+            let window = usage.windows.as_ref()?.iter().find(|window| {
+                monthly(window.window_minutes)
+                    || window.id.eq_ignore_ascii_case("monthly")
+                    || window.label.eq_ignore_ascii_case("monthly")
+            })?;
+            (window.used_percent, window.window_minutes)
+        }
+        _ => return None,
+    };
+    let label = window_duration_label(minutes).unwrap_or_else(|| "M".into());
+    Some(format!("{label}:{}", remaining_percent_label(Some(used))?))
 }
 
 /// "88%", or "88/60%" for both limits. Several apps show only the session by default.
@@ -835,6 +838,9 @@ fn usage_suffix(account_id: &str) -> String {
         return String::new();
     }
 
+    if let Some(monthly) = monthly_only_title(usage) {
+        return format!("  —  {monthly}");
+    }
     let mut parts = Vec::new();
     if let Some(remaining) = session_remaining_title(usage.primary_used_percent, false) {
         let label =
@@ -1170,6 +1176,52 @@ mod tests {
             usage.primary_used_percent = None;
         }
         in_use
+    }
+
+    #[test]
+    fn monthly_only_is_labeled_in_both_tray_modes_and_across_apps() {
+        for slot in 0..3 {
+            let mut usage = UsageInfo::error("a".into(), String::new());
+            usage.error = None;
+            match slot {
+                0 => {
+                    usage.primary_used_percent = Some(16.0);
+                    usage.primary_window_minutes = Some(43200);
+                }
+                1 => {
+                    usage.secondary_used_percent = Some(16.0);
+                    usage.secondary_window_minutes = Some(43200);
+                }
+                _ => {
+                    usage.windows = Some(vec![crate::types::UsageWindow {
+                        id: "monthly".into(),
+                        label: "Monthly".into(),
+                        used_percent: 16.0,
+                        window_minutes: Some(43200),
+                        resets_at: None,
+                    }])
+                }
+            }
+            let monthly = || Some(Some(usage.clone()));
+            for mode in [TEXT, ICON] {
+                for limit in [TrayLimits::Auto, TrayLimits::Both] {
+                    let choice = limits(limit);
+                    assert_eq!(
+                        title([monthly(), None, None], mode, &choice).unwrap(),
+                        "30d:84%"
+                    );
+                    assert!(title([monthly(), used(1.0, 3.0), None], mode, &choice)
+                        .unwrap()
+                        .starts_with("GPT 30d:84% · CLD "));
+                }
+                for limit in [TrayLimits::Session, TrayLimits::Week] {
+                    assert_eq!(
+                        title([monthly(), None, None], mode, &limits(limit)).unwrap(),
+                        "--"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
