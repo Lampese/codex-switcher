@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { t } from "./i18n";
+import { switchNeedsLogin, retryRenewedSwitch, type PendingSwitch } from "./lib/switchRetry";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
 import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
@@ -10,6 +11,7 @@ import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { canLockWebSession, lockWebSession } from "./lib/webSession";
+import { Modal } from "./components/Modal";
 import { BackupDialog, type BackupAction } from "./components/BackupDialog";
 import { AccountRecovery } from "./components/AccountRecovery";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
@@ -115,7 +117,8 @@ function App() {
     switchAccount,
     deleteAccount,
     renameAccount,
-    importFromFile,
+    importFromFiles,
+    finishReplacement,
     exportAccountsSlimText,
     importAccountsSlimText,
     startOAuthLogin,
@@ -158,11 +161,15 @@ function App() {
   const [providerWarmingAll, setProviderWarmingAll] = useState(false);
   const [providerOpeningApp, setProviderOpeningApp] = useState(false);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
-  const [reloginAccount, setReloginAccount] = useState<AccountInfo | null>(null);
+  const [relogin, setRelogin] = useState<{ account: AccountInfo; retry?: PendingSwitch } | null>(null);
+  const reloginAccount = relogin?.account ?? null;
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
     "slim_export"
   );
+  const configRequest = useRef(0);
+  const configText = useRef<HTMLTextAreaElement>(null);
+  const configAlert = useRef<HTMLDivElement>(null);
   const [configPayload, setConfigPayload] = useState("");
   const [configModalError, setConfigModalError] = useState<string | null>(null);
   const [configCopied, setConfigCopied] = useState(false);
@@ -386,6 +393,15 @@ function App() {
     };
   }, []);
 
+  const offerSwitchLogin = useCallback((accountId: string, error: unknown, reopenToken?: string | null) => {
+    if (!switchNeedsLogin(error) || isAddModalOpen || relogin) return false;
+    const account = accountsRef.current.find(item => item.id === accountId);
+    if (account?.auth_mode !== "chat_g_p_t") return false;
+    const sourceId = accountsRef.current.find(item => item.is_active)?.id ?? null;
+    setRelogin({ account, retry: { accountId, sourceId, reopenToken } });
+    return true;
+  }, [isAddModalOpen, relogin]);
+
   const handleSwitch = async (accountId: string) => {
     if (autoSwitcher.switching.current || forceCloseInFlightRef.current) return;
     autoSwitcher.cancelCheck();
@@ -404,6 +420,7 @@ function App() {
 
       await switchAccount(accountId);
     } catch (err) {
+      if (offerSwitchLogin(accountId, err)) return;
       console.error("Failed to switch account:", err);
       const latestProcessInfo = await checkProcesses();
       if (latestProcessInfo && !latestProcessInfo.can_switch) {
@@ -444,10 +461,10 @@ function App() {
     }
   };
 
-  const showWarmupToast = useCallback((message: string, isError = false) => {
+  const showWarmupToast = useCallback((message: string, isError = false, duration = isError ? 10000 : 2500) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setWarmupToast({ message, isError });
-    toastTimerRef.current = setTimeout(() => setWarmupToast(null), isError ? 10000 : 2500);
+    toastTimerRef.current = setTimeout(() => setWarmupToast(null), duration);
   }, []);
 
   const formatWarmupError = useCallback((err: unknown) => {
@@ -530,8 +547,14 @@ function App() {
             return;
           }
           autoSwitcher.cancelCheck();
-          const latestProcessInfo = await checkProcesses();
           const accountId = event.payload?.accountId;
+          if (accountId && switchNeedsLogin(event.payload.error)) {
+            if (!offerSwitchLogin(accountId, event.payload.error)) {
+              showWarmupToast(t("Sign in again from the account card before switching."), true);
+            }
+            return;
+          }
+          const latestProcessInfo = await checkProcesses();
 
           if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
             setPendingSwitchAccountId(accountId);
@@ -546,6 +569,7 @@ function App() {
               setPendingSwitchAccountId(null);
               showWarmupToast(t("Switched account from tray."));
             } catch (err) {
+              if (offerSwitchLogin(accountId, err)) return;
               console.error("Failed to retry tray account switch:", err);
               showWarmupToast(t("Switch failed: {0}", formatWarmupError(err)), true);
             } finally {
@@ -577,7 +601,7 @@ function App() {
       unlisten?.();
       unlistenCloseBehavior?.();
     };
-  }, [checkProcesses, formatWarmupError, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
+  }, [checkProcesses, formatWarmupError, offerSwitchLogin, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
 
   const handleCloseBehaviorChoice = useCallback(
     async (mode: DockDisplayMode) => {
@@ -615,6 +639,7 @@ function App() {
     let preparedRecoveryCount = 0;
     let reopened = false;
     let closeStarted = false;
+    let reopenAfterLogin: string | null = null;
     setIsCompletingForceClose(true);
     try {
       if (accountId && autoResumeSessions && shouldReopen) {
@@ -639,6 +664,7 @@ function App() {
         return;
       }
 
+      reopenAfterLogin = result.reopenToken;
       await finishForceClose(
         { canSwitch: true, reopenToken: result.reopenToken },
         accountId ? async () => {
@@ -680,6 +706,7 @@ function App() {
       }
       // The target is cleared below, so an open dialog would only close Codex.
       setForceCloseConfirmOpen(false);
+      if (accountId && offerSwitchLogin(accountId, err, reopenAfterLogin)) return;
       console.error("Failed to close Codex and switch account:", err);
       showWarmupToast(closeStarted
         ? t("Switch failed after closing Codex: {0}", formatWarmupError(err))
@@ -690,6 +717,42 @@ function App() {
       setIsCompletingForceClose(false);
       forceCloseInFlightRef.current = false;
       void checkProcesses();
+    }
+  };
+
+  const finishAccountDialog = async (savedId?: string) => {
+    const retry = relogin?.retry;
+    setIsAddModalOpen(false);
+    setRelogin(null);
+    if (!retry || !savedId) return;
+    try {
+      setSwitchingId(retry.accountId);
+      const switched = await retryRenewedSwitch(retry, savedId, checkProcesses, switchAccount);
+      if (!switched) {
+        showWarmupToast(t("Login saved. Switch manually after checking that Codex is closed."), false, 7000);
+        return;
+      }
+      showWarmupToast(t("Login saved and account switched."));
+      if (retry.reopenToken) {
+        try {
+          await invokeBackend("reopen_closed_codex_desktop", {
+            ...desktopReopenArgs(retry.reopenToken), recoverGoals: false, expectedAccountId: savedId,
+          });
+        } catch (err) {
+          showWarmupToast(t("Account switched. Could not reopen Codex. {0}", formatWarmupError(err)), true);
+        }
+      }
+    } catch (err) {
+      const reason = formatWarmupError(err);
+      showWarmupToast(
+        switchNeedsLogin(err)
+          ? t("The new login was rejected. Check the account before switching again.")
+          : t("Login saved. Switch failed: {0}", t(reason)),
+        true,
+      );
+    } finally {
+      setSwitchingId(null);
+      void loadAccounts().then(refreshUsage).catch(() => {});
     }
   };
 
@@ -887,9 +950,9 @@ function App() {
   const formatWindowDuration = (minutes: number | null | undefined): string => {
     if (!minutes || minutes <= 0) return "";
     if (minutes < 24 * 60) {
-      return `${Math.ceil(minutes / 60)}h`;
+      return t("{0}h", Math.ceil(minutes / 60));
     }
-    return `${Math.ceil(minutes / (24 * 60))}d`;
+    return t("{0}d", Math.ceil(minutes / (24 * 60)));
   };
 
   const getAutoWarmupLabel = useCallback(
@@ -908,10 +971,10 @@ function App() {
         return weeklyDuration ? `${t("Waiting")} ${weeklyDuration}` : t("Waiting reset");
       }
       if (windowKind === "session") {
-        return formatWindowDuration(usage.primary_window_minutes) || "5h";
+        return formatWindowDuration(usage.primary_window_minutes) || t("{0}h", 5);
       }
       if (windowKind === "weekly") {
-        return formatWindowDuration(usage.secondary_window_minutes) || "7d";
+        return formatWindowDuration(usage.secondary_window_minutes) || t("{0}d", 7);
       }
 
       return t("on");
@@ -921,9 +984,8 @@ function App() {
 
   const headerAutoWarmupLabel = (() => {
     if (autoWarmupRunningIds.size > 0) return t("Auto warming...");
-    return autoWarmupAllEnabled || autoWarmupAccountIds.size > 0
-      ? t("Auto: on")
-      : t("Auto: off");
+    if (autoWarmupAllEnabled) return t("Auto: on");
+    return autoWarmupAccountIds.size > 0 ? t("Auto: custom") : t("Auto: off");
   })();
 
   // These events only report progress. The host has already saved the result.
@@ -966,7 +1028,19 @@ function App() {
     };
   }, [refreshSingleUsage, showWarmupToast]);
 
+  useEffect(() => {
+    if (configModalError) configAlert.current?.scrollIntoView({ block: "nearest" });
+  }, [configModalError]);
+
+  const closeConfigModal = () => {
+    configRequest.current++;
+    setConfigPayload("");
+    setConfigModalError(null);
+    setIsConfigModalOpen(false);
+  };
+
   const handleExportSlimText = async () => {
+    const request = ++configRequest.current;
     setConfigModalMode("slim_export");
     setConfigModalError(null);
     setConfigPayload("");
@@ -976,10 +1050,11 @@ function App() {
     try {
       setIsExportingSlim(true);
       const payload = await exportAccountsSlimText();
+      if (request !== configRequest.current) return;
       setConfigPayload(payload);
       showWarmupToast(t("Slim text exported ({0} accounts).", accounts.length));
     } catch (err) {
-      console.error("Failed to export slim text:", err);
+      if (request !== configRequest.current) return;
       const message = err instanceof Error ? err.message : String(err);
       setConfigModalError(message);
       showWarmupToast(t("Slim export failed"), true);
@@ -989,6 +1064,7 @@ function App() {
   };
 
   const openImportSlimTextModal = () => {
+    configRequest.current++;
     setConfigModalMode("slim_import");
     setConfigModalError(null);
     setConfigPayload("");
@@ -997,6 +1073,7 @@ function App() {
   };
 
   const handleImportSlimText = async () => {
+    const request = configRequest.current;
     if (!configPayload.trim()) {
       setConfigModalError(t("Please paste the slim text string first."));
       return;
@@ -1006,14 +1083,13 @@ function App() {
       setIsImportingSlim(true);
       setConfigModalError(null);
       const summary = await importAccountsSlimText(configPayload);
-      setIsConfigModalOpen(false);
+      if (request === configRequest.current) closeConfigModal();
       showWarmupToast(
         t("Imported {0}, skipped {1} (total {2})", summary.imported_count, summary.skipped_count, summary.total_in_payload)
       );
     } catch (err) {
-      console.error("Failed to import slim text:", err);
       const message = err instanceof Error ? err.message : String(err);
-      setConfigModalError(message);
+      if (request === configRequest.current) setConfigModalError(message);
       showWarmupToast(t("Slim import failed"), true);
     } finally {
       setIsImportingSlim(false);
@@ -1171,7 +1247,7 @@ function App() {
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
       <WindowResizeBorders isMaximized={isWindowMaximized} />
-      <header className="sticky top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+      <header className="sticky [@media(max-height:30rem)]:relative top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
         <div className={isTauriRuntime() ? "flex h-9 items-center bg-white px-3 dark:bg-gray-900" : "hidden"}>
           <div
             onMouseDown={handleTitlebarDrag}
@@ -1224,8 +1300,8 @@ function App() {
           )}
         </div>
 
-        <div className="max-w-5xl mx-auto px-3 sm:px-6 py-4">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_max-content] md:items-center md:gap-4">
+        <div className="max-w-5xl mx-auto px-3 sm:px-6 py-3 sm:py-4">
+          <div className="grid grid-cols-1 gap-2 min-[380px]:grid-cols-[minmax(0,1fr)_max-content] min-[380px]:items-center sm:gap-4">
             <div className="flex items-center gap-3 min-w-0 flex-1">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1238,11 +1314,11 @@ function App() {
                       <span
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border ${shownApp.count > 0
                             ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700"
-                            : "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/30 dark:text-green-300 dark:border-green-700"
+                            : "bg-gray-50 text-gray-600 border-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-700"
                           }`}
                       >
                         <span
-                          className={`inline-block w-1.5 h-1.5 rounded-full ${shownApp.count > 0 ? "bg-amber-500" : "bg-green-500"
+                          className={`inline-block w-1.5 h-1.5 rounded-full ${shownApp.count > 0 ? "bg-amber-500" : "bg-gray-400"
                             }`}
                         ></span>
                         <span
@@ -1305,7 +1381,7 @@ function App() {
                   onClick={() => changeListState({ searchQuery: searchQuery === null ? "" : null })}
                   className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
                     searchQuery !== null
-                      ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-white dark:hover:bg-neutral-900"
+                      ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-gray-100 dark:hover:bg-gray-800"
                       : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
                   }`}
                   title={searchQuery !== null ? t("Hide account search") : t("Search accounts")}
@@ -1324,9 +1400,10 @@ function App() {
                   }}
                   className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
                     isNavMenuOpen
-                      ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-white dark:hover:bg-neutral-900"
+                      ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-gray-100 dark:hover:bg-gray-800"
                       : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
                   }`}
+                  aria-expanded={isNavMenuOpen}
                   title={t("Menu")}
                 >
                   <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
@@ -1336,13 +1413,13 @@ function App() {
                   </svg>
                 </button>
                 {isNavMenuOpen && (
-                  <div className="absolute right-0 z-50 mt-2 w-64 rounded-xl border border-gray-200 bg-white p-2 text-gray-700 shadow-xl dark:border-neutral-800 dark:bg-black dark:text-white">
+                  <div className="absolute right-0 z-50 mt-2 w-64 rounded-xl border border-gray-200 bg-white p-2 text-gray-700 shadow-xl dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
                     <button
                       onClick={() => {
                         setIsNavMenuOpen(false);
                         setIsSettingsOpen(true);
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-gray-100 dark:hover:bg-gray-800"
                     >
                       {t("Settings")}
                     </button>
@@ -1351,7 +1428,7 @@ function App() {
                         setIsNavMenuOpen(false);
                         setThemeMode((prev) => (prev === "dark" ? "light" : "dark"));
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-gray-100 dark:hover:bg-gray-800"
                     >
                       <span>{t("Appearance")}</span>
                       <span className="text-[11px] text-gray-400 dark:text-gray-500">
@@ -1361,7 +1438,7 @@ function App() {
                     {canLockWebSession() && (
                       <button
                         onClick={lockWebSession}
-                        className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                        className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-gray-100 dark:hover:bg-gray-800"
                       >
                         {t("Lock dashboard")}
                       </button>
@@ -1374,7 +1451,7 @@ function App() {
 
           {/* Provider Switcher Tabs */}
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
-            <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
+            <div className="flex flex-wrap items-center gap-1.5 empty:hidden max-md:w-full">
             {/* The browser version only serves Codex */}
             {isTauriRuntime() && PROVIDER_TABS.map((tab) => {
               const isSelected = activeProvider === tab;
@@ -1383,7 +1460,7 @@ function App() {
                   key={tab}
                   type="button"
                   onClick={() => pickTab(tab)}
-                  className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
+                  className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors max-md:flex-1 ${
                     isSelected
                       ? "bg-gray-900 text-white shadow-sm dark:bg-gray-100 dark:text-gray-900"
                       : "text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
@@ -1394,7 +1471,7 @@ function App() {
               );
             })}
             </div>
-            <div className="relative ml-auto grid w-full grid-cols-2 items-center gap-2 sm:flex sm:w-auto sm:flex-wrap">
+            <div className="relative ml-auto grid w-full grid-cols-2 items-center gap-2 min-[480px]:grid-cols-4 md:flex md:w-auto md:flex-wrap md:justify-end">
               {activeExternalProvider ? (
                 <WarmupActions
                   key={activeExternalProvider}
@@ -1451,27 +1528,31 @@ function App() {
                   timerRunning={timedRunningIds.size > 0}
                   timerTimes={warmupPolicy.state?.times ?? []}
                   hostSchedule={warmupPolicy.state}
+                  timerError={warmupPolicy.timerError}
                   timerDisabled={!warmupPolicy.state || warmupPolicy.saving}
-                  onTimerEnabledChange={enabled => void warmupPolicy.save({ timedEnabled: enabled })}
-                  onTimerTimesChange={times => void warmupPolicy.save({ times })}
+                  onTimerEnabledChange={enabled => void warmupPolicy.save({
+                    timedEnabled: enabled, expectedTimes: enabled ? warmupPolicy.state?.times : undefined,
+                  })}
+                  onTimerTimesChange={times => warmupPolicy.save({ times, expectedTimes: warmupPolicy.state?.times })}
                 />
               )}
-              {!isAntigravity && <div className="sm:relative" ref={actionsMenuRef}>
+              {!isAntigravity && <div className="min-[480px]:relative" ref={actionsMenuRef}>
                 <button
+                  aria-expanded={isActionsMenuOpen}
                   onClick={() => setIsActionsMenuOpen((prev) => !prev)}
-                  className="h-9 w-full px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
+                  className="h-9 w-full px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200 shrink-0 whitespace-nowrap"
                 >
                   {t("Account ▾")}
                 </button>
                 {isActionsMenuOpen && (
-                  <div className="absolute right-0 z-50 mt-2 w-56 rounded-xl border border-gray-200 bg-white p-2 text-gray-700 shadow-xl dark:border-neutral-800 dark:bg-black dark:text-white">
+                  <div className="absolute right-0 z-50 mt-2 w-56 rounded-xl border border-gray-200 bg-white p-2 text-gray-700 shadow-xl dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
                     <button
                       onClick={() => {
                         setIsActionsMenuOpen(false);
                         if (activeExternalProvider) setProviderAddOpen(true);
                         else setIsAddModalOpen(true);
                       }}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-gray-100 dark:hover:bg-gray-800"
                     >
                       {t("+ Add Account")}
                     </button>
@@ -1483,7 +1564,7 @@ function App() {
                             void handleExportSlimText();
                           }}
                           disabled={isExportingSlim}
-                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-gray-100 dark:hover:bg-gray-800"
                         >
                           {isExportingSlim ? t("Exporting...") : t("Export Slim Text")}
                         </button>
@@ -1493,7 +1574,7 @@ function App() {
                             openImportSlimTextModal();
                           }}
                           disabled={isImportingSlim}
-                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-gray-100 dark:hover:bg-gray-800"
                         >
                           {isImportingSlim ? t("Importing...") : t("Import Slim Text")}
                         </button>
@@ -1502,7 +1583,7 @@ function App() {
                             setIsActionsMenuOpen(false);
                             setBackupAction({ mode: "export" });
                           }}
-                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-gray-100 dark:hover:bg-gray-800"
                         >
                           {t("Export Full Encrypted File")}
                         </button>
@@ -1511,7 +1592,7 @@ function App() {
                             setIsActionsMenuOpen(false);
                             void selectBackup();
                           }}
-                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                          className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-gray-100 dark:hover:bg-gray-800"
                         >
                           {t("Import Full Encrypted File")}
                         </button>
@@ -1615,12 +1696,12 @@ function App() {
           activeAccount={accounts.find((account) => account.is_active)}
           loading={loading}
           error={error}
-          errorActions={
-            <AccountRecovery onReload={async (restored) => {
+          renderError={(message) => (
+            <AccountRecovery error={message} onReload={async (restored) => {
               await loadAccounts();
               if (restored) showWarmupToast(t("Account list restored. The original file was preserved."));
             }} />
-          }
+          )}
           emptyHint="Add your first Codex account to get started"
           onAdd={() => setIsAddModalOpen(true)}
           hasExpiry
@@ -1628,7 +1709,7 @@ function App() {
           renderCard={(account) => (
             <AccountCard
               account={account}
-              onRelogin={() => setReloginAccount(account)}
+              onRelogin={() => setRelogin({ account })}
               onSwitch={() => handleSwitch(account.id)}
               onWarmup={() => handleWarmupAccount(account.id, account.name)}
               onDelete={() => handleDelete(account.id)}
@@ -1678,10 +1759,11 @@ function App() {
       {/* Warm-up Toast */}
       {warmupToast && (
         <div
-          className={`fixed bottom-20 left-1/2 -translate-x-1/2 px-4 py-3 rounded-lg shadow-lg text-sm ${
+          role={warmupToast.isError ? "alert" : "status"}
+          className={`pointer-events-none fixed bottom-24 left-1/2 z-40 w-max max-w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 rounded-lg border px-4 py-3 text-balance text-center text-sm shadow-lg [overflow-wrap:anywhere] ${
             warmupToast.isError
-              ? "bg-red-600 text-white"
-              : "bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-900/30 dark:text-amber-200 dark:border-amber-700"
+              ? "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+              : "border-gray-200 bg-white text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"
           }`}
         >
           {warmupToast.message}
@@ -1812,10 +1894,13 @@ function App() {
         isOpen={isAddModalOpen || reloginAccount !== null}
         reloginAccount={accounts.find((account) => account.id === reloginAccount?.id) ?? reloginAccount}
         masked={accounts.find(account => account.id === reloginAccount?.id)?.is_masked ?? reloginAccount?.is_masked}
-        onClose={() => { setIsAddModalOpen(false); setReloginAccount(null); }}
-        onImportFile={importFromFile}
+        savedAccounts={accounts}
+        retrySwitch={!!relogin?.retry}
+        onClose={finishAccountDialog}
+        onImportFiles={importFromFiles}
+        onFinishReplacement={finishReplacement}
         onStartOAuth={startOAuthLogin}
-        onCompleteOAuth={completeOAuthLogin}
+        onCompleteOAuth={() => completeOAuthLogin(!!relogin?.retry)}
         onCancelOAuth={cancelOAuthLogin}
       />
 
@@ -1825,20 +1910,14 @@ function App() {
       )}
 
       {isConfigModalOpen && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-2xl mx-4 shadow-xl">
-            <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+        <Modal labelledBy="slim-title" onCancel={closeConfigModal} wide>
+          <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
+            <div className="shrink-0 px-5 py-3 border-b border-gray-100 dark:border-gray-800">
+              <h2 id="slim-title" className="text-lg font-semibold">
                 {configModalMode === "slim_export" ? t("Export Slim Text") : t("Import Slim Text")}
               </h2>
-              <button
-                onClick={() => setIsConfigModalOpen(false)}
-                className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
-              >
-                ✕
-              </button>
             </div>
-            <div className="p-5 space-y-4">
+            <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain p-5 [@media(max-height:28rem)]:py-2">
               {configModalMode === "slim_import" ? (
                 <p className="text-sm text-amber-700 dark:text-amber-200 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-700 rounded-lg px-3 py-2">
                   {t("Existing accounts are kept. Only missing accounts are imported.")}
@@ -1849,8 +1928,15 @@ function App() {
                 </p>
               )}
               <textarea
+                ref={configText}
+                aria-labelledby="slim-title"
+                autoComplete="off"
+                spellCheck={false}
                 value={configPayload}
-                onChange={(e) => setConfigPayload(e.target.value)}
+                onChange={(e) => {
+                  setConfigPayload(e.target.value);
+                  setConfigModalError(null);
+                }}
                 readOnly={configModalMode === "slim_export"}
                 placeholder={
                   configModalMode === "slim_export"
@@ -1859,17 +1945,17 @@ function App() {
                       : t("Export string will appear here")
                     : t("Paste config string here")
                 }
-                className="w-full h-48 px-4 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-800 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 font-mono"
+                className="block w-full h-[clamp(5rem,25dvh,12rem)] resize-none px-4 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-800 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 font-mono"
               />
               {configModalError && (
-                <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
+                <div ref={configAlert} role="alert" className="p-2 [overflow-wrap:anywhere] bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
                   {configModalError}
                 </div>
               )}
             </div>
-            <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
+            <div className="flex shrink-0 justify-end gap-2 px-4 py-3 border-t border-gray-100 dark:border-gray-800 [@media(max-height:28rem)]:py-2">
               <button
-                onClick={() => setIsConfigModalOpen(false)}
+                onClick={closeConfigModal}
                 className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
               >
                 {t("Close")}
@@ -1878,11 +1964,18 @@ function App() {
                 <button
                   onClick={async () => {
                     if (!configPayload) return;
+                    const request = configRequest.current;
                     try {
                       await navigator.clipboard.writeText(configPayload);
+                      if (request !== configRequest.current) return;
                       setConfigCopied(true);
-                      setTimeout(() => setConfigCopied(false), 1500);
+                      setConfigModalError(null);
+                      setTimeout(() => {
+                        if (request === configRequest.current) setConfigCopied(false);
+                      }, 1500);
                     } catch {
+                      if (request !== configRequest.current) return;
+                      configText.current?.select();
                       setConfigModalError(t("Clipboard unavailable. Please copy manually."));
                     }
                   }}
@@ -1902,7 +1995,7 @@ function App() {
               )}
             </div>
           </div>
-        </div>
+        </Modal>
       )}
       <UpdateChecker />
 

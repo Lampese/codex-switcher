@@ -25,6 +25,7 @@ interface PolicyPatch {
   redeem?: { accountId: string; enabled: boolean };
   timedEnabled?: boolean;
   times?: string[];
+  expectedTimes?: string[];
 }
 
 const CHANGED = "warmup-policy-changed";
@@ -33,6 +34,7 @@ export function useWarmupPolicy() {
   const [state, setState] = useState<WarmupPolicy>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [timerError, setTimerError] = useState<string | null>(null);
   const writing = useRef(false);
   const revision = useRef(0);
 
@@ -43,26 +45,45 @@ export function useWarmupPolicy() {
       const policy = await invokeBackend<WarmupPolicy>("get_warmup_state");
       if (request === revision.current) {
         setState(policy);
+        setTimerError(null);
         setError(null);
       }
-    } catch (err) {
-      if (request === revision.current) setError(t(String(err)));
+    } catch {
+      if (request === revision.current) setError(t("Could not load scheduling settings. Try again."));
     }
   }, []);
 
   const save = useCallback(async (patch: PolicyPatch) => {
-    if (writing.current) return;
+    if (writing.current) return false;
     writing.current = true;
     revision.current++;
     setSaving(true);
+    const report = patch.times || patch.timedEnabled !== undefined ? setTimerError : setError;
+    setTimerError(null);
+    setError(null);
     try {
       setState(await invokeBackend<WarmupPolicy>("set_warmup_policy", { patch }));
       setError(null);
       if (isTauriRuntime()) {
         void import("@tauri-apps/api/event").then(({ emit }) => emit(CHANGED)).catch(() => {});
       }
+      return true;
     } catch (err) {
-      setError(t(String(err)));
+      const reason = err instanceof Error ? err.message : err;
+      if (reason === "Sign in to confirm your ChatGPT user and workspace before enabling automatic resets" ||
+          reason === "Select a saved ChatGPT account") {
+        report(t(reason));
+      } else if (reason === "Scheduled times changed") {
+        try {
+          setState(await invokeBackend<WarmupPolicy>("get_warmup_state"));
+          report(t("The schedule changed elsewhere. Review the updated times and try again."));
+        } catch {
+          report(t("Could not load scheduling settings. Try again."));
+        }
+      } else {
+        report(t("Could not save scheduling settings. Try again."));
+      }
+      return false;
     } finally {
       writing.current = false;
       setSaving(false);
@@ -95,5 +116,5 @@ export function useWarmupPolicy() {
     };
   }, [reload]);
 
-  return { state, save, saving, reload, error };
+  return { state, save, saving, reload, error, timerError };
 }

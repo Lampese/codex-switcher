@@ -187,7 +187,7 @@ pub fn add_account(account: StoredAccount) -> Result<StoredAccount> {
     mutate_accounts(|store| add_account_to_store(store, account))
 }
 
-fn add_account_to_store(
+pub(crate) fn add_account_to_store(
     store: &mut AccountsStore,
     account: StoredAccount,
 ) -> Result<StoredAccount> {

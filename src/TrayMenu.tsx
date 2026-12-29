@@ -1,3 +1,5 @@
+import { shownWindows, type ShownWindow } from "./lib/trayWindows";
+import { resetCountdown } from "./lib/usageTime";
 import { formatClock } from "./lib/clockFormat";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "./i18n";
@@ -20,6 +22,7 @@ import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
 import { readCarryChats } from "./lib/claudeChats";
 import { selectTrayTab } from "./lib/trayTitle";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
+import { switchNeedsLogin } from "./lib/switchRetry";
 import { readProviderMaskedIds } from "./lib/providerMasks";
 import { describeSides, findActive, isTerminalSwitch } from "./lib/providerSides";
 import {
@@ -55,46 +58,32 @@ function formatPlan(plan: string | null): string | null {
 // Color classes for a rate-limit window based on remaining %, matching the main app.
 function remainingTone(remaining: number): { text: string; bar: string; dot: string } {
   if (remaining <= 10) {
-    return { text: "text-red-500 dark:text-red-400", bar: "bg-red-500", dot: "bg-red-500" };
+    return { text: "text-red-700 dark:text-red-300", bar: "bg-red-500", dot: "bg-red-500" };
   }
   if (remaining <= 30) {
     return {
-      text: "text-amber-500 dark:text-amber-400",
+      text: "text-amber-800 dark:text-amber-300",
       bar: "bg-amber-500",
       dot: "bg-amber-500",
     };
   }
   return {
-    text: "text-green-600 dark:text-green-400",
+    text: "text-emerald-800 dark:text-emerald-300",
     bar: "bg-emerald-500",
     dot: "bg-emerald-500",
   };
 }
 
-// "time until reset" label, e.g. "4h 55m" / "4d 18h" / "now".
-function formatResetAt(resetAt: number | null | undefined): string | null {
-  if (!resetAt) return null;
-
-  const diff = resetAt - Math.floor(Date.now() / 1000);
-  if (diff <= 0) return t("now");
-  if (diff < 60) return `${diff}s`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86_400) {
-    return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
-  }
-  return `${Math.floor(diff / 86_400)}d ${Math.floor((diff % 86_400) / 3600)}h`;
-}
-
 function formatExactResetTime(
   resetAt: number | null | undefined,
-  isWeekly: boolean,
+  isLongWindow: boolean,
 ): string | null {
   if (!resetAt) return null;
 
   const date = new Date(resetAt * 1000);
   const diff = resetAt - Math.floor(Date.now() / 1000);
 
-  if (isWeekly && diff > 86_400) {
+  if (isLongWindow && diff > 86_400) {
     return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
   }
 
@@ -135,41 +124,6 @@ function retainUsageForAccounts<T extends { id: string }>(
   );
 }
 
-interface ShownWindow {
-  label: string;
-  used: number;
-  resetAt: number | null;
-  isWeekly: boolean;
-}
-
-function shownWindows(usage: UsageInfo | undefined): ShownWindow[] {
-  if (!usage || usage.error) return [];
-  const windows = [
-    {
-      label: t("Session"),
-      used: usage.primary_used_percent,
-      resetAt: usage.primary_resets_at,
-      isWeekly: false,
-    },
-    {
-      label: t("Weekly"),
-      used: usage.secondary_used_percent,
-      resetAt: usage.secondary_resets_at,
-      isWeekly: true,
-    },
-    // The limits of single models come on top of these two
-    ...(usage.windows ?? [])
-      .filter((window) => !["five_hour", "seven_day"].includes(window.id))
-      .map((window) => ({
-        label: window.label,
-        used: window.used_percent,
-        resetAt: window.resets_at,
-        isWeekly: (window.window_minutes ?? 0) >= 1440,
-      })),
-  ];
-  return windows.filter((window): window is ShownWindow => window.used != null);
-}
-
 function TrayMenu() {
   const [activeTab, setActiveTab] = useState<ProviderTab>("codex");
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
@@ -182,9 +136,7 @@ function TrayMenu() {
   const [statsById, setStatsById] = useState<Record<string, AccountUsageStats>>({});
   const [refreshing, setRefreshing] = useState(false);
   const { state: warmup, reload: reloadWarmup, save: saveWarmup, saving: savingWarmup, error: warmupError } = useWarmupPolicy();
-  useEffect(() => {
-    if (warmupError) setError(warmupError);
-  }, [warmupError]);
+  const visibleError = error ?? (activeTab === "codex" ? warmupError : null);
   const [dockDisplayMode, setDockDisplayMode] = useState<DockDisplayMode | null>(null);
 
   const activeTabRef = useRef(activeTab);
@@ -552,7 +504,7 @@ function TrayMenu() {
         void invokeBackend("hide_tray_window");
       } catch (err) {
         const message = formatError(err);
-        if (message.startsWith(RUNNING_GUARD_PREFIX)) {
+        if (message.startsWith(RUNNING_GUARD_PREFIX) || (!provider && switchNeedsLogin(message))) {
           const { emit } = await import("@tauri-apps/api/event");
           await emit(SWITCH_ACCOUNT_BLOCKED_EVENT, {
             provider,
@@ -573,14 +525,14 @@ function TrayMenu() {
   const renderWindowBars = (windows: ShownWindow[]) => (
     <span className="mt-1.5 block space-y-1.5">
       {windows.map((w) => {
-        const remaining = Math.max(0, 100 - w.used);
+        const remaining = Math.min(100, Math.max(0, 100 - w.used));
         const tone = remainingTone(remaining);
-        const reset = formatResetAt(w.resetAt);
-        const exactReset = formatExactResetTime(w.resetAt, w.isWeekly);
+        const reset = resetCountdown(w.resetAt);
+        const exactReset = formatExactResetTime(w.resetAt, w.isLongWindow);
         return (
           <span key={w.label} className="block">
             <span className="flex items-center gap-1">
-              <span className="text-[11px] font-medium text-gray-700 dark:text-gray-200">
+              <span className="min-w-0 text-[11px] font-medium text-gray-700 [overflow-wrap:anywhere] dark:text-gray-200">
                 {w.label}
               </span>
               <span className={`h-1.5 w-1.5 rounded-full ${tone.dot}`} />
@@ -588,14 +540,14 @@ function TrayMenu() {
             <span className="mt-0.5 block h-1.5 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800">
               <span
                 className={`block h-full rounded-full ${tone.bar}`}
-                style={{ width: `${Math.min(remaining, 100)}%` }}
+                style={{ width: `${remaining}%` }}
               />
             </span>
-            <span className="mt-0.5 flex justify-between text-[11px] text-gray-500 dark:text-gray-400">
-              <span className={tone.text}>{remaining.toFixed(0)}{t("% left")}</span>
+            <span className="mt-0.5 flex flex-wrap justify-between gap-x-1 text-[11px] tabular-nums text-gray-600 dark:text-gray-300">
+              <span className={`font-medium ${tone.text}`}>{t("{0}% left", remaining.toFixed(0))}</span>
               {reset && (
-                <span className="shrink-0 whitespace-nowrap">
-                  {reset === "now" ? t("Resets now") : t("Resets in {0}", reset)}
+                <span className="ml-auto text-right">
+                  {reset}
                   {exactReset && ` • ${exactReset}`}
                 </span>
               )}
@@ -751,6 +703,7 @@ function TrayMenu() {
           <button
             onClick={auto.onToggle}
             disabled={auto.isDisabled}
+            aria-pressed={auto.isOn}
             title={
               t("{0} auto warm-up{1}", auto.isOn ? t("Disable") : t("Enable"), activeTab === "antigravity" ? "" : t(" for all accounts"))
             }
@@ -760,7 +713,9 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Auto:")} {auto.isOn ? t("on") : t("off")}
+            {activeTab === "codex" && !auto.isOn && warmup?.accountIds.length
+              ? t("Auto: custom")
+              : t("Auto: {0}", auto.isOn ? t("on") : t("off"))}
           </button>
         )}
         <button
@@ -854,36 +809,35 @@ function TrayMenu() {
         )}
       </div>
 
-      {error && (
-        <div className="border-t border-gray-100 px-3 py-2 text-xs text-red-600 dark:border-gray-800 dark:text-red-400">
-          {error}
+      {visibleError && (
+        <div role="alert" className="border-t border-gray-100 px-3 py-2 text-xs text-red-600 dark:border-gray-800 dark:text-red-400">
+          {visibleError}
         </div>
       )}
 
       {dockDisplayMode && (
-        <div className="flex items-center gap-1 border-t border-gray-100 px-1.5 py-1.5 dark:border-gray-800">
-          <span className="px-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
-            {t("Dock")}
-          </span>
+        <div role="group" aria-label={t("Dock Icon")} className="grid grid-cols-2 gap-1 border-t border-gray-100 px-2 py-1.5 dark:border-gray-800">
           <button
             onClick={() => void handleDockDisplayMode("show_in_dock")}
+            aria-pressed={dockDisplayMode === "show_in_dock"}
             className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
               dockDisplayMode === "show_in_dock"
                 ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Show")}
+            {t("Show in Dock")}
           </button>
           <button
             onClick={() => void handleDockDisplayMode("menu_bar_only")}
+            aria-pressed={dockDisplayMode === "menu_bar_only"}
             className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
               dockDisplayMode === "menu_bar_only"
                 ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Menu Bar")}
+            {t("Menu Bar Only")}
           </button>
         </div>
       )}

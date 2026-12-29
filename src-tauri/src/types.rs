@@ -96,6 +96,7 @@ pub enum UiLanguage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub start_minimized: bool,
     pub ui_language_preference: UiLanguage,
     pub tray_display_mode: TrayDisplayMode,
     pub tray_title: TrayTitle,
@@ -107,6 +108,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            start_minimized: false,
             ui_language_preference: UiLanguage::English,
             tray_display_mode: TrayDisplayMode::default(),
             tray_title: TrayTitle::default(),

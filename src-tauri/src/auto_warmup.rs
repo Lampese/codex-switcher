@@ -269,9 +269,16 @@ pub(crate) fn update_state_file<T>(
     file: &str,
     change: impl FnOnce(&mut AutoWarmupState) -> T,
 ) -> Result<T> {
+    try_update_state_file(file, |state| Ok(change(state)))
+}
+
+fn try_update_state_file<T>(
+    file: &str,
+    change: impl FnOnce(&mut AutoWarmupState) -> Result<T>,
+) -> Result<T> {
     let _guard = lock_store("warmup-state.lock")?;
     let mut state = read_state(file)?;
-    let result = change(&mut state);
+    let result = change(&mut state)?;
     write_state(file, &state)?;
     Ok(result)
 }
@@ -337,6 +344,8 @@ pub struct PolicyPatch {
     redeem: Option<AccountToggle>,
     timed_enabled: Option<bool>,
     times: Option<Vec<String>>,
+    // A second window can edit the list between polling and the user's click.
+    expected_times: Option<Vec<String>>,
 }
 
 fn normalized_times(times: Vec<String>) -> Result<Vec<String>> {
@@ -384,7 +393,10 @@ pub fn set_policy(patch: PolicyPatch) -> Result<WarmupPolicy> {
             );
         }
     }
-    update_state(|state| {
+    try_update_state_file(STATE_FILE, |state| {
+        if let Some(expected) = patch.expected_times {
+            anyhow::ensure!(state.times == expected, "Scheduled times changed");
+        }
         if let Some(enabled) = patch.enabled_all {
             state.enabled_all = enabled;
         }
@@ -404,7 +416,7 @@ pub fn set_policy(patch: PolicyPatch) -> Result<WarmupPolicy> {
         if let Some(times) = times {
             state.times = times;
         }
-        WarmupPolicy::from(&*state)
+        Ok(WarmupPolicy::from(&*state))
     })
 }
 
@@ -557,6 +569,34 @@ mod tests {
             .is_err());
         }
         assert_eq!(load_state().unwrap().times, ["04:02", "09:05"]);
+    }
+
+    #[test]
+    fn stale_edits_cannot_replace_or_enable_another_clients_times() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let schedule = |patch| set_policy(serde_json::from_value(patch).unwrap());
+        let prior = schedule(serde_json::json!({"times":["08:15"]})).unwrap();
+        let current = schedule(serde_json::json!({
+            "times":["08:15","09:00"], "expectedTimes":prior.times
+        }))
+        .unwrap();
+        for patch in [
+            serde_json::json!({"times":["08:15","20:00"],"expectedTimes":prior.times}),
+            serde_json::json!({"timedEnabled":true,"expectedTimes":prior.times}),
+        ] {
+            assert_eq!(
+                schedule(patch).unwrap_err().to_string(),
+                "Scheduled times changed"
+            );
+            let state = load_state().unwrap();
+            assert_eq!(state.times, current.times);
+            assert!(!state.timed_enabled);
+        }
+        let retried = schedule(serde_json::json!({
+            "times":["08:15","09:00","20:00"],"expectedTimes":current.times
+        }))
+        .unwrap();
+        assert_eq!(retried.times.len(), 3);
     }
 
     #[test]
