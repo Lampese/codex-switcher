@@ -15,6 +15,8 @@ import type { DockDisplayMode, ProviderTab } from "../types";
 
 type TrayDisplayMode = "icon_and_session" | "active_usage_text" | "hidden";
 interface DisplaySettings {
+  launch_at_login: boolean | null;
+  start_minimized: boolean;
   tray_display_mode: TrayDisplayMode;
   dock_display_mode: DockDisplayMode | null;
   tray_title: TrayTitle | null;
@@ -221,6 +223,32 @@ export function SettingsModal({
             <>
               {displaySettings ? (
                 <>
+                  <label className="flex items-center gap-2 text-sm text-gray-900 dark:text-gray-100">
+                    <input
+                      type="checkbox"
+                      checked={displaySettings.launch_at_login === true}
+                      disabled={saving || displaySettings.launch_at_login === null}
+                      onChange={event => void changeDisplaySetting("set_launch_at_login", { enabled: event.target.checked })}
+                    />
+                    {t("Launch at login")}
+                  </label>
+                  {displaySettings.launch_at_login === null && (
+                    <p className="text-xs text-amber-600">{t("Launch at login is unavailable on this system.")}</p>
+                  )}
+                  <label className="flex items-center gap-2 text-sm text-gray-900 dark:text-gray-100">
+                    <input
+                      type="checkbox"
+                      checked={displaySettings.start_minimized}
+                      disabled={saving}
+                      onChange={event => void changeDisplaySetting("set_start_minimized", { enabled: event.target.checked })}
+                    />
+                    {t("Start minimized to tray")}
+                  </label>
+                  {displaySettings.tray_display_mode === "hidden" && displaySettings.start_minimized && (
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      {t("When the tray icon is hidden, Switcher opens the main window at startup.")}
+                    </p>
+                  )}
                   <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Tray")}</label>
                   <select
                     id="tray-display-mode"
