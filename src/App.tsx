@@ -1736,7 +1736,9 @@ function App() {
                 enabled: redeemAccountIds.has(account.id),
                 saving: warmupPolicy.saving,
                 last: warmupPolicy.state.lastRedemptions[account.id],
-                setEnabled: enabled => void warmupPolicy.save({ redeem: { accountId: account.id, enabled } }),
+                setEnabled: (enabled, onError) => void warmupPolicy.save({
+                  redeem: { accountId: account.id, enabled },
+                }, onError),
               } : undefined}
               autoWarmupSaving={warmupPolicy.saving || !warmupPolicy.state}
               onToggleAutoWarmup={account.auth_mode === "chat_g_p_t" ? () => void warmupPolicy.save({

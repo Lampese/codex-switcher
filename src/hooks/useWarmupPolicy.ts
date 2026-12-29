@@ -53,12 +53,12 @@ export function useWarmupPolicy() {
     }
   }, []);
 
-  const save = useCallback(async (patch: PolicyPatch) => {
+  const save = useCallback(async (patch: PolicyPatch, onError?: (message: string) => void) => {
     if (writing.current) return false;
     writing.current = true;
     revision.current++;
     setSaving(true);
-    const report = patch.times || patch.timedEnabled !== undefined ? setTimerError : setError;
+    const report = onError ?? (patch.times || patch.timedEnabled !== undefined ? setTimerError : setError);
     setTimerError(null);
     setError(null);
     try {
@@ -81,7 +81,8 @@ export function useWarmupPolicy() {
           report(t("Could not load scheduling settings. Try again."));
         }
       } else {
-        report(t("Could not save scheduling settings. Try again."));
+        report(patch.redeem ? t("Could not save automatic reset settings. Try again.")
+          : t("Could not save scheduling settings. Try again."));
       }
       return false;
     } finally {

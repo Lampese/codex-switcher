@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   formatResetCreditDateTime,
   getAvailableResetCredits,
+  getResetCreditDetails,
   getResetCreditsDisplayCount,
   queueResetCreditsCheck,
 } from "../src/lib/resetCredits.ts";
@@ -90,6 +91,25 @@ test("keeps reported count without double counting known resets", () => {
   assert.equal(getResetCreditsDisplayCount(resets, now), 2);
   assert.equal(getResetCreditsDisplayCount({ ...resets, available_count: 0 }, now), 0);
   assert.equal(getResetCreditsDisplayCount(null, now), 0);
+});
+
+test("credit details hide stale, in-progress and unconfirmed rows while preserving the reported count", () => {
+  const now = Date.parse("2026-06-01T00:00:00Z");
+  const future = "2026-07-01T00:00:00Z";
+  const expired = "2026-05-31T23:59:59Z";
+  const row = credit("available", "available", future);
+  const summary = { available_count: 1, next_expires_at: future, credits: [] };
+  assert.equal(getResetCreditDetails(summary, now).nextExpiry, future);
+  assert.equal(getResetCreditDetails({ ...summary, next_expires_at: expired }, now).nextExpiry, null);
+  const stale = [
+    credit("past", "available", expired),
+    { ...row, id: "pending", redeem_started_at: expired },
+    { ...row, id: "consumed", redeemed_at: expired },
+  ];
+  assert.deepEqual(getResetCreditDetails({ ...summary, credits: stale }, now),
+    { count: 1, available: [], nextExpiry: null });
+  assert.deepEqual(getResetCreditDetails({ ...summary, available_count: 0, credits: [row] }, now),
+    { count: 0, available: [], nextExpiry: null });
 });
 
 test("drops a Claude reset that ends between two readings", () => {

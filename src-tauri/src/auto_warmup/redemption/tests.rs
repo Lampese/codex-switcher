@@ -181,9 +181,51 @@ async fn reservation_precedes_post_and_survives_a_lost_response_and_account_alia
             .await
             .unwrap();
     }
-    let view = WarmupPolicy::from(&load_state().unwrap());
+    let view = WarmupPolicy::try_from(&load_state().unwrap()).unwrap();
     assert!(view.last_redemptions[&user.id].outcome.is_none());
     assert!(!serde_json::to_string(&view).unwrap().contains("credit-A"));
+}
+
+#[tokio::test]
+async fn policy_hides_consent_and_history_if_a_local_id_is_reused() {
+    let _home = TestHome::new();
+    let original = fixture();
+    let credits = list(now_ms() + 40_000);
+    check_credits(
+        &original,
+        &credits,
+        async |_| Ok(credits.clone()),
+        async |_, _, _| Ok(ResetOutcome::Reset),
+    )
+    .await
+    .unwrap();
+
+    let view = || WarmupPolicy::try_from(&load_state().unwrap()).unwrap();
+    assert_eq!(
+        view().last_redemptions[&original.id].outcome,
+        Some(ResetOutcome::Reset)
+    );
+    for mut restored in [
+        account("restored", "other", "work"),
+        account("restored", "user", "other"),
+    ] {
+        restored.id.clone_from(&original.id);
+        crate::auth::mutate_accounts(|store| {
+            store.accounts = vec![restored];
+            Ok(())
+        })
+        .unwrap();
+        assert!(view().redeem_account_ids.is_empty());
+        assert!(view().last_redemptions.is_empty());
+        assert!(load_state()
+            .unwrap()
+            .redemption_attempts
+            .contains_key("credit-A"));
+    }
+    let new_user = get_account(&original.id).unwrap().unwrap();
+    let fresh = choose(&new_user, true).unwrap();
+    assert_eq!(fresh.redeem_account_ids, vec![original.id]);
+    assert!(fresh.last_redemptions.is_empty());
 }
 
 #[tokio::test]

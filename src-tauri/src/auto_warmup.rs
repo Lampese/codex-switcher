@@ -306,24 +306,28 @@ pub struct WarmupPolicy {
     time_zone: String,
 }
 
-impl From<&AutoWarmupState> for WarmupPolicy {
-    fn from(state: &AutoWarmupState) -> Self {
+impl TryFrom<&AutoWarmupState> for WarmupPolicy {
+    type Error = anyhow::Error;
+
+    fn try_from(state: &AutoWarmupState) -> Result<Self> {
         let now = chrono::Local::now();
-        Self {
+        let (redeem_account_ids, last_redemptions) =
+            redemption::policy_view(state, now.timestamp_millis())?;
+        Ok(Self {
             host_time: now.format("%H:%M").to_string(),
             time_zone: now.format("UTC%:z").to_string(),
             enabled_all: state.enabled_all,
             account_ids: state.account_ids.clone(),
             timed_enabled: state.timed_enabled,
             times: state.times.clone(),
-            redeem_account_ids: state.redeem_accounts.keys().cloned().collect(),
-            last_redemptions: redemption::recent_reports(state, now.timestamp_millis()),
+            redeem_account_ids,
+            last_redemptions,
             last_success: state
                 .ledger
                 .iter()
                 .filter_map(|(id, entry)| Some((id.clone(), entry.last_successful_warmup_at?)))
                 .collect(),
-        }
+        })
     }
 }
 
@@ -416,7 +420,7 @@ pub fn set_policy(patch: PolicyPatch) -> Result<WarmupPolicy> {
         if let Some(times) = times {
             state.times = times;
         }
-        Ok(WarmupPolicy::from(&*state))
+        WarmupPolicy::try_from(&*state)
     })
 }
 

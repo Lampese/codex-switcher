@@ -23,7 +23,7 @@ export function getAvailableResetCredits(
   return resetCredits.credits
     .map((credit, index) => ({ credit, index, timestamp: expiryTimestamp(credit) }))
     .filter(({ credit, timestamp }) => {
-      if (credit.status.toLowerCase() !== "available") return false;
+      if (credit.status.toLowerCase() !== "available" || credit.redeem_started_at || credit.redeemed_at) return false;
       return timestamp === null || timestamp > now;
     })
     .sort((a, b) => {
@@ -48,6 +48,17 @@ export function getResetCreditsDisplayCount(
   const reported = resetCredits.available_count;
   const count = Number.isFinite(reported) ? Math.max(0, Math.floor(reported)) : 0;
   return count;
+}
+
+export function getResetCreditDetails(resetCredits: AccountResetCredits | null, now = Date.now()) {
+  const count = getResetCreditsDisplayCount(resetCredits, now);
+  const available = count ? getAvailableResetCredits(resetCredits, now).slice(0, count) : [];
+  // A cached summary can outlive the credit that supplied its date. Only use
+  // the aggregate expiry when no individual rows were provided.
+  const summary = !resetCredits?.credits.length && resetCredits?.next_expires_at;
+  const nextExpiry = available[0]?.expires_at ??
+    (count && summary && Date.parse(summary) > now ? summary : null);
+  return { count, available, nextExpiry };
 }
 
 // Account cards mount together, but OAuth refresh is serialized by the backend.

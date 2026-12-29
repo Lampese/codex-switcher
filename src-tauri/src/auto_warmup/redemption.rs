@@ -52,6 +52,10 @@ pub(super) fn identity(account: &StoredAccount) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Attempt {
     account_id: String,
+    // Retain the reservation for legacy entries, but never attribute them to
+    // a user whose identity was not recorded at the time of the request.
+    #[serde(default)]
+    scope: String,
     request_id: Uuid,
     report: Report,
 }
@@ -63,16 +67,43 @@ pub(super) struct Report {
     outcome: Option<ResetOutcome>,
 }
 
-pub(super) fn recent_reports(state: &AutoWarmupState, now: i64) -> HashMap<String, Report> {
+// A restore may reuse a local ID. Only display consent and outcomes matching
+// the same user and workspace as the account the scheduler would act on.
+pub(super) fn policy_view(
+    state: &AutoWarmupState,
+    now: i64,
+) -> Result<(Vec<String>, HashMap<String, Report>)> {
     let mut reports = HashMap::<String, Report>::new();
+    let mut enabled = Vec::new();
+    if state.redeem_accounts.is_empty()
+        && state
+            .redemption_attempts
+            .values()
+            .all(|a| a.report.at <= now - DAY_MS)
+    {
+        return Ok((enabled, reports));
+    }
+    let mut scopes = HashMap::new();
+    for account in load_accounts()?.accounts {
+        let Some(scope) = identity(&account) else {
+            continue;
+        };
+        if state.redeem_accounts.get(&account.id) == Some(&scope) {
+            enabled.push(account.id.clone());
+        }
+        scopes.insert(account.id, scope);
+    }
     for attempt in state.redemption_attempts.values() {
         let id = &attempt.account_id;
         let report = attempt.report;
-        if report.at > now - DAY_MS && reports.get(id).is_none_or(|last| last.at < report.at) {
+        if report.at > now - DAY_MS
+            && scopes.get(id) == Some(&attempt.scope)
+            && reports.get(id).is_none_or(|last| last.at < report.at)
+        {
             reports.insert(id.clone(), report);
         }
     }
-    reports
+    Ok((enabled, reports))
 }
 
 fn expiry(credit: &AccountResetCredit) -> Option<i64> {
@@ -165,6 +196,7 @@ async fn check_credits(
             credit_id.into(),
             Attempt {
                 account_id: id.clone(),
+                scope,
                 request_id,
                 report: Report { at, outcome: None },
             },
