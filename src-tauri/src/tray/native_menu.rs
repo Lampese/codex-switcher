@@ -2,6 +2,7 @@
 //! selection change must not replace the menu currently tracking mouse events.
 use super::{account_menu_id, menu_label, usage_suffix, ACCOUNT_ITEM_PREFIX};
 use crate::types::{AccountsStore, AppSettings};
+use std::borrow::Cow;
 use tauri::{
     menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, MenuItemKind},
     AppHandle, Runtime,
@@ -32,7 +33,7 @@ fn rows(store: &AccountsStore) -> Vec<Row> {
             };
             Row {
                 id: account_menu_id(&account.id),
-                text: menu_label(&format!("{}{}", name, usage_suffix(&account.id))),
+                text: format!("{}{}", name, usage_suffix(&account.id)),
                 checked: Some(store.active_account_id.as_ref() == Some(&account.id)),
             }
         })
@@ -40,10 +41,20 @@ fn rows(store: &AccountsStore) -> Vec<Row> {
 }
 
 impl Row {
+    // In muda 0.17 the macOS check-item constructor and getter use literal
+    // text, but set_text still parses mnemonics. Compare like with like.
+    fn check_text(&self) -> Cow<'_, str> {
+        if cfg!(target_os = "macos") || !self.text.contains('&') {
+            Cow::Borrowed(&self.text)
+        } else {
+            Cow::Owned(menu_label(&self.text))
+        }
+    }
+
     fn build<R: Runtime>(&self, app: &AppHandle<R>) -> tauri::Result<MenuItemKind<R>> {
         Ok(match self.checked {
             Some(checked) => MenuItemKind::Check(
-                CheckMenuItemBuilder::with_id(&self.id, &self.text)
+                CheckMenuItemBuilder::with_id(&self.id, self.check_text())
                     .checked(checked)
                     .build(app)?,
             ),
@@ -58,8 +69,8 @@ impl Row {
     fn update<R: Runtime>(&self, item: &MenuItemKind<R>) -> tauri::Result<()> {
         match (item, self.checked) {
             (MenuItemKind::Check(check), Some(selected)) => {
-                if check.text()? != self.text {
-                    check.set_text(&self.text)?;
+                if check.text()? != self.check_text() {
+                    check.set_text(menu_label(&self.text))?;
                 }
                 // Native menus may toggle a check before the backend accepts a switch.
                 if check.is_checked()? != selected {
@@ -171,6 +182,20 @@ pub(super) fn sync<R: Runtime>(
 mod tests {
     use super::*;
     use crate::types::StoredAccount;
+
+    #[test]
+    fn literal_ampersands_survive_creation_and_quota_updates() {
+        let row = Row {
+            id: account_menu_id("a"),
+            text: "R&D && QA".into(),
+            checked: Some(true),
+        };
+        #[cfg(target_os = "macos")]
+        assert_eq!(row.check_text(), "R&D && QA");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(row.check_text(), "R&&D &&&& QA");
+        assert_eq!(menu_label(&row.text), "R&&D &&&& QA");
+    }
 
     #[test]
     fn only_structure_changes_touch_native_item_positions() {

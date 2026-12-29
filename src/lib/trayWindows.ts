@@ -12,7 +12,7 @@ export function shownWindows(usage: UsageInfo | undefined): ShownWindow[] {
   if (!usage || usage.error) return [];
   const result: ShownWindow[] = [];
   const add = (used: number | null, minutes: number | null, resetAt: number | null, weekly: boolean) => {
-    if (used == null) return;
+    if (used == null || !Number.isFinite(used)) return;
     const duration = minutes ?? (weekly ? 7 * 1440 : 300);
     const label = duration === 300 ? t("Session")
       : duration === 7 * 1440 ? t("Weekly")
@@ -24,11 +24,18 @@ export function shownWindows(usage: UsageInfo | undefined): ShownWindow[] {
   add(usage.secondary_used_percent, usage.secondary_window_minutes, usage.secondary_resets_at, true);
 
   for (const window of usage.windows ?? []) {
-    const monthly = window.id === "monthly" || window.label.toLowerCase() === "monthly";
+    if (!Number.isFinite(window.used_percent)) continue;
+    const monthly = window.id.toLowerCase() === "monthly" || window.label.toLowerCase() === "monthly";
     const label = monthly ? t("Monthly") : t(window.label);
     if (window.id === "five_hour" && usage.primary_used_percent != null) continue;
     if (window.id === "seven_day" && usage.secondary_used_percent != null) continue;
-    if (monthly && result.some(item => item.label === label && item.used === window.used_percent)) continue;
+    if (monthly) {
+      const slot = result.find(item => item.label === label && item.used === window.used_percent);
+      if (slot) {
+        slot.resetAt ??= window.resets_at;
+        continue;
+      }
+    }
     result.push({
       label, used: window.used_percent, resetAt: window.resets_at,
       isLongWindow: monthly || (window.window_minutes ?? 0) >= 1440,

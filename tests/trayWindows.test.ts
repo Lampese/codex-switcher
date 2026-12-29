@@ -17,6 +17,18 @@ test("a monthly limit keeps its period in either position or as an explicit wind
   } as UsageInfo), expected);
 });
 
+test("a repeated monthly window supplies missing reset data without a second bar", () => {
+  const usage = {
+    primary_used_percent: 0, primary_window_minutes: 28 * 1440, primary_resets_at: null,
+    windows: [{ id: "MONTHLY", label: "30d", used_percent: 0, resets_at: 123, window_minutes: null }],
+  } as UsageInfo;
+  assert.deepEqual(shownWindows(usage), [
+    { label: "Monthly", used: 0, resetAt: 123, isLongWindow: true },
+  ]);
+  assert.deepEqual(shownWindows({ ...usage, primary_used_percent: NaN, windows: [] }), []);
+  assert.deepEqual(shownWindows({ ...usage, error: "unavailable" }), []);
+});
+
 test("standard Claude windows are not repeated alongside model limits", () => {
   const result = shownWindows({
     primary_used_percent: 1, secondary_used_percent: 2,
