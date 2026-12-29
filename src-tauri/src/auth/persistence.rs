@@ -57,7 +57,7 @@ pub(super) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
 
 /// Stage and sync the whole file before touching the destination. NamedTempFile
 /// creates Unix files with mode 0600 and removes unfinished files on drop.
-pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     stage(path, bytes)?.publish()
 }
 

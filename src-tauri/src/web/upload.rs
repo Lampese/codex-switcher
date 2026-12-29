@@ -13,6 +13,7 @@ use crate::commands::account::MAX_IMPORT_FILE_BYTES;
 pub(super) struct UploadEncryptedArgs {
     #[serde(alias = "contents_base64")]
     contents_base64: String,
+    passphrase: Option<String>,
     chunk: Option<Chunk>,
 }
 
@@ -38,7 +39,7 @@ pub(super) struct BackupUpload(Arc<Mutex<Option<Pending>>>);
 
 pub(super) enum Received {
     Pending(String),
-    Complete(Vec<u8>),
+    Complete(Vec<u8>, Option<String>),
 }
 
 impl BackupUpload {
@@ -48,7 +49,7 @@ impl BackupUpload {
             .map_err(|error| format!("Failed to decode uploaded backup: {error}"))?;
         let Some(chunk) = args.chunk else {
             // Preserve the single-request API for small files.
-            return Ok(Received::Complete(bytes));
+            return Ok(Received::Complete(bytes, args.passphrase));
         };
         if chunk.total > MAX_IMPORT_FILE_BYTES as usize
             || bytes.is_empty()
@@ -60,7 +61,7 @@ impl BackupUpload {
         let mut slot = self.0.lock().map_err(|_| "Backup upload unavailable")?;
         if chunk.offset == 0 && chunk.upload_id.is_none() {
             if bytes.len() == chunk.total {
-                return Ok(Received::Complete(bytes));
+                return Ok(Received::Complete(bytes, args.passphrase));
             }
             let id = Uuid::new_v4().to_string();
             *slot = Some(Pending {
@@ -83,7 +84,10 @@ impl BackupUpload {
         pending.bytes.extend_from_slice(&bytes);
         pending.updated = Instant::now();
         if pending.bytes.len() == pending.total {
-            Ok(Received::Complete(slot.take().unwrap().bytes))
+            Ok(Received::Complete(
+                slot.take().unwrap().bytes,
+                args.passphrase,
+            ))
         } else {
             Ok(Received::Pending(pending.id.clone()))
         }

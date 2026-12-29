@@ -33,11 +33,11 @@ const SLIM_AUTH_API_KEY: u8 = 0;
 const SLIM_AUTH_CHATGPT: u8 = 1;
 
 const FULL_FILE_MAGIC: &[u8; 4] = b"CSWF";
-const FULL_FILE_VERSION: u8 = 1;
+const FULL_FILE_VERSION: u8 = 2;
 const FULL_SALT_LEN: usize = 16;
 const FULL_NONCE_LEN: usize = 24;
 const FULL_KDF_ITERATIONS: u32 = 210_000;
-const FULL_PRESET_PASSPHRASE: &str = "gT7kQ9mV2xN4pL8sR1dH6zW3cB5yF0uJ_aE7nK2tP9vM4rX1";
+const LEGACY_V1_PASSPHRASE: &str = "gT7kQ9mV2xN4pL8sR1dH6zW3cB5yF0uJ_aE7nK2tP9vM4rX1";
 
 const MAX_IMPORT_JSON_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_IMPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -71,11 +71,13 @@ pub async fn list_accounts() -> Result<Vec<AccountInfo>, String> {
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
 
+    let masked: HashSet<_> = store.masked_account_ids.iter().collect();
     let accounts: Vec<AccountInfo> = store
         .accounts
         .iter()
         .map(|a| {
             let mut info = AccountInfo::from_stored(a, active_id);
+            info.is_masked = Some(masked.contains(&a.id));
             super::usage::apply_cached_account_metadata(&mut info);
             info
         })
@@ -349,43 +351,45 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
     })
 }
 
-/// Export full account config as an encrypted file.
+/// Desktop and Web use the same backup format. Keep the expensive key
+/// derivation off the runtime, and never hold the storage lock while doing it.
 #[tauri::command]
-pub async fn export_accounts_full_encrypted_file(path: String) -> Result<(), String> {
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let encrypted =
-        encode_full_encrypted_store(&store, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
-    write_encrypted_file(&path, &encrypted).map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn export_accounts_full_encrypted_file(
+    path: String,
+    passphrase: String,
+) -> Result<(), String> {
+    let encrypted = export_accounts_full_encrypted_bytes(passphrase).await?;
+    crate::auth::write_atomic(std::path::Path::new(&path), &encrypted).map_err(|e| e.to_string())
 }
 
-/// Export full account config as encrypted bytes for browser clients.
-pub async fn export_accounts_full_encrypted_bytes() -> Result<Vec<u8>, String> {
+pub async fn export_accounts_full_encrypted_bytes(passphrase: String) -> Result<Vec<u8>, String> {
     let store = load_accounts().map_err(|e| e.to_string())?;
-    encode_full_encrypted_store(&store, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || encode_full_encrypted_store(&store, &passphrase))
+        .await
+        .map_err(|_| "Backup export interrupted")?
+        .map_err(|e| e.to_string())
 }
 
-/// Import full account config from an encrypted file, skipping existing accounts.
 #[tauri::command]
 pub async fn import_accounts_full_encrypted_file(
     path: String,
+    passphrase: Option<String>,
 ) -> Result<ImportAccountsSummary, String> {
     let encrypted = read_encrypted_file(&path).map_err(|e| e.to_string())?;
-    let imported = decode_full_encrypted_store(&encrypted, FULL_PRESET_PASSPHRASE)
-        .map_err(|e| e.to_string())?;
-    validate_imported_store(&imported).map_err(|e| e.to_string())?;
-
-    merge_accounts_store(imported).map_err(|e| e.to_string())
+    import_accounts_full_encrypted_bytes(encrypted, passphrase).await
 }
 
-/// Import full account config from encrypted bytes uploaded through the browser UI.
 pub async fn import_accounts_full_encrypted_bytes(
     bytes: Vec<u8>,
+    passphrase: Option<String>,
 ) -> Result<ImportAccountsSummary, String> {
-    let imported =
-        decode_full_encrypted_store(&bytes, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
+    let imported = tokio::task::spawn_blocking(move || {
+        decode_full_encrypted_store(&bytes, passphrase.as_deref())
+    })
+    .await
+    .map_err(|_| "Backup import interrupted")?
+    .map_err(|e| e.to_string())?;
     validate_imported_store(&imported).map_err(|e| e.to_string())?;
-
     merge_accounts_store(imported).map_err(|e| e.to_string())
 }
 
@@ -628,7 +632,15 @@ async fn restore_slim_accounts(
 }
 
 fn encode_full_encrypted_store(store: &AccountsStore, passphrase: &str) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        !passphrase.trim().is_empty(),
+        "A backup passphrase is required"
+    );
     let json = serde_json::to_vec(store).context("Failed to serialize account store")?;
+    anyhow::ensure!(
+        json.len() as u64 <= MAX_IMPORT_JSON_BYTES,
+        "Account data exceeds the backup restore limit"
+    );
     let compressed = compress_bytes(&json).context("Failed to compress account store")?;
 
     let mut salt = [0u8; FULL_SALT_LEN];
@@ -655,7 +667,7 @@ fn encode_full_encrypted_store(store: &AccountsStore, passphrase: &str) -> anyho
 
 fn decode_full_encrypted_store(
     file_bytes: &[u8],
-    passphrase: &str,
+    passphrase: Option<&str>,
 ) -> anyhow::Result<AccountsStore> {
     if file_bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
         anyhow::bail!("Encrypted file is too large");
@@ -670,10 +682,13 @@ fn decode_full_encrypted_store(
         anyhow::bail!("Encrypted file header is invalid");
     }
 
-    let version = file_bytes[4];
-    if version != FULL_FILE_VERSION {
-        anyhow::bail!("Unsupported encrypted file version: {version}");
-    }
+    let passphrase = match file_bytes[4] {
+        1 => LEGACY_V1_PASSPHRASE,
+        FULL_FILE_VERSION => passphrase
+            .filter(|value| !value.trim().is_empty())
+            .context("A passphrase is required for this backup")?,
+        version => anyhow::bail!("Unsupported encrypted file version: {version}"),
+    };
 
     let salt_start = 5;
     let nonce_start = salt_start + FULL_SALT_LEN;
@@ -725,33 +740,23 @@ fn decompress_bytes_with_limit(input: &[u8], max_bytes: u64) -> anyhow::Result<V
     Ok(decompressed)
 }
 
-fn write_encrypted_file(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    fs::write(path, bytes).with_context(|| format!("Failed to write file: {path}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to set file permissions: {path}"))?;
-    }
-
-    Ok(())
-}
-
 fn read_encrypted_file(path: &str) -> anyhow::Result<Vec<u8>> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Failed to read file metadata: {path}"))?;
-    if metadata.len() > MAX_IMPORT_FILE_BYTES {
-        anyhow::bail!("Encrypted file is too large");
-    }
-
-    fs::read(path).with_context(|| format!("Failed to read file: {path}"))
+    let file = fs::File::open(path).context("Failed to open backup file")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMPORT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn merge_accounts_store(imported: AccountsStore) -> anyhow::Result<ImportAccountsSummary> {
     mutate_accounts(|current| {
         let imported_version = imported.version;
-        let imported_active_id = imported.active_account_id;
+        // Import cannot select a different account or implicitly sign in.
+        current.active_account_id = current
+            .active_account_id
+            .take()
+            .filter(|id| current.accounts.iter().any(|a| &a.id == id));
+        let masked: HashSet<_> = imported.masked_account_ids.into_iter().collect();
         let total_in_payload = imported.accounts.len();
         let mut imported_count = 0usize;
         let mut existing_ids: HashSet<String> =
@@ -765,28 +770,14 @@ fn merge_accounts_store(imported: AccountsStore) -> anyhow::Result<ImportAccount
             }
             existing_ids.insert(account.id.clone());
             existing_names.insert(account.name.clone());
+            if masked.contains(&account.id) && !current.masked_account_ids.contains(&account.id) {
+                current.masked_account_ids.push(account.id.clone());
+            }
             current.accounts.push(account);
             imported_count += 1;
         }
 
         current.version = current.version.max(imported_version).max(1);
-
-        let current_active_is_valid = current
-            .active_account_id
-            .as_ref()
-            .is_some_and(|id| current.accounts.iter().any(|a| &a.id == id));
-
-        if !current_active_is_valid {
-            if let Some(imported_active) = imported_active_id {
-                if current.accounts.iter().any(|a| a.id == imported_active) {
-                    current.active_account_id = Some(imported_active);
-                } else {
-                    current.active_account_id = current.accounts.first().map(|a| a.id.clone());
-                }
-            } else {
-                current.active_account_id = current.accounts.first().map(|a| a.id.clone());
-            }
-        }
 
         Ok(ImportAccountsSummary {
             total_in_payload,
@@ -802,10 +793,10 @@ pub async fn get_masked_account_ids() -> Result<Vec<String>, String> {
     crate::auth::storage::get_masked_account_ids().map_err(|e| e.to_string())
 }
 
-/// Set the list of masked account IDs
+/// Change only the selected rows. Older API clients send a complete list with no flag.
 #[tauri::command]
-pub async fn set_masked_account_ids(ids: Vec<String>) -> Result<(), String> {
-    crate::auth::storage::set_masked_account_ids(ids).map_err(|e| e.to_string())
+pub async fn set_masked_account_ids(ids: Vec<String>, masked: Option<bool>) -> Result<(), String> {
+    crate::auth::storage::set_masked_account_ids(ids, masked).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1060,5 +1051,120 @@ mod active_account_repair_tests {
             Some("manual-choice")
         );
         assert!(read_current_auth().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod full_backup_tests {
+    use super::*;
+    use crate::auth::{
+        get_accounts_file, get_config_dir, set_masked_account_ids, test_support::TestHome,
+    };
+    use base64::engine::general_purpose::STANDARD;
+
+    #[tokio::test]
+    async fn imports_previous_web_binary_v1_without_changing_the_login() {
+        let _home = TestHome::new();
+        let bytes = STANDARD
+            .decode(include_str!("../../tests/fixtures/full-v1.b64").trim())
+            .unwrap();
+        let summary = import_accounts_full_encrypted_bytes(bytes, None)
+            .await
+            .unwrap();
+        assert_eq!(summary.imported_count, 1);
+        let store = load_accounts().unwrap();
+        assert!(store.active_account_id.is_none());
+        assert_eq!(store.accounts[0].name, "Legacy fixture");
+    }
+
+    #[tokio::test]
+    async fn mask_patches_preserve_other_rows_and_list_snapshots_include_visibility() {
+        let _home = TestHome::new();
+        let add = |name: &str| {
+            add_account(StoredAccount::new_api_key(name.into(), "test".into()))
+                .unwrap()
+                .id
+        };
+        let a = add("one");
+        let b = add("two");
+        super::set_masked_account_ids(vec![a.clone()], None)
+            .await
+            .unwrap();
+        super::set_masked_account_ids(vec![b.clone()], Some(true))
+            .await
+            .unwrap();
+        super::set_masked_account_ids(vec![b.clone()], Some(true))
+            .await
+            .unwrap();
+        let rows = super::list_accounts().await.unwrap();
+        assert!(rows.iter().all(|row| row.is_masked == Some(true)));
+        super::set_masked_account_ids(vec![a], Some(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            super::get_masked_account_ids().await.unwrap(),
+            std::slice::from_ref(&b)
+        );
+        remove_account(&b).unwrap();
+        assert!(super::get_masked_account_ids().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_backup_v2_round_trip_and_atomic_rejections() {
+        let _home = TestHome::new();
+        let account =
+            add_account(StoredAccount::new_api_key("saved".into(), "fixture".into())).unwrap();
+        set_masked_account_ids(vec![account.id.clone()], None).unwrap();
+        let pass = " unique test phrase 🔑 ";
+        let path = get_config_dir().unwrap().join("export.cswf");
+        let dest = path.to_str().unwrap().to_owned();
+        assert!(
+            export_accounts_full_encrypted_file(dest.clone(), "  ".into())
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        export_accounts_full_encrypted_file(dest.clone(), pass.into())
+            .await
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let other = export_accounts_full_encrypted_bytes(pass.into())
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..5], b"CSWF\x02");
+        assert_ne!(&bytes[5..21], &other[5..21]);
+        assert_ne!(&bytes[21..45], &other[21..45]);
+        remove_account(&account.id).unwrap();
+        let current =
+            add_account(StoredAccount::new_api_key("current".into(), "local".into())).unwrap();
+        mutate_accounts(|store| {
+            store.active_account_id = Some(current.id.clone());
+            Ok(())
+        })
+        .unwrap();
+        let before = fs::read(get_accounts_file().unwrap()).unwrap();
+        for wrong in [None, Some(" ".into()), Some(pass.trim().into())] {
+            let err = import_accounts_full_encrypted_file(dest.clone(), wrong)
+                .await
+                .unwrap_err();
+            assert!(!err.contains(pass.trim()));
+        }
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(import_accounts_full_encrypted_bytes(bad, Some(pass.into()))
+            .await
+            .is_err());
+        assert_eq!(fs::read(get_accounts_file().unwrap()).unwrap(), before);
+        let imported = import_accounts_full_encrypted_bytes(bytes, Some(pass.into()))
+            .await
+            .unwrap();
+        assert_eq!(imported.imported_count, 1);
+        let store = load_accounts().unwrap();
+        assert_eq!(store.active_account_id, Some(current.id));
+        assert!(store.masked_account_ids.contains(&account.id));
+        for entry in fs::read_dir(get_config_dir().unwrap()).unwrap() {
+            let data = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&data).contains(pass.trim()));
+        }
     }
 }

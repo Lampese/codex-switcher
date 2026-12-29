@@ -211,6 +211,7 @@ pub fn remove_account(account_id: &str) -> Result<()> {
             anyhow::bail!("Account not found: {account_id}");
         }
 
+        store.masked_account_ids.retain(|id| id != account_id);
         if store.active_account_id.as_deref() == Some(account_id) {
             store.active_account_id = store.accounts.first().map(|account| account.id.clone());
         }
@@ -284,9 +285,23 @@ pub fn get_masked_account_ids() -> Result<Vec<String>> {
 }
 
 /// Set the list of masked account IDs
-pub fn set_masked_account_ids(ids: Vec<String>) -> Result<()> {
+pub fn set_masked_account_ids(ids: Vec<String>, masked: Option<bool>) -> Result<()> {
     mutate_accounts(|store| {
-        store.masked_account_ids = ids;
+        if let Some(mask) = masked {
+            let selected: HashSet<_> = ids.into_iter().collect();
+            store.masked_account_ids.retain(|id| !selected.contains(id));
+            if mask {
+                store.masked_account_ids.extend(
+                    store
+                        .accounts
+                        .iter()
+                        .filter(|a| selected.contains(&a.id))
+                        .map(|a| a.id.clone()),
+                );
+            }
+        } else {
+            store.masked_account_ids = ids;
+        }
         Ok(())
     })
 }

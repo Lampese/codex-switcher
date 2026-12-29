@@ -75,11 +75,12 @@ test("local access needs no header and an 8 MiB backup fits in bounded JSON requ
     assert.equal(url, "/api/invoke/import_accounts_full_encrypted_bytes");
     const body = String(init.body);
     assert(Buffer.byteLength(body) <= 2 * 1024 * 1024);
-    const { contentsBase64, chunk } = JSON.parse(body);
+    const { contentsBase64, chunk, passphrase } = JSON.parse(body);
     assert.equal(chunk.offset, offset);
     assert.equal(chunk.total, size);
     assert.equal(chunk.uploadId, offset ? "id" : undefined);
     offset += Buffer.from(contentsBase64, "base64").length;
+    assert.equal(passphrase, offset === size ? "only on last" : undefined);
     return Response.json(offset === size ? { imported_count: 1 } : { uploadId: "id" });
   });
   assert(await openWebSession("", () => {}));
@@ -87,6 +88,6 @@ test("local access needs no header and an 8 MiB backup fits in bounded JSON requ
   const file = new Blob([new Uint8Array(size)]);
   await assert.rejects(uploadWebBackup(new Blob([file, "x"])), /8 MiB/);
   assert.equal(offset, 0);
-  assert.equal((await uploadWebBackup(file)).imported_count, 1);
+  assert.equal((await uploadWebBackup(file, "only on last")).imported_count, 1);
   assert.equal(offset, size);
 });

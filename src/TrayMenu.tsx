@@ -841,6 +841,7 @@ function TrayMenu() {
             accounts.map((account) =>
               renderRow(account, usageById[account.id], {
                 isCurrent: account.is_active,
+                isMasked: account.is_masked,
                 stats: statsById[account.id],
               })
             )

@@ -68,7 +68,7 @@ async fn desktop_and_web_share_transactions() {
 
         let rejected = load_accounts().unwrap().accounts.remove(0);
         fs::write(dir.join("ready"), []).unwrap();
-        crate::commands::set_masked_account_ids(vec![rejected.id.clone()])
+        crate::commands::set_masked_account_ids(vec![rejected.id.clone()], None)
             .await
             .unwrap();
         mutate_app_settings(|settings| {
