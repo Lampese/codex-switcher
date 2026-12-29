@@ -1647,7 +1647,7 @@ function App() {
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
       <WindowResizeBorders isMaximized={isWindowMaximized} />
-      <header className="sticky top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+      <header className="sticky [@media(max-height:30rem)]:relative top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
         <div className={isTauriRuntime() ? "flex h-9 items-center bg-white px-3 dark:bg-gray-900" : "hidden"}>
           <div
             onMouseDown={handleTitlebarDrag}
@@ -2089,12 +2089,12 @@ function App() {
           activeAccount={accounts.find((account) => account.is_active)}
           loading={loading}
           error={error}
-          errorActions={
-            <AccountRecovery onReload={async (restored) => {
+          renderError={(message) => (
+            <AccountRecovery error={message} onReload={async (restored) => {
               await loadAccounts();
               if (restored) showWarmupToast(t("Account list restored. The original file was preserved."));
             }} />
-          }
+          )}
           emptyHint="Add your first Codex account to get started"
           onAdd={() => setIsAddModalOpen(true)}
           hasExpiry

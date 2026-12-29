@@ -9,22 +9,37 @@ interface RecoveryPreview {
 }
 
 type Props = {
+  error: string;
   onReload: (restored: boolean) => Promise<void>;
 };
 
-export function AccountRecovery({ onReload }: Props) {
+export function AccountRecovery({ error, onReload }: Props) {
   const [preview, setPreview] = useState<RecoveryPreview | null>();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  // Only storage::read_accounts reports this error. Transport and permission
+  // failures must not suggest replacing an otherwise healthy account list.
+  const damaged = error.startsWith("Failed to parse accounts file:");
 
   useEffect(() => {
+    if (!damaged) return;
     let cancelled = false;
     invokeBackend<RecoveryPreview | null>("preview_account_recovery")
       .then((result) => { if (!cancelled) setPreview(result); })
-      .catch((error) => { if (!cancelled) setFailure(String(error)); });
+      .catch((err) => { if (!cancelled) setFailure(String(err)); });
     return () => { cancelled = true; };
-  }, []);
+  }, [damaged, error, attempt]);
+
+  async function reload() {
+    setFailure("");
+    setPreview(undefined);
+    setConfirming(false);
+    await onReload(false);
+    setAttempt((value) => value + 1);
+  }
 
   async function restore() {
     if (!preview || busy) return;
@@ -32,17 +47,26 @@ export function AccountRecovery({ onReload }: Props) {
     try {
       await invokeBackend("restore_account_list", { revision: preview.revision });
       await onReload(true);
-    } catch (error) {
-      setFailure(error instanceof Error ? error.message : String(error));
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : String(err));
+    } finally {
       setBusy(false);
     }
   }
 
-  const secondary = "rounded-lg border border-gray-300 px-3 py-2 dark:border-gray-600 disabled:opacity-50";
+  const secondary = "rounded-lg border border-gray-300 px-3 py-2 hover:bg-gray-50 dark:border-gray-600 dark:hover:bg-gray-800 disabled:opacity-50";
   return (
-    <div className="mx-auto mt-5 max-w-md space-y-3 text-sm text-gray-700 dark:text-gray-300">
+    <section
+      aria-labelledby="account-recovery-title"
+      className="mx-auto my-6 max-w-md space-y-3 rounded-2xl border border-gray-200 bg-white p-4 text-left text-sm text-gray-700 sm:my-12 sm:p-5 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
+    >
+      <h2 id="account-recovery-title" className="text-base font-semibold text-gray-900 dark:text-gray-100">
+        {confirming && !failure ? t("Restore this account list?") : t("Couldn’t load accounts")}
+      </h2>
       {failure ? (
-        <p role="alert">{failure}</p>
+        <p role="alert" className="text-red-600 dark:text-red-300 [overflow-wrap:anywhere]">{t(failure)}</p>
+      ) : !damaged ? (
+        <p>{t("Try reloading. If the problem continues, check the error details.")}</p>
       ) : preview ? (
         <>
           <p>
@@ -53,7 +77,7 @@ export function AccountRecovery({ onReload }: Props) {
           </p>
           {confirming && (
             <p role="alert">
-              {t("Replace the account list? The damaged file will be kept as a separate copy. Your current Codex login will stay unchanged. Some accounts may need to sign in again.")}
+              {t("The damaged file will be kept as a separate copy. Your current Codex login will stay unchanged. Some accounts may need to sign in again.")}
             </p>
           )}
         </>
@@ -62,15 +86,19 @@ export function AccountRecovery({ onReload }: Props) {
       ) : (
         <p role="status">{t("Checking for a recoverable account list…")}</p>
       )}
-      <div className="flex justify-center gap-2">
+      <details className="text-xs text-gray-500 dark:text-gray-400">
+        <summary className="cursor-pointer py-1">{t("Error details")}</summary>
+        <p className="mt-1 select-text [overflow-wrap:anywhere]">{error}</p>
+      </details>
+      <div className="flex flex-wrap justify-end gap-2 pt-1">
         {confirming && !failure ? (
           <button className={secondary} disabled={busy} onClick={() => setConfirming(false)}>{t("Cancel")}</button>
         ) : (
-          <button className={secondary} disabled={busy} onClick={() => void onReload(false)}>{t("Reload")}</button>
+          <button className={secondary} disabled={busy} onClick={() => void reload()}>{t("Reload")}</button>
         )}
-        {preview && !failure && (
+        {damaged && preview && !failure && (
           <button
-            className="rounded-lg bg-gray-900 px-3 py-2 font-medium text-white dark:bg-gray-100 dark:text-gray-900 disabled:opacity-50"
+            className="rounded-lg bg-gray-900 px-3 py-2 font-medium text-white hover:bg-gray-800 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200 disabled:opacity-50"
             disabled={busy}
             onClick={() => confirming ? void restore() : setConfirming(true)}
           >
@@ -78,6 +106,6 @@ export function AccountRecovery({ onReload }: Props) {
           </button>
         )}
       </div>
-    </div>
+    </section>
   );
 }
