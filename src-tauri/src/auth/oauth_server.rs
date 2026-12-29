@@ -1,10 +1,11 @@
 //! Local OAuth server for handling ChatGPT login flow
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -20,12 +21,14 @@ const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CALLBACK_PORTS: [u16; 2] = [1455, 1457];
 
 fn callback_host(config: Option<&str>) -> Result<IpAddr> {
-    match config {
-        None | Some("localhost") => Ok(Ipv4Addr::LOCALHOST.into()),
-        Some(value) => value
-            .parse()
-            .context("CODEX_SWITCHER_OAUTH_HOST must be an IP address"),
+    let value = config.unwrap_or_default().trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("localhost") {
+        return Ok(Ipv4Addr::LOCALHOST.into());
     }
+    let host: Ipv4Addr = value
+        .parse()
+        .context("CODEX_SWITCHER_OAUTH_HOST must be an IPv4 address")?;
+    Ok(host.into())
 }
 
 // Only the listener may use a container address. The browser always returns
@@ -42,6 +45,31 @@ fn bind_callback<T, E: std::fmt::Display>(
             .map_err(|second| anyhow::anyhow!(
                 "Cannot start OAuth callback on {host}. Port {primary}: {first}. Port {fallback}: {second}. Free one of these ports and retry."
             )),
+    }
+}
+
+// A cancelled login may still be releasing its listener. Retry only when a
+// registered port is in use, preserving the errors for both ports.
+async fn start_callback_server(host: IpAddr) -> Result<(Server, u16)> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let mut busy = false;
+        let result = bind_callback(host, |addr| {
+            TcpListener::bind(addr).inspect_err(|err| {
+                busy |= err.kind() == ErrorKind::AddrInUse;
+            })
+        });
+        match result {
+            Ok((listener, port)) => {
+                let server = Server::from_listener(listener, None)
+                    .map_err(|err| anyhow::anyhow!("Cannot start OAuth callback: {err}"))?;
+                return Ok((server, port));
+            }
+            Err(_) if busy && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -174,12 +202,23 @@ pub async fn start_oauth_login(
     oneshot::Receiver<Result<OAuthLoginResult>>,
     Arc<AtomicBool>,
 )> {
+    let config = std::env::var("CODEX_SWITCHER_OAUTH_HOST").ok();
+    start_oauth_login_on(account_name, config.as_deref()).await
+}
+
+async fn start_oauth_login_on(
+    account_name: String,
+    config: Option<&str>,
+) -> Result<(
+    OAuthLoginInfo,
+    oneshot::Receiver<Result<OAuthLoginResult>>,
+    Arc<AtomicBool>,
+)> {
     let pkce = generate_pkce();
     let state = generate_state();
 
-    let config = std::env::var("CODEX_SWITCHER_OAUTH_HOST").ok();
-    let host = callback_host(config.as_deref())?;
-    let (server, actual_port) = bind_callback(host, Server::http)?;
+    let host = callback_host(config)?;
+    let (server, actual_port) = start_callback_server(host).await?;
     let redirect_uri = callback_uri(actual_port);
     let auth_url = build_authorize_url(DEFAULT_ISSUER, CLIENT_ID, &redirect_uri, &pkce, &state);
 
@@ -222,7 +261,7 @@ async fn run_oauth_server(
     cancelled: Arc<AtomicBool>,
 ) -> Result<OAuthLoginResult> {
     let timeout = Duration::from_secs(300); // 5 minute timeout
-    let start = std::time::Instant::now();
+    let start = Instant::now();
 
     loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -496,6 +535,72 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("1455: os error 10013") && error.contains("1457: in use"));
+    }
+
+    #[test]
+    fn callback_host_allows_ipv4_container_addresses_and_empty_values() {
+        for host in [None, Some(""), Some("  "), Some(" LocalHost ")] {
+            assert_eq!(
+                callback_host(host).unwrap(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            );
+        }
+        for host in ["0.0.0.0", "127.0.0.2", "172.17.0.2"] {
+            assert_eq!(callback_host(Some(host)).unwrap().to_string(), host);
+        }
+        for host in ["::1", "::", "[::1]"] {
+            assert!(callback_host(Some(host)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_fallback_receives_redirect_after_immediate_retry() {
+        let _busy = TcpListener::bind("127.0.0.1:1455").unwrap();
+        let login = || start_oauth_login_on("test".into(), Some("localhost"));
+        let (first, previous, cancelled) = login().await.unwrap();
+        assert_eq!(first.callback_port, 1457);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let probe = client.get("http://127.0.0.1:1457/").send().await.unwrap();
+        assert_eq!(probe.status(), 404);
+        drop(probe);
+        cancelled.store(true, Ordering::Relaxed);
+
+        let (second, result, _) = login().await.unwrap();
+        assert_eq!(second.callback_port, 1457);
+        let auth = url::Url::parse(&second.auth_url).unwrap();
+        let params: std::collections::HashMap<_, _> = auth.query_pairs().collect();
+        let redirect = params["redirect_uri"].as_ref();
+        let state = params["state"].as_ref();
+        assert_eq!(redirect, "http://127.0.0.1:1457/auth/callback");
+
+        // An unrelated error must not cancel the new login.
+        let response = client
+            .get(redirect)
+            .query(&[("error", "access_denied")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let response = client
+            .get(redirect)
+            .query(&[("error", "access_denied"), ("state", state)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+
+        for (rx, expected) in [(previous, "cancelled"), (result, "access_denied")] {
+            let outcome = tokio::time::timeout(Duration::from_secs(3), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(outcome.is_err_and(|err| err.to_string().contains(expected)));
+        }
     }
 
     #[tokio::test]
