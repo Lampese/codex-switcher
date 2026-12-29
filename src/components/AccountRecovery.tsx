@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { invokeBackend } from "../lib/platform";
 
@@ -60,42 +61,40 @@ export function AccountRecovery({ error, onReload }: Props) {
       className="mx-auto my-6 max-w-md space-y-3 rounded-2xl border border-gray-200 bg-white p-4 text-left text-sm text-gray-700 sm:my-12 sm:p-5 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
     >
       <h2 id="account-recovery-title" className="text-base font-semibold text-gray-900 dark:text-gray-100">
-        {confirming && !failure ? "Restore this account list?" : "Couldn’t load accounts"}
+        {confirming && !failure ? t("Restore this account list?") : t("Couldn’t load accounts")}
       </h2>
       {failure ? (
-        <p role="alert" className="text-red-600 dark:text-red-300 [overflow-wrap:anywhere]">{failure}</p>
+        <p role="alert" className="text-red-600 dark:text-red-300 [overflow-wrap:anywhere]">{t(failure)}</p>
       ) : !damaged ? (
-        <p>Try reloading. If the problem continues, check the error details.</p>
+        <p>{t("Try reloading. If the problem continues, check the error details.")}</p>
       ) : preview ? (
         <>
           <p>
             {preview.source === "backup"
-              ? "A local backup is available."
-              : "A complete account list was found before the damaged trailing data."}
-            {" "}It contains {preview.account_count} {preview.account_count === 1 ? "account" : "accounts"}.
+              ? t("A local backup is available.")
+              : t("A complete account list was found before the damaged trailing data.")}
+            {" "}{preview.account_count === 1 ? t("It contains one account.") : t("It contains {0} accounts.", preview.account_count)}
           </p>
           {confirming && (
             <p role="alert">
-              The damaged file will be kept as a separate copy. Your current Codex login will stay unchanged.
-              Some accounts may need to sign in again.
+              {t("The damaged file will be kept as a separate copy. Your current Codex login will stay unchanged. Some accounts may need to sign in again.")}
             </p>
           )}
         </>
       ) : preview === null ? (
-        <p>No usable local copy was found. Keep the original accounts.json private and restore
-          a known good copy on the machine running Switcher, then reload.</p>
+        <p>{t("No usable local copy was found. Keep the original accounts.json private and restore a known good copy on the machine running Switcher, then reload.")}</p>
       ) : (
-        <p role="status">Checking for a recoverable account list…</p>
+        <p role="status">{t("Checking for a recoverable account list…")}</p>
       )}
       <details className="text-xs text-gray-500 dark:text-gray-400">
-        <summary className="cursor-pointer py-1">Error details</summary>
+        <summary className="cursor-pointer py-1">{t("Error details")}</summary>
         <p className="mt-1 select-text [overflow-wrap:anywhere]">{error}</p>
       </details>
       <div className="flex flex-wrap justify-end gap-2 pt-1">
         {confirming && !failure ? (
-          <button className={secondary} disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
+          <button className={secondary} disabled={busy} onClick={() => setConfirming(false)}>{t("Cancel")}</button>
         ) : (
-          <button className={secondary} disabled={busy} onClick={() => void reload()}>Reload</button>
+          <button className={secondary} disabled={busy} onClick={() => void reload()}>{t("Reload")}</button>
         )}
         {damaged && preview && !failure && (
           <button
@@ -103,7 +102,7 @@ export function AccountRecovery({ error, onReload }: Props) {
             disabled={busy}
             onClick={() => confirming ? void restore() : setConfirming(true)}
           >
-            {busy ? "Restoring…" : confirming ? "Confirm restore" : "Recover accounts"}
+            {busy ? t("Restoring…") : confirming ? t("Confirm restore") : t("Recover accounts")}
           </button>
         )}
       </div>

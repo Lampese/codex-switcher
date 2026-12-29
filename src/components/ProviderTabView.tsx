@@ -1,4 +1,6 @@
-import { useState, useEffect, type MutableRefObject } from "react";
+import { Modal } from "./Modal";
+import { useState, useEffect, useRef, type MutableRefObject } from "react";
+import { t } from "../i18n";
 import type {
   ExternalProvider,
   KillProviderProcessesResult,
@@ -89,13 +91,13 @@ const PROVIDER_META: Record<
 
 function describeWarmup(provider: ExternalProvider, name: string, outcome: WarmupOutcome): string {
   if (provider === "claude") {
-    if (outcome === "started") return `5h window started for ${name}`;
-    if (outcome === "weekly_limit") return `${name} has used up its week, so nothing was sent`;
-    if (outcome === "already_open") return `The 5h window of ${name} was already open`;
-    if (outcome === "open") return `Warm-up sent for ${name}, the 5h window is open`;
-    return `Warm-up sent for ${name}, but Claude did not confirm an open window`;
+    if (outcome === "started") return t("5h window started for {0}", name);
+    if (outcome === "weekly_limit") return t("{0} has used up its week, so nothing was sent", name);
+    if (outcome === "already_open") return t("The 5h window of {0} was already open", name);
+    if (outcome === "open") return t("Warm-up sent for {0}, the 5h window is open", name);
+    return t("Warm-up sent for {0}, but Claude did not confirm an open window", name);
   }
-  return `Warm-up sent for ${name}`;
+  return t("Warm-up sent for {0}", name);
 }
 
 export function ProviderTabView({
@@ -138,6 +140,10 @@ export function ProviderTabView({
   const [addFilePath, setAddFilePath] = useState<string | null>(null);
   const [addLoading, setAddLoading] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
+  const addAlert = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (addError && !addLoading) addAlert.current?.scrollIntoView({ block: "nearest" });
+  }, [addError, addLoading, processInfo?.count]);
   const [freshForceClose, setFreshForceClose] = useState(false);
   const [reopenAfterFresh, setReopenAfterFresh] = useState(true);
   const [freshCleared, setFreshCleared] = useState(false);
@@ -178,17 +184,17 @@ export function ProviderTabView({
   // The tray can ask for a switch before this tab has loaded
   const closeNotice = closeCheck !== "done"
     ? closeCheck === "failed"
-      ? `Could not check whether ${meta.appName} is running. Cancel and try again.`
-      : `Checking whether ${meta.appName} is running...`
+      ? t("Could not check whether {0} is running. Cancel and try again.", meta.appName)
+      : t("Checking whether {0} is running...", meta.appName)
     : pendingSwitchId === null || pendingAccount
       ? pendingAccount && needsSignIn(pendingAccount)
-        ? `Sign in to this account once in ${meta.appName}, then it can be switched to.`
+        ? t("Sign in to this account once in {0}, then it can be switched to.", meta.appName)
         : undefined
       : loading
-        ? "Loading the account..."
-        : "The account to switch to was not found.";
+        ? t("Loading the account...")
+        : t("The account to switch to was not found.");
   const shownName = (account: ProviderAccountInfo) =>
-    maskedIds.has(account.id) ? "this account" : account.name;
+    maskedIds.has(account.id) ? t("this account") : account.name;
 
   const handleSwitch = async (account: ProviderAccountInfo) => {
     if (switchInFlightRef.current) return;
@@ -198,7 +204,7 @@ export function ProviderTabView({
     try {
       // Tried first, so that the app is not closed for a switch that cannot work
       const note = await onSwitchAccount(accountId);
-      showToast(note ?? `Switched ${meta.label} account.`, note !== null);
+      showToast(note ?? t("Switched {0} account.", meta.label), note !== null);
     } catch (err) {
       const message = fmtErr(err);
       if (message.startsWith(RUNNING_GUARD_PREFIX)) {
@@ -206,7 +212,7 @@ export function ProviderTabView({
         setCloseModalOpen(true);
         return;
       }
-      showToast(`Switch failed: ${message}`, true);
+      showToast(t("Switch failed: {0}", message), true);
     } finally {
       switchInFlightRef.current = false;
       setSwitchingId(null);
@@ -223,23 +229,23 @@ export function ProviderTabView({
         close.rememberSelection();
         reopen.rememberSelection();
       } catch (err) {
-        showToast(`Could not save preference: ${fmtErr(err)}`, true);
+        showToast(t("Could not save preference: {0}", fmtErr(err)), true);
       }
       await onKillProcesses(close.forceClose);
       const after = await onCheckProcesses();
       if (!after) {
-        setCloseError(`Could not check whether ${meta.appName} closed. Try again.`);
+        setCloseError(t("Could not check whether {0} closed. Try again.", meta.appName));
         return;
       }
       if (!after.can_switch) {
         const isMethodShown = close.preference === "ask" && !close.remember;
         setCloseError(
-          `${meta.appName} is still running.` +
+          t("{0} is still running.", meta.appName) +
             (close.forceClose
               ? ""
               : isMethodShown
-                ? " Try again with Force close."
-                : " Force close can be chosen in Settings.")
+                ? t("Try again with Force close.")
+                : t(" Force close can be chosen in Settings."))
         );
         return;
       }
@@ -250,11 +256,11 @@ export function ProviderTabView({
         if (pendingSwitchId) note = await onSwitchAccount(pendingSwitchId);
       } catch (err) {
         if (!shouldReopen) throw err;
-        let message = `Switch failed: ${fmtErr(err)}`;
+        let message = t("Switch failed: {0}", fmtErr(err));
         try {
           await onOpenApp(true);
         } catch (openErr) {
-          message += `. ${meta.appName} was not reopened: ${fmtErr(openErr)}`;
+          message += t(". {0} was not reopened: {1}", meta.appName, fmtErr(openErr));
         }
         showToast(message, true);
         setCloseModalOpen(false);
@@ -268,13 +274,13 @@ export function ProviderTabView({
           showToast(
             note ??
               (pendingSwitchId
-                ? `Switched ${meta.label} account and reopened ${meta.appName}.`
-                : `${meta.appName} restarted.`),
+                ? t("Switched {0} account and reopened {1}.", meta.label, meta.appName)
+                : t("{0} restarted.", meta.appName)),
             note !== null
           );
         } catch (err) {
           showToast(
-            `${note ?? (pendingSwitchId ? "Switched account" : `Closed ${meta.appName}`)}, but reopening ${meta.appName} failed: ${fmtErr(err)}`,
+            t("{0}, but reopening {1} failed: {2}", note ?? (pendingSwitchId ? t("Switched account") : t("Closed {0}", meta.appName)), meta.appName, fmtErr(err)),
             true
           );
         }
@@ -282,15 +288,15 @@ export function ProviderTabView({
         showToast(
           note ??
             (pendingSwitchId
-              ? `Closed ${meta.appName} and switched account.`
-              : `Closed ${meta.appName}.`),
+              ? t("Closed {0} and switched account.", meta.appName)
+              : t("Closed {0}.", meta.appName)),
           note !== null
         );
       }
       setCloseModalOpen(false);
       setPendingSwitchId(null);
     } catch (err) {
-      showToast(`Action failed: ${fmtErr(err)}`, true);
+      showToast(t("Action failed: {0}", fmtErr(err)), true);
     } finally {
       switchInFlightRef.current = false;
       setClosingApp(false);
@@ -299,6 +305,7 @@ export function ProviderTabView({
 
   const closeAddModal = () => {
     setIsAddOpen(false);
+    setAddMode("current");
     setAddName("");
     setAddFilePath(null);
     setAddError(null);
@@ -309,19 +316,28 @@ export function ProviderTabView({
 
   const saveCurrentSession = async () => {
     await onImportCurrent(addName.trim(), addMode === "fresh");
-    showToast(`Saved current ${meta.label} session.`);
+    showToast(t("Saved current {0} session.", meta.label));
   };
 
   const handleFreshClear = async () => {
     const latest = await onCheckProcesses();
-    if (latest && latest.count > 0) {
+    if (!latest) {
+      setAddError(t("Could not check whether {0} is running. Try again.", meta.appName));
+      return;
+    }
+    // The action must say it will quit the app before we can close it.
+    if (latest.count > 0 && !hasRunning) {
+      setAddError(t("{0} is now running. Review the options before continuing.", meta.appName));
+      return;
+    }
+    if (latest.count > 0) {
       await onKillProcesses(freshForceClose);
       const after = await onCheckProcesses();
       if (!after || after.count > 0) {
         setAddError(
           after
-            ? `${meta.appName} is still running. Enable Force close and try again.`
-            : `Could not check whether ${meta.appName} closed. Try again.`
+            ? t("{0} is still running. Enable Force close and try again.", meta.appName)
+            : t("Could not check whether {0} closed. Try again.", meta.appName)
         );
         return;
       }
@@ -333,14 +349,14 @@ export function ProviderTabView({
     if (reopenAfterFresh && isTauriRuntime()) {
       try {
         await onOpenApp();
-        showToast(`Cleared local ${meta.label} auth and opened ${meta.appName}.`);
+        showToast(t("Cleared local {0} auth and opened {1}.", meta.label, meta.appName));
       } catch (reopenErr) {
         setAddError(
-          `Local ${meta.label} auth was cleared, but opening ${meta.appName} failed: ${fmtErr(reopenErr)}. Open ${meta.appName} manually, sign in, then click Save Signed-In Account below.`
+          t("Local {0} auth was cleared, but opening {1} failed: {2}. Open {3} manually, sign in, then click Save Signed-In Account below.", meta.label, meta.appName, fmtErr(reopenErr), meta.appName)
         );
       }
     } else {
-      showToast(`Cleared local ${meta.label} auth.`);
+      showToast(t("Cleared local {0} auth.", meta.label));
     }
   };
 
@@ -360,11 +376,11 @@ export function ProviderTabView({
         closeAddModal();
       } else {
         if (!addFilePath) {
-          setAddError("Please select a credentials file.");
+          setAddError(t("Please select a credentials file."));
           return;
         }
         await onImportFile(addFilePath, addName.trim());
-        showToast(`Imported ${meta.label} account.`);
+        showToast(t("Imported {0} account.", meta.label));
         closeAddModal();
       }
     } catch (err) {
@@ -383,9 +399,9 @@ export function ProviderTabView({
     try {
       await onDeleteAccount(accountId);
       setDeleteConfirmId(null);
-      showToast("Account removed.");
+      showToast(t("Account removed."));
     } catch (err) {
-      showToast(`Delete failed: ${fmtErr(err)}`, true);
+      showToast(t("Delete failed: {0}", fmtErr(err)), true);
     }
   };
 
@@ -398,7 +414,7 @@ export function ProviderTabView({
         provider === "claude" && outcome === "unconfirmed"
       );
     } catch (err) {
-      showToast(`Warm-up failed: ${fmtErr(err)}`, true);
+      showToast(t("Warm-up failed: {0}", fmtErr(err)), true);
     } finally {
       setWarmingUpIds((prev) => new Set([...prev].filter((id) => id !== account.id)));
     }
@@ -413,7 +429,7 @@ export function ProviderTabView({
       !maskedIds.has(account.id);
     const details = [
       describeSides(account),
-      isNameAsked && "No email known, click the name to change it",
+      isNameAsked && t("No email known, click the name to change it"),
     ].filter(Boolean);
     const isAuto =
       !!autoWarmup && (autoWarmup.isAllEnabled || autoWarmup.accountIds.includes(account.id));
@@ -467,22 +483,23 @@ export function ProviderTabView({
 
       {/* Add Account Modal */}
       {isAddOpen && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-lg mx-4 shadow-xl">
-            <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-                Add {meta.label} Account
+        <Modal labelledBy="add-provider-title" onCancel={addLoading ? undefined : closeAddModal}>
+          <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
+            <div className="flex shrink-0 items-center justify-between py-3 pl-5 pr-3 border-b border-gray-100 dark:border-gray-800">
+              <h2 id="add-provider-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+                {t("Add {0} account", meta.label)}
               </h2>
               <button
                 onClick={closeAddModal}
                 disabled={addLoading}
-                className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 disabled:opacity-50"
+                aria-label={t("Close")}
+                className="size-8 rounded-lg text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800 disabled:opacity-50"
               >
                 ✕
               </button>
             </div>
 
-            <div className="flex border-b border-gray-100 dark:border-gray-800">
+            <div className="flex shrink-0 border-b border-gray-100 dark:border-gray-800">
               {(
                 [
                   { id: "current", label: "Current Session" },
@@ -492,31 +509,34 @@ export function ProviderTabView({
               ).map((tab) => (
                 <button
                   key={tab.id}
+                  disabled={addLoading}
+                  aria-pressed={addMode === tab.id}
                   onClick={() => {
                     setAddMode(tab.id);
                     setAddError(null);
                   }}
-                  className={`flex-1 px-3 py-3 text-sm font-medium whitespace-nowrap transition-colors ${
+                  className={`flex-1 px-2 py-2.5 text-sm font-medium transition-colors ${
                     addMode === tab.id
                       ? "text-gray-900 dark:text-gray-100 border-b-2 border-gray-900 dark:border-gray-100 -mb-px"
-                      : "text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+                      : "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
                   }`}
                 >
-                  {tab.label}
+                  {t(tab.label)}
                 </button>
               ))}
             </div>
 
-            <div className="p-5 space-y-4">
+            <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain px-5 py-4 [overflow-wrap:anywhere]">
               <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                  Account Name (optional)
+                <label htmlFor="provider-account-name" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                  {t("Account Name (optional)")}
                 </label>
                 <input
                   type="text"
+                  id="provider-account-name"
                   value={addName}
                   onChange={(e) => setAddName(e.target.value)}
-                  placeholder="Leave blank to use the email, if Claude tells it"
+                  placeholder={t("Use the email address if available")}
                   className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none focus:border-gray-400"
                 />
               </div>
@@ -524,25 +544,27 @@ export function ProviderTabView({
               {addMode === "current" ? (
                 <div className="space-y-3">
                   <p className="text-sm text-gray-500 dark:text-gray-400">
-                    {meta.credentialHint}
+                    {t(meta.credentialHint)}
                   </p>
                 </div>
               ) : addMode === "fresh" ? (
                 <div className="space-y-3 text-sm">
                   <p className="text-gray-500 dark:text-gray-400">
-                    Clears local {meta.appName} auth tokens/cookies without signing out on the server, so previously saved accounts stay valid. Any rotated tokens on your active saved account are backed up first.
-                    {provider === "claude" &&
-                      " Claude Code in the terminal is left alone: to add an account that is only used there, run claude and use /login."}
+                    {t("Switcher backs up the current saved account’s credentials, then clears the local {0} sign-in. Saved accounts stay signed in on the server.", meta.appName)}
                   </p>
+                  {provider === "claude" && (
+                    <p className="text-gray-500 dark:text-gray-400">
+                      {t("Claude Code in the terminal stays open. For a terminal-only account, run claude and use /login.")}
+                    </p>
+                  )}
 
                   {freshCleared ? (
                     <div className="p-3.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 space-y-2">
                       <p className="font-medium text-emerald-800 dark:text-emerald-200">
-                        Local {meta.appName} auth cleared
+                        {t("Cleared local {0} auth.", meta.appName)}
                       </p>
                       <p className="text-xs text-emerald-700 dark:text-emerald-300">
-                        Sign into your new account in {meta.appName}, then click{" "}
-                        <span className="font-semibold">Save Signed-In Account</span> below.
+                        {t("Sign in to {0} with the new account, then choose “Save Signed-In Account”.", meta.appName)}
                       </p>
                       <button
                         type="button"
@@ -554,15 +576,14 @@ export function ProviderTabView({
                         disabled={addLoading}
                         className="text-xs font-medium text-emerald-700 dark:text-emerald-300 underline hover:text-emerald-900 dark:hover:text-emerald-100 disabled:opacity-50"
                       >
-                        Clear Again
+                        {t("Clear Again")}
                       </button>
                     </div>
                   ) : (
                     <>
                       {hasRunning && (
                         <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
-                          {processInfo?.count} {meta.appName}{" "}
-                          {processInfo?.count === 1 ? "process is" : "processes are"} currently running and will be closed before clearing auth.
+                          {t("{0} will close before its local sign-in is cleared. Save your work first.", meta.appName)}
                         </div>
                       )}
 
@@ -576,7 +597,7 @@ export function ProviderTabView({
                               disabled={addLoading}
                               className="h-4 w-4 accent-emerald-600"
                             />
-                            Reopen {meta.appName} after clearing
+                            {t("Open {0} after clearing the local sign-in", meta.appName)}
                           </label>
                         )}
                         <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
@@ -587,7 +608,7 @@ export function ProviderTabView({
                             disabled={addLoading}
                             className="h-4 w-4 accent-red-600"
                           />
-                          Force close
+                          {t("Force close")}
                         </label>
                       </div>
                     </>
@@ -596,7 +617,7 @@ export function ProviderTabView({
               ) : (
                 <div>
                   <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                    Select Credentials File
+                    {t("Select Credentials File")}
                   </label>
                   <div className="flex gap-2">
                     <div className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-600 dark:text-gray-300 truncate">
@@ -609,58 +630,58 @@ export function ProviderTabView({
                       }}
                       className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-medium text-gray-700 dark:text-gray-200"
                     >
-                      Browse...
+                      {t("Browse...")}
                     </button>
                   </div>
                   <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-                    The sign-in is renewed when it is added, so another computer that uses this file has to sign in again.
+                    {t("The sign-in is renewed when it is added, so another computer that uses this file has to sign in again.")}
                   </p>
                 </div>
               )}
 
               {addError && (
-                <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
+                <div ref={addAlert} role="alert" className="scroll-mb-3 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
                   {addError}
                 </div>
               )}
             </div>
 
-            <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
+            <div className="flex shrink-0 gap-3 px-5 py-3 border-t border-gray-100 dark:border-gray-800">
               <button
                 onClick={closeAddModal}
                 disabled={addLoading}
                 className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 disabled:opacity-50"
               >
-                Cancel
+                {t("Cancel")}
               </button>
               <button
                 onClick={() => void handleAddSubmit()}
                 disabled={addLoading}
-                className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 disabled:opacity-50"
+                className="flex-[2] px-3 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 disabled:opacity-50"
               >
                 {addMode === "fresh"
                   ? freshCleared
                     ? addLoading
-                      ? "Saving..."
-                      : "Save Signed-In Account"
+                      ? t("Saving...")
+                      : t("Save Signed-In Account")
                     : addLoading
-                      ? "Clearing..."
+                      ? t("Clearing...")
                       : hasRunning
                         ? reopenAfterFresh && isTauriRuntime()
-                          ? `Quit, Clear Auth & Reopen ${meta.appName}`
-                          : "Quit & Clear Auth"
+                          ? t("Quit, Clear Auth & Reopen {0}", meta.appName)
+                          : t("Quit & Clear Auth")
                         : reopenAfterFresh && isTauriRuntime()
-                          ? `Clear Auth & Open ${meta.appName}`
-                          : "Clear Local Auth"
+                          ? t("Clear Auth & Open {0}", meta.appName)
+                          : t("Clear Local Auth")
                   : addLoading
-                    ? "Saving..."
+                    ? t("Saving...")
                     : addMode === "current"
-                      ? "Save Current Session"
-                      : "Import File"}
+                      ? t("Save Current Session")
+                      : t("Import File")}
               </button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
 
       {closeModalOpen && (
@@ -676,7 +697,7 @@ export function ProviderTabView({
           reopen={reopen}
           isClosing={closingApp}
           busy={closingApp}
-          closeNote={meta.closeNote}
+          closeNote={t(meta.closeNote)}
           onCancel={() => {
             setCloseError(null);
             setCloseModalOpen(false);
@@ -688,7 +709,7 @@ export function ProviderTabView({
 
       {deleteConfirmId && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 px-4 py-3 bg-red-600 text-white rounded-lg shadow-lg text-sm z-50">
-          Click delete again to confirm removal
+          {t("Click delete again to confirm removal")}
         </div>
       )}
     </>

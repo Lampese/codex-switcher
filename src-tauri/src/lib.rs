@@ -8,6 +8,7 @@ pub mod auto_warmup;
 mod cli;
 pub use cli::run_cli;
 pub mod commands;
+mod language;
 pub mod providers;
 #[cfg(desktop)]
 pub mod tray;
@@ -46,6 +47,9 @@ pub fn run() {
             {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
+                if let Err(error) = language::initialize() {
+                    eprintln!("Failed to initialize language: {error}");
+                }
                 app_menu::setup(app.handle())?;
                 tray::setup(app.handle())?;
                 auto_warmup::spawn_scheduler(app.handle().clone());
@@ -84,6 +88,8 @@ pub fn run() {
             commands::get_codex_reopen_info,
             commands::reopen_closed_codex_desktop,
             // Account management
+            language::get_ui_language,
+            language::set_ui_language,
             list_accounts,
             commands::preview_account_recovery,
             commands::restore_account_list,

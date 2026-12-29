@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { isTauriRuntime } from "../lib/platform";
 import { syncThemeFromStorage } from "../lib/theme";
@@ -36,10 +37,10 @@ function BrowserGate({ children }: Props) {
       if (token && await openWebSession(token, () => setStage("locked"))) {
         setStage("open");
       } else {
-        setError("Incorrect web token. Try again.");
+        setError(t("Incorrect web token. Try again."));
       }
     } catch {
-      setError("Couldn’t verify the token. Check your connection and try again.");
+      setError(t("Couldn’t verify the token. Check your connection and try again."));
     } finally {
       setBusy(false);
       input.current?.focus();
@@ -60,19 +61,20 @@ function BrowserGate({ children }: Props) {
           Codex Switcher
         </div>
         {stage === "checking" ? (
-          <p role="status">Checking dashboard access…</p>
+          <p role="status">{t("Checking dashboard access…")}</p>
         ) : stage === "offline" ? (
           <>
-            <p role="alert" className="mb-4 text-sm">Couldn’t verify dashboard access. Check your connection and the Web server address.</p>
-            <button className={button} onClick={() => window.location.reload()}>Retry</button>
+            <p role="alert" className="mb-4 text-sm">{t("Couldn’t verify dashboard access. Check your connection and the Web server address.")}</p>
+            <button className={button} onClick={() => window.location.reload()}>{t("Retry")}</button>
           </>
         ) : (
           <form method="post" onSubmit={unlock}>
-            <h1 className="text-xl font-semibold tracking-tight">Unlock dashboard</h1>
+            <h1 className="text-xl font-semibold tracking-tight">{t("Unlock dashboard")}</h1>
             <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
-              Enter the value set on the server for <code className="inline-block text-xs">CODEX_SWITCHER_WEB_TOKEN</code>.
+              {t("Enter the access token configured on the server.")}
+              <code className="mt-1 block text-xs [overflow-wrap:anywhere]">CODEX_SWITCHER_WEB_TOKEN</code>
             </p>
-            <label htmlFor="web-token" className="mt-6 block text-sm font-medium">Web token</label>
+            <label htmlFor="web-token" className="mt-6 block text-sm font-medium">{t("Web token")}</label>
             <input
               ref={input}
               id="web-token"
@@ -87,11 +89,11 @@ function BrowserGate({ children }: Props) {
             />
             {error && <p id="web-token-error" role="alert" className="mt-2 text-sm text-red-600 dark:text-red-400">{error}</p>}
             <div className="mt-4">
-              <button className={button} type="submit" disabled={busy}>{busy ? "Checking…" : "Unlock"}</button>
+              <button className={button} type="submit" disabled={busy}>{busy ? t("Checking…") : t("Unlock")}</button>
             </div>
             <p className="mt-4 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
-              Lock or reload this tab to clear the token.
-              {!window.isSecureContext && " Only continue over HTTPS or an encrypted tunnel."}
+              {t("Lock or reload this tab to clear the token.")}
+              {!window.isSecureContext && t(" Only continue over HTTPS or an encrypted tunnel.")}
             </p>
           </form>
         )}

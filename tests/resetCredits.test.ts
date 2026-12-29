@@ -137,3 +137,32 @@ test("failed upstream checks are never retried implicitly", async () => {
   }), /401/);
   assert.equal(calls, 1);
 });
+
+test("explicit clock preferences override the locale without changing the date", () => {
+  const midnight = "2026-07-28T00:05:00Z";
+  const options = { locale: "en-US", timeZone: "UTC", compact: true };
+  assert.equal(formatResetCreditDateTime(midnight, { ...options, clock: "h23" }), "Jul 28, 00:05");
+  assert.equal(formatResetCreditDateTime(midnight, { ...options, clock: "h12" }), "Jul 28, 12:05 AM");
+  assert.match(formatResetCreditDateTime("2026-07-28T13:05:00Z", {
+    ...options, locale: "en-GB", clock: "h12",
+  }), /1:05 pm/i);
+});
+
+test("changing the UI language preserves the device's date and time conventions", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const expiry = "2026-07-28T13:05:00Z";
+  const expected = new Intl.DateTimeFormat(undefined, {
+    month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "UTC",
+  }).format(new Date(expiry));
+  try {
+    for (const lang of ["en", "zh-CN"]) {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true, value: { documentElement: { lang } },
+      });
+      assert.equal(formatResetCreditDateTime(expiry, { timeZone: "UTC" }), expected);
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+});

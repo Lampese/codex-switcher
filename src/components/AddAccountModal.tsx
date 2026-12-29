@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { t } from "../i18n";
 import {
   describeFileSource,
   isTauriRuntime,
@@ -65,7 +66,7 @@ export function AddAccountModal({
       setCopied(true);
     } catch {
       link.current?.select();
-      setError("Clipboard unavailable. Copy the link manually.");
+      setError(t("Clipboard unavailable. Copy the link manually."));
     }
   };
 
@@ -75,7 +76,7 @@ export function AddAccountModal({
     try {
       await openExternalUrl(login.auth_url);
     } catch {
-      setError("Couldn’t open the browser. Copy the link and open it manually.");
+      setError(t("Couldn’t open the browser. Copy the link and open it manually."));
     }
   };
 
@@ -114,7 +115,7 @@ export function AddAccountModal({
       onClose();
     } catch (err) {
       if (currentRequest !== requestId.current) return;
-      setError(err instanceof Error ? err.message : String(err));
+      setError(t(err instanceof Error ? err.message : String(err)));
       oauthActive.current = false;
       setLoading(false);
       setLogin(null);
@@ -125,15 +126,18 @@ export function AddAccountModal({
   const handleSelectFile = async () => {
     try {
       const selected = await pickAuthJsonFile();
-      if (selected) setFileSource(selected);
-    } catch (err) {
-      console.error("Failed to open file dialog:", err);
+      if (selected) {
+        setFileSource(selected);
+        setError(null);
+      }
+    } catch {
+      setError(t("Could not open the file picker."));
     }
   };
 
   const handleImportFile = async () => {
     if (!fileSource) {
-      setError("Please select an auth.json file");
+      setError(t("Please select an auth.json file"));
       return;
     }
 
@@ -147,7 +151,7 @@ export function AddAccountModal({
       onClose();
     } catch (err) {
       if (currentRequest !== requestId.current) return;
-      setError(err instanceof Error ? err.message : String(err));
+      setError(t(err instanceof Error ? err.message : String(err)));
       setLoading(false);
     }
   };
@@ -159,10 +163,10 @@ export function AddAccountModal({
       <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between pl-5 pr-3 py-3 border-b border-gray-100 dark:border-gray-800 [@media(max-height:28rem)]:py-1.5">
-          <h2 id="add-account-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? "Re-login to account" : "Add Account"}</h2>
+          <h2 id="add-account-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? t("Re-login to account") : t("Add Account")}</h2>
           <button
             onClick={handleClose}
-            aria-label="Close"
+            aria-label={t("Close")}
             className="grid size-8 shrink-0 place-items-center rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-gray-500 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
           >
             ✕
@@ -182,10 +186,10 @@ export function AddAccountModal({
               }}
               className={`flex-1 px-4 py-3 text-sm font-medium transition-colors ${activeTab === tab
                   ? "text-gray-900 dark:text-gray-100 border-b-2 border-gray-900 dark:border-gray-100 -mb-px"
-                  : "text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300"
+                  : "text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
                 }`}
             >
-              {tab === "oauth" ? "ChatGPT Login" : "Import File"}
+              {tab === "oauth" ? t("ChatGPT Login") : t("Import File")}
             </button>
           ))}
         </div>}
@@ -194,22 +198,22 @@ export function AddAccountModal({
         <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain p-5 [overflow-wrap:anywhere] [@media(max-height:28rem)]:py-3">
           {reloginAccount && (
             <div className="space-y-2 text-sm text-gray-600 dark:text-gray-300">
-              <p>Sign in as {masked ? "this card's account" : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} and select the same workspace.</p>
-              <p>Your saved account name and settings will be kept.</p>
-              {reloginAccount.is_active && <p>Close Codex or switch to another account first so Codex cannot overwrite the renewed login.</p>}
+              <p>{t("Sign in as")} {masked ? t("this card's account") : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} {t("and select the same workspace.")}</p>
+              <p>{t("Your saved account name and settings will be kept.")}</p>
+              {reloginAccount.is_active && <p>{t("Close Codex or switch to another account first so Codex cannot overwrite the renewed login.")}</p>}
             </div>
           )}
           {/* Account name is optional; the backend derives one when blank. */}
           {!reloginAccount && !login && <div>
             <label htmlFor="account-name" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-              Account Name (optional)
+              {t("Account Name (optional)")}
             </label>
             <input
               type="text"
               id="account-name"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Leave blank to use email"
+              placeholder={t("Leave blank to use email")}
               className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 transition-colors"
             />
           </div>}
@@ -221,13 +225,13 @@ export function AddAccountModal({
                 <div className="space-y-3 [@media(max-height:28rem)]:space-y-2">
                   <p role="status" className="flex items-center gap-2 font-medium text-gray-800 dark:text-gray-200">
                     <span aria-hidden="true" className="size-4 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none" />
-                    Waiting for browser login…
+                    {t("Waiting for browser login…")}
                   </p>
-                  <p>Open the link and sign in within five minutes.</p>
+                  <p>{t("Open the link and sign in within five minutes.")}</p>
                   <div className="flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-800">
                     <input
                       ref={link}
-                      aria-label="Sign-in link"
+                      aria-label={t("Sign-in link")}
                       type="text"
                       readOnly
                       value={login.auth_url}
@@ -238,17 +242,17 @@ export function AddAccountModal({
                       onClick={copyLink}
                       className="shrink-0 rounded border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200"
                     >
-                      {copied ? "Copied!" : "Copy"}
+                      {copied ? t("Copied!") : t("Copy")}
                     </button>
                   </div>
                   {!tauriRuntime && (
                     <p className="text-xs leading-relaxed">
-                      Using Docker or SSH? Forward port {login.callback_port} to this device.
+                      {t("Using Docker or SSH? Forward port {0} to this device.", login.callback_port)}
                     </p>
                   )}
                 </div>
               ) : (
-                <p>Generate a link to sign in to ChatGPT in your browser.</p>
+                <p>{t("Generate a link to sign in to ChatGPT in your browser.")}</p>
               )}
             </div>
           )}
@@ -256,7 +260,7 @@ export function AddAccountModal({
           {activeTab === "import" && (
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Select auth.json file
+                {t("Select auth.json file")}
               </label>
               <div className="flex gap-2">
                 <div className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-600 dark:text-gray-300 truncate">
@@ -266,11 +270,11 @@ export function AddAccountModal({
                   onClick={handleSelectFile}
                   className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap"
                 >
-                  Browse...
+                  {t("Browse...")}
                 </button>
               </div>
               <p className="text-xs text-gray-400 dark:text-gray-500 mt-2">
-                Import credentials from an existing Codex auth.json file
+                {t("Import credentials from an existing Codex auth.json file")}
               </p>
             </div>
           )}
@@ -289,19 +293,19 @@ export function AddAccountModal({
             onClick={handleClose}
             className="flex-1 px-2 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
           >
-            Cancel
+            {t("Cancel")}
           </button>
           <button
             ref={openButton}
             onClick={login ? openLink : activeTab === "oauth" ? handleOAuthLogin : handleImportFile}
             disabled={loading}
-            className="flex-[1.5] px-2 py-2.5 text-sm font-medium rounded-lg bg-gray-900 sm:flex-1 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
+            className="flex-[2] px-2 py-2.5 text-sm font-medium rounded-lg bg-gray-900 sm:flex-1 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
           >
-            {login ? "Open sign-in page" : loading
-              ? "Please wait..."
+            {login ? t("Open sign-in page") : loading
+              ? t("Please wait...")
               : activeTab === "oauth"
-                ? (reloginAccount ? "Start re-login" : "Generate Login Link")
-                : "Import"}
+                ? (reloginAccount ? t("Start re-login") : t("Generate Login Link"))
+                : t("Import")}
           </button>
         </div>
       </div>
