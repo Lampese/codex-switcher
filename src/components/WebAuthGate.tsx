@@ -71,7 +71,8 @@ function BrowserGate({ children }: Props) {
           <form method="post" onSubmit={unlock}>
             <h1 className="text-xl font-semibold tracking-tight">{t("Unlock dashboard")}</h1>
             <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
-              {t("Enter the value set on the server for ")}<code className="inline-block text-xs">CODEX_SWITCHER_WEB_TOKEN</code>.
+              {t("Enter the access token configured on the server.")}
+              <code className="mt-1 block text-xs [overflow-wrap:anywhere]">CODEX_SWITCHER_WEB_TOKEN</code>
             </p>
             <label htmlFor="web-token" className="mt-6 block text-sm font-medium">{t("Web token")}</label>
             <input

@@ -243,9 +243,7 @@ async fn run_oauth_server(
         };
 
         if cancelled.load(Ordering::Relaxed) || start.elapsed() >= timeout {
-            let _ = request.respond(
-                Response::from_string("Login expired. Start again.").with_status_code(410),
-            );
+            respond_to_login(request, 410);
             continue;
         }
         let result = handle_oauth_request(
@@ -277,6 +275,68 @@ enum HandleResult {
     Error(anyhow::Error),
 }
 
+// Use fixed copy only. Never include provider parameters, codes or the
+// account name in the page shown by the callback listener.
+fn login_page(received: bool, chinese: bool) -> String {
+    let (title, message) = match (received, chinese) {
+        (true, false) => (
+            "Authorization received",
+            "You can close this tab. Return to Codex Switcher to finish signing in.",
+        ),
+        (false, false) => (
+            "Sign-in didn’t finish",
+            "Return to Codex Switcher and open a new sign-in link.",
+        ),
+        (true, true) => (
+            "已收到授权",
+            "可以关闭此标签页，回到 Codex Switcher 完成登录。",
+        ),
+        (false, true) => ("登录未完成", "请回到 Codex Switcher，重新生成登录链接。"),
+    };
+    include_str!("oauth_result.html")
+        .replace("{{language}}", if chinese { "zh-CN" } else { "en" })
+        .replace("{{status}}", if received { "success" } else { "error" })
+        .replace(
+            "{{icon}}",
+            if received {
+                "M7 12l3 3 7-7"
+            } else {
+                "M12 7v6m0 4h.01"
+            },
+        )
+        .replace("{{title}}", title)
+        .replace("{{message}}", message)
+}
+
+fn respond_to_login(request: Request, status: u16) {
+    // The browser can be on a different device to the one running Switcher.
+    let chinese = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Accept-Language"))
+        .and_then(|h| h.value.as_str().split([',', ';']).next())
+        .is_some_and(|lang| {
+            matches!(
+                lang.trim().to_ascii_lowercase().as_str(),
+                "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" | "zh-sg"
+            )
+        });
+    let mut response =
+        Response::from_string(login_page(status == 200, chinese)).with_status_code(status);
+    for (name, value) in [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    ] {
+        response.add_header(Header::from_bytes(name, value).expect("static response header"));
+    }
+    let _ = request.respond(response);
+}
+
 async fn handle_oauth_request(
     request: Request,
     pkce: &PkceCodes,
@@ -304,16 +364,12 @@ async fn handle_oauth_request(
         if request.method() != &tiny_http::Method::Get
             || params.get("state").map(String::as_str) != Some(expected_state)
         {
-            let _ = request
-                .respond(Response::from_string("Invalid sign-in request").with_status_code(400));
+            respond_to_login(request, 400);
             return HandleResult::Continue;
         }
 
         if let Some(error) = params.get("error") {
-            let _ = request.respond(
-                Response::from_string("Sign-in failed. Return to Codex Switcher.")
-                    .with_status_code(400),
-            );
+            respond_to_login(request, 400);
             return HandleResult::Error(anyhow::anyhow!("OAuth error: {error}"));
         }
 
@@ -321,9 +377,7 @@ async fn handle_oauth_request(
         let code = match params.get("code") {
             Some(c) if !c.is_empty() => c.clone(),
             _ => {
-                let _ = request.respond(
-                    Response::from_string("Missing authorization code").with_status_code(400),
-                );
+                respond_to_login(request, 400);
                 return HandleResult::Error(anyhow::anyhow!("Missing authorization code"));
             }
         };
@@ -346,41 +400,11 @@ async fn handle_oauth_request(
                     claims.account_id,
                 );
 
-                // Send success response
-                let success_html = r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>Login Successful</title>
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }
-        .container { text-align: center; background: white; padding: 40px 60px; border-radius: 16px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); }
-        h1 { color: #333; margin-bottom: 10px; }
-        p { color: #666; }
-        .checkmark { font-size: 48px; margin-bottom: 20px; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="checkmark">✓</div>
-        <h1>Authorization received</h1>
-        <p>Return to Codex Switcher to finish adding the account.</p>
-    </div>
-</body>
-</html>"#;
-
-                let response = Response::from_string(success_html).with_header(
-                    Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
-                        .unwrap(),
-                );
-                let _ = request.respond(response);
-
+                respond_to_login(request, 200);
                 return HandleResult::Success(account);
             }
             Err(e) => {
-                let _ = request.respond(
-                    Response::from_string("Token exchange failed. Return to Codex Switcher.")
-                        .with_status_code(500),
-                );
+                respond_to_login(request, 500);
                 return HandleResult::Error(e);
             }
         }
@@ -402,6 +426,21 @@ pub async fn wait_for_oauth_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_page_distinguishes_authorization_from_finishing_sign_in() {
+        for chinese in [false, true] {
+            let page = login_page(true, chinese);
+            assert!(page.contains(if chinese {
+                "已收到授权"
+            } else {
+                "Authorization received"
+            }));
+            assert!(page.contains(r#"name="viewport""#));
+            assert!(!page.contains("{{"));
+            assert!(!page.contains("Login Successful"));
+        }
+    }
 
     #[test]
     fn fallback_uses_registered_loopback_uri_even_for_a_container() {
@@ -485,10 +524,20 @@ mod tests {
         for state in ["wrong", "expected"] {
             let response = client
                 .get(format!("{base}?state={state}&error=access_denied"))
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 .send()
                 .await
                 .unwrap();
             assert_eq!(response.status(), 400);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+            assert!(response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html"));
+            let html = response.text().await.unwrap();
+            assert!(html.contains("登录未完成"));
+            assert!(!html.contains("access_denied"));
         }
         assert_eq!(
             listener.await.unwrap().err().unwrap().to_string(),

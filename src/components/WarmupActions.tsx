@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
+import { formatScheduleTime } from "../lib/clockFormat";
 import { nextWarmupTime, normalizeTimedWarmupTimes, readTimedWarmupTimes } from "../lib/autoWarmup";
 
 interface WarmupActionsProps {
@@ -23,7 +24,7 @@ interface WarmupActionsProps {
 }
 
 const BUTTON =
-  "h-9 max-sm:w-full whitespace-nowrap rounded-lg px-2 sm:px-3 text-sm font-medium transition-colors disabled:opacity-50";
+  "min-h-9 w-full md:w-auto rounded-lg px-1 py-1 min-[540px]:px-2 sm:px-3 text-sm font-medium transition-colors disabled:opacity-50";
 const OFF =
   "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700";
 const ON =
@@ -95,7 +96,7 @@ export function WarmupActions({
       >
         {autoLabel}
       </button>
-      <div className="sm:relative" ref={timerRef}>
+      <div className="min-[480px]:relative" ref={timerRef}>
         <button
           type="button"
           onClick={() => setIsTimerOpen((prev) => !prev)}
@@ -104,10 +105,10 @@ export function WarmupActions({
           className={`${BUTTON} ${timerEnabled && timerTimes.length > 0 ? ON : OFF}`}
           title={t("Warm up at set times")}
         >
-          {timerRunning ? t("Timed warming...") : nextTime ? t("Timed: {0}", nextTime) : t("Timed: off")}
+          {timerRunning ? t("Timed warming...") : nextTime ? t("Timed: {0}", formatScheduleTime(nextTime)) : t("Timed: off")}
         </button>
         {isTimerOpen && (
-          <div className="absolute left-0 sm:left-auto sm:right-0 z-50 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
+          <div className="absolute left-0 min-[480px]:left-auto min-[480px]:right-0 z-50 mt-2 max-h-[min(22rem,calc(100dvh-14rem))] min-h-28 w-64 overflow-y-auto overscroll-contain rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
             <label className="flex items-center justify-between text-sm font-medium text-gray-800 dark:text-gray-100">
               <span>{t("Timed warm-up")}</span>
               <input
@@ -137,13 +138,13 @@ export function WarmupActions({
                     key={time}
                     className="flex items-center justify-between rounded-md bg-gray-50 px-2 py-1 text-sm dark:bg-gray-800"
                   >
-                    <span className="font-mono text-gray-800 dark:text-gray-100">{time}</span>
+                    <span className="font-mono text-gray-800 dark:text-gray-100">{formatScheduleTime(time)}</span>
                     <button
                       type="button"
                       disabled={timerDisabled}
                       onClick={() => onTimerTimesChange(timerTimes.filter((entry) => entry !== time))}
                       className="text-gray-400 transition-colors hover:text-red-500"
-                      title={t("Remove {0}", time)}
+                      title={t("Remove {0}", formatScheduleTime(time))}
                     >
                       ✕
                     </button>
