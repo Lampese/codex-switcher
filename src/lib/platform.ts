@@ -1,4 +1,5 @@
 import type { ImportAccountsSummary } from "../types";
+import { requestWebCommand } from "./webSession.ts";
 
 export type FileSource = string | File;
 
@@ -15,12 +16,7 @@ export async function invokeBackend<T>(
     return invoke<T>(command, args);
   }
 
-  const response = await fetch(`/api/invoke/${command}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(args ?? {}),
-  });
-
+  const response = await requestWebCommand(command, args);
   const payload = await readJsonResponse(response);
   if (!response.ok) {
     const message =
@@ -115,10 +111,30 @@ export async function importFullBackupFile(): Promise<ImportAccountsSummary | nu
   const selected = await pickBrowserFile(".cswf,application/octet-stream");
   if (!selected) return null;
 
-  const contentsBase64 = await fileToBase64(selected);
-  return invokeBackend<ImportAccountsSummary>("import_accounts_full_encrypted_bytes", {
-    contentsBase64,
-  });
+  return uploadWebBackup(selected);
+}
+
+// Each 1 MiB slice stays below the 2 MiB request cap after Base64 and JSON encoding.
+export async function uploadWebBackup(file: Blob): Promise<ImportAccountsSummary> {
+  const chunkSize = 1024 * 1024;
+  const command = "import_accounts_full_encrypted_bytes";
+  if (file.size > 8 * chunkSize) throw new Error("Encrypted file exceeds 8 MiB");
+  if (file.size <= chunkSize) {
+    return invokeBackend(command, { contentsBase64: await fileToBase64(file) });
+  }
+
+  let uploadId: string | undefined;
+  for (let offset = 0; offset < file.size; offset += chunkSize) {
+    const args = {
+      contentsBase64: await fileToBase64(file.slice(offset, offset + chunkSize)),
+      chunk: { uploadId, offset, total: file.size },
+    };
+    if (offset + chunkSize >= file.size) return invokeBackend(command, args);
+    const pending = await invokeBackend<{ uploadId: string }>(command, args);
+    if (!pending.uploadId) throw new Error("Backup upload interrupted");
+    uploadId = pending.uploadId;
+  }
+  throw new Error("Backup upload interrupted");
 }
 
 export function describeFileSource(source: FileSource | null): string {
@@ -126,7 +142,7 @@ export function describeFileSource(source: FileSource | null): string {
   return typeof source === "string" ? source : source.name;
 }
 
-async function fileToBase64(file: File): Promise<string> {
+async function fileToBase64(file: Blob): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
 
@@ -135,7 +151,7 @@ async function fileToBase64(file: File): Promise<string> {
     binary += String.fromCharCode(...chunk);
   }
 
-  return window.btoa(binary);
+  return btoa(binary);
 }
 
 function downloadBase64File(

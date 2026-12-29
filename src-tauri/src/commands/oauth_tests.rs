@@ -434,21 +434,19 @@ async fn web_cancel_skips_the_queue_but_saving_a_login_waits_for_it() {
         reauth_account_id: None,
         cancelled: cancelled.clone(),
     });
-    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-    let base = format!("http://{}/api/invoke", server.server_addr());
-    let serving = std::thread::spawn({
-        let server = server.clone();
-        move || {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            crate::web::serve(&server, &runtime, std::path::Path::new("."));
-        }
-    });
+    let (base, serving) = crate::web::test_server(Some("oauth-test")).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let post = |command: &str| client.post(format!("{base}/{command}")).body("{}").send();
+    let post = |command: &str| {
+        client
+            .post(format!("{base}/api/invoke/{command}"))
+            .bearer_auth("oauth-test")
+            .json(&serde_json::json!({}))
+            .send()
+    };
 
     // Another command, such as a slow usage request or an import, is running.
     let running_command = crate::web::COMMAND_QUEUE.lock().await;
@@ -471,6 +469,14 @@ async fn web_cancel_skips_the_queue_but_saving_a_login_waits_for_it() {
             .is_err(),
         "saving must wait for the running command"
     );
+    let denied = client
+        .post(format!("{base}/api/invoke/cancel_login"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    assert!(!cancelled.load(Ordering::Relaxed));
     assert!(post("cancel_login").await.unwrap().status().is_success());
     assert!(cancelled.load(Ordering::Relaxed));
     drop(running_command);
@@ -478,6 +484,5 @@ async fn web_cancel_skips_the_queue_but_saving_a_login_waits_for_it() {
     let response = login.await.unwrap().unwrap();
     assert_eq!(response.status().as_u16(), 400);
     assert!(response.text().await.unwrap().contains("cancelled"));
-    server.unblock();
-    serving.join().unwrap();
+    serving.abort();
 }
