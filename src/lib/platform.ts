@@ -1,4 +1,5 @@
 import { t } from "../i18n/index.ts";
+import { importFileName } from "./accountImport.ts";
 import type { ImportAccountsSummary } from "../types";
 import { requestWebCommand } from "./webSession.ts";
 
@@ -135,7 +136,7 @@ export async function uploadWebBackup(file: Blob, passphrase?: string): Promise<
 
 export function describeFileSource(source: FileSource | null): string {
   if (!source) return t("No file selected");
-  return typeof source === "string" ? source : source.name;
+  return importFileName(source);
 }
 
 async function fileToBase64(file: Blob): Promise<string> {

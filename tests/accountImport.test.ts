@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { importAuthFiles } from "../src/lib/accountImport.ts";
+import { importAuthFiles, importFileName } from "../src/lib/accountImport.ts";
 import type { AccountInfo } from "../src/types";
+
+test("the picker and failed-file list only show file names", () => {
+  assert.equal(importFileName("/Users/example/accounts/session.json"), "session.json");
+  assert.equal(importFileName("C:\\Users\\example\\login.json"), "login.json");
+  assert.equal(importFileName(new File(["secret"], "account.json")), "account.json");
+});
 
 test("single file keeps the chosen name and requests an explicit decision", async () => {
   const pending = { confirmation_id: "challenge", account_id: "existing" };

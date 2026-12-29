@@ -13,6 +13,12 @@ export interface ImportReport {
   failed: string[];
 }
 
+// Keep parent directories out of both the file picker summary and errors.
+export function importFileName(source: FileSource): string {
+  const path = typeof source === "string" ? source : source.name;
+  return path.split(/[\\/]/).pop() || "auth.json";
+}
+
 type ImportCommand = (
   command: string, args: Record<string, unknown>
 ) => Promise<Addition | { skipped: true }>;
@@ -40,8 +46,7 @@ export async function importAuthFiles(
       else report.added++;
     } catch (error) {
       if (!batch) throw error;
-      const fileName = typeof source === "string" ? source.split(/[\\/]/).pop() : source.name;
-      report.failed.push(fileName || "auth.json");
+      report.failed.push(importFileName(source));
     }
   }
   return report;

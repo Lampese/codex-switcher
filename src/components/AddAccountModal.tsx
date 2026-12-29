@@ -208,7 +208,7 @@ export function AddAccountModal({
               <>
                 {saved && !saved.is_masked && <p className="font-medium"><bdi>{saved.name}</bdi></p>}
                 <p className="text-gray-600 dark:text-gray-300">
-                  {t("The saved account has the same name, user and workspace. Only its login credentials will change. Its name and settings will stay the same.")}
+                  {t("The user and workspace match the saved account with this name. Replacing the login keeps the account name and settings.")}
                 </p>
               </>
             )}
