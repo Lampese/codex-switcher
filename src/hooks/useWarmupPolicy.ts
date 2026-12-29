@@ -2,9 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 
+export interface RedemptionReport {
+  at: number;
+  outcome: "reset" | "nothing_to_reset" | "no_credit" | "already_redeemed" | null;
+}
+
 export interface WarmupPolicy {
   enabledAll: boolean;
   accountIds: string[];
+  redeemAccountIds: string[];
+  lastRedemptions: Record<string, RedemptionReport>;
   timedEnabled: boolean;
   times: string[];
   lastSuccess: Record<string, number>;
@@ -15,6 +22,7 @@ export interface WarmupPolicy {
 interface PolicyPatch {
   enabledAll?: boolean;
   account?: { accountId: string; enabled: boolean };
+  redeem?: { accountId: string; enabled: boolean };
   timedEnabled?: boolean;
   times?: string[];
   expectedTimes?: string[];
@@ -45,12 +53,12 @@ export function useWarmupPolicy() {
     }
   }, []);
 
-  const save = useCallback(async (patch: PolicyPatch) => {
+  const save = useCallback(async (patch: PolicyPatch, onError?: (message: string) => void) => {
     if (writing.current) return false;
     writing.current = true;
     revision.current++;
     setSaving(true);
-    const report = patch.times || patch.timedEnabled !== undefined ? setTimerError : setError;
+    const report = onError ?? (patch.times || patch.timedEnabled !== undefined ? setTimerError : setError);
     setTimerError(null);
     setError(null);
     try {
@@ -61,7 +69,11 @@ export function useWarmupPolicy() {
       }
       return true;
     } catch (err) {
-      if ((err instanceof Error ? err.message : err) === "Scheduled times changed") {
+      const reason = err instanceof Error ? err.message : err;
+      if (reason === "Sign in to confirm your ChatGPT user and workspace before enabling automatic resets" ||
+          reason === "Select a saved ChatGPT account") {
+        report(t(reason));
+      } else if (reason === "Scheduled times changed") {
         try {
           setState(await invokeBackend<WarmupPolicy>("get_warmup_state"));
           report(t("The schedule changed elsewhere. Review the updated times and try again."));
@@ -69,7 +81,8 @@ export function useWarmupPolicy() {
           report(t("Could not load scheduling settings. Try again."));
         }
       } else {
-        report(t("Could not save scheduling settings. Try again."));
+        report(patch.redeem ? t("Could not save automatic reset settings. Try again.")
+          : t("Could not save scheduling settings. Try again."));
       }
       return false;
     } finally {

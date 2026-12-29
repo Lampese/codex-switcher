@@ -215,17 +215,22 @@ fn claim_scheduler() -> Result<Option<File>> {
     try_lock_store("scheduler.lock")
 }
 
+async fn run_warmups(app: Option<&AppHandle>) {
+    let mut backoff = RetryBackoff::default();
+    loop {
+        if let Err(error) = run_cycle(app, &mut backoff).await {
+            eprintln!("[AutoWarmup] {error}");
+        }
+        tokio::time::sleep(CHECK_INTERVAL).await;
+    }
+}
+
 pub async fn run_scheduler(app: Option<AppHandle>) {
     loop {
         match claim_scheduler() {
             Ok(Some(_owner)) => {
-                let mut backoff = RetryBackoff::default();
-                loop {
-                    if let Err(error) = run_cycle(app.as_ref(), &mut backoff).await {
-                        eprintln!("[AutoWarmup] {error}");
-                    }
-                    tokio::time::sleep(CHECK_INTERVAL).await;
-                }
+                // A slow warm-up should not consume another account's last minute.
+                tokio::join!(run_warmups(app.as_ref()), super::redemption::run());
             }
             Ok(None) => {}
             Err(error) => eprintln!("[AutoWarmup] Could not elect scheduler: {error}"),

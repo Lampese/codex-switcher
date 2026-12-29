@@ -128,7 +128,7 @@ pub async fn warmup_account(account_id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn get_warmup_state() -> Result<crate::auto_warmup::WarmupPolicy, String> {
     crate::auto_warmup::load_state()
-        .map(|state| (&state).into())
+        .and_then(|state| (&state).try_into())
         .map_err(|e| e.to_string())
 }
 

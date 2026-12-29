@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import type { AccountResetCredits, AccountWithUsage } from "../types";
 import { invokeBackend } from "../lib/platform";
 import { AccountUsageStats } from "./AccountUsageStats";
-import { ResetCreditsMenu } from "./ResetCreditsMenu";
+import { ResetCreditsMenu, type AutomaticReset } from "./ResetCreditsMenu";
 import { getResetCreditsDisplayCount, queueResetCreditsCheck } from "../lib/resetCredits";
 import { needsRelogin } from "../lib/usageError";
 import { MaskIcon } from "./MaskIcon";
@@ -37,6 +37,7 @@ interface AccountCardProps {
   warmingUp?: boolean;
   masked?: boolean;
   onToggleMask?: () => void;
+  automaticReset?: AutomaticReset;
   autoWarmupSaving?: boolean;
   autoWarmupEnabled?: boolean;
   autoWarmupManagedByAll?: boolean;
@@ -131,6 +132,7 @@ export function AccountCard({
   warmingUp,
   masked = false,
   onToggleMask,
+  automaticReset,
   autoWarmupSaving = false,
   autoWarmupEnabled = false,
   autoWarmupManagedByAll = false,
@@ -246,8 +248,23 @@ export function AccountCard({
     account.auth_mode === "chat_g_p_t" && account.plan_type?.toLowerCase() !== "free";
   const subscriptionStatus = getSubscriptionStatus(account.subscription_expires_at);
   const resetCredits = codexResetCredits ?? account.usage?.reset_credits ?? null;
-  const compactResetCredits = !account.is_active;
-  const hasResetCredits = getResetCreditsDisplayCount(resetCredits) > 0;
+  const warmupStatus = autoWarmupLabel ?? (autoWarmupEnabled ? t("on") : t("off"));
+  const showResetMenu = getResetCreditsDisplayCount(resetCredits) > 0 || !!automaticReset;
+  const resetMenu = showResetMenu && (
+    <ResetCreditsMenu
+      accountName={masked ? null : account.name}
+      automatic={automaticReset}
+      resetCredits={resetCredits}
+      unverified={resetCreditsError}
+    />
+  );
+  const lastReset = automaticReset?.last;
+  const previousReset = useRef(lastReset?.at);
+  useEffect(() => {
+    if (lastReset?.outcome !== "reset" || previousReset.current === lastReset.at) return;
+    previousReset.current = lastReset.at;
+    void onRefresh().catch(() => {});
+  }, [lastReset?.at, lastReset?.outcome, onRefresh]);
 
   const loadResetCredits = useCallback(async () => {
     const requestId = ++resetRequestSeq.current;
@@ -294,7 +311,7 @@ export function AccountCard({
       resetRequestSeq.current += 1;
       window.clearInterval(timer);
     };
-  }, [loadResetCredits]);
+  }, [loadResetCredits, lastReset?.at, lastReset?.outcome]);
 
   useEffect(() => {
     if (!resetCreditsError || resetCreditsFailures < 1 || resetCreditsFailures > 3) return;
@@ -309,18 +326,16 @@ export function AccountCard({
 
   return (
     <div
-      className={`relative rounded-xl border p-3 sm:p-5 transition-all duration-200 ${
+      className={`@container relative rounded-xl border p-3 sm:p-5 transition-all duration-200 ${
         isCurrent
           ? "bg-white dark:bg-gray-900 border-emerald-400 shadow-sm"
           : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600"
       }`}
     >
-      {/* Header: only action buttons and plan badge reserve space beside the name.
-          On the narrow cards the reset-credit pill gets a row of its own; on the
-          full-width active card it sits beside the plan badge and wraps to its
-          own line when the window is too narrow for both. */}
+      {/* Keep the name and email together. Use the card width, since a
+          two-column desktop can have less room per card than a phone. */}
       <div className="mb-3 min-w-0">
-        <div className="mb-1 flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             {isCurrent && (
               <span className="flex h-2 w-2 shrink-0">
@@ -380,27 +395,18 @@ export function AccountCard({
             </span>
           </div>
 
-          {hasResetCredits && !compactResetCredits && (
-            <div className="flex basis-full justify-end md:basis-auto">
-              <ResetCreditsMenu compact={false} resetCredits={resetCredits} />
+          {resetMenu && (
+            <div className="order-last flex min-w-0 max-w-full basis-full justify-end @min-[32rem]:order-none @min-[32rem]:max-w-1/2 @min-[32rem]:basis-auto">
+              {resetMenu}
             </div>
           )}
+          {account.email && (
+            <p className="min-w-0 basis-full truncate text-sm text-gray-500 dark:text-gray-400">
+              <BlurredText blur={masked}>{account.email}</BlurredText>
+            </p>
+          )}
         </div>
-
-        {account.email && (
-          <p className="min-w-0 truncate text-sm text-gray-500 dark:text-gray-400">
-            <BlurredText blur={masked}>{account.email}</BlurredText>
-          </p>
-        )}
         {details && <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{details}</p>}
-        {hasResetCredits && compactResetCredits && (
-          <div className="mt-1 flex min-w-0 justify-end">
-            <ResetCreditsMenu
-              compact={compactResetCredits}
-              resetCredits={resetCredits}
-            />
-          </div>
-        )}
         {resetCreditsError && (
           <button
             type="button"
@@ -500,6 +506,7 @@ export function AccountCard({
           <button
             onClick={onToggleAutoWarmup}
             aria-pressed={autoWarmupEnabled}
+            aria-label={t("Auto warm-up, {0}", warmupStatus)}
             disabled={autoWarmupManagedByAll || autoWarmupSaving}
             className={`px-2 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
               autoWarmupEnabled
@@ -515,8 +522,9 @@ export function AccountCard({
             }
           >
             <span className="flex items-center gap-1">
-              <span>{t("Auto")}</span>
-              <span>{autoWarmupLabel ?? (autoWarmupEnabled ? t("on") : t("off"))}</span>
+              <span className="@min-[24rem]:hidden">{t("Auto")}</span>
+              <span className="hidden @min-[24rem]:inline">{t("Auto warm-up")}</span>
+              <span>{warmupStatus}</span>
             </span>
           </button>
         )}

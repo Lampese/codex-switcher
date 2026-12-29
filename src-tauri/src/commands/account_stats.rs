@@ -257,14 +257,18 @@ async fn parse_profile_usage_response(
     Ok(map_profile_usage(account_id, payload))
 }
 
-async fn fetch_reset_credits(account: &StoredAccount) -> anyhow::Result<AccountResetCredits> {
+pub(crate) async fn fetch_reset_credits(
+    account: &StoredAccount,
+) -> anyhow::Result<AccountResetCredits> {
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(account)?;
     // Bound the queued card requests: one stalled endpoint must not block others.
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let response = client
         .get(CHATGPT_RESET_CREDITS_URL)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .headers(build_reset_credits_headers(
             access_token,
             chatgpt_account_id,
@@ -279,6 +283,62 @@ async fn fetch_reset_credits(account: &StoredAccount) -> anyhow::Result<AccountR
 
     let payload: ResetCreditsResponse = response.json().await?;
     Ok(map_reset_credits(payload, Utc::now()))
+}
+
+/// These are distinct outcomes even when the HTTP request succeeded.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResetOutcome {
+    Reset,
+    NothingToReset,
+    NoCredit,
+    AlreadyRedeemed,
+}
+
+#[derive(Deserialize)]
+struct ConsumeResponse {
+    code: ResetOutcome,
+}
+
+fn consume_request(
+    account: &StoredAccount,
+    credit_id: &str,
+    request_id: uuid::Uuid,
+) -> anyhow::Result<reqwest::RequestBuilder> {
+    let (token, workspace) = extract_chatgpt_auth(account)?;
+    anyhow::ensure!(
+        !credit_id.trim().is_empty(),
+        "A specific credit is required"
+    );
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?;
+    Ok(client
+        .post(format!("{CHATGPT_RESET_CREDITS_URL}/consume"))
+        .headers(build_reset_credits_headers(token, workspace)?)
+        .json(&serde_json::json!({
+            "credit_id": credit_id,
+            "redeem_request_id": request_id,
+        })))
+}
+
+// Accessible to the scheduler only. A browser cannot supply a credit ID to spend.
+pub(crate) async fn consume_reset_credit(
+    account: &StoredAccount,
+    credit_id: &str,
+    request_id: uuid::Uuid,
+) -> anyhow::Result<ResetOutcome> {
+    let response = consume_request(account, credit_id, request_id)?
+        .send()
+        .await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "Reset request failed: {}",
+        response.status()
+    );
+    Ok(response.json::<ConsumeResponse>().await?.code)
 }
 
 fn map_profile_usage(account_id: &str, payload: ProfileUsageResponse) -> AccountUsageStats {
@@ -455,6 +515,50 @@ fn extract_chatgpt_auth(account: &StoredAccount) -> anyhow::Result<(&str, Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consume_request_targets_one_credit_and_requires_an_explicit_result() {
+        let account = StoredAccount::new_chatgpt(
+            "test".into(),
+            None,
+            None,
+            None,
+            "id".into(),
+            "access".into(),
+            "refresh".into(),
+            Some("workspace".into()),
+        );
+        let uuid = uuid::Uuid::new_v4();
+        assert!(consume_request(&account, "", uuid).is_err());
+        let request = consume_request(&account, "specific-credit", uuid)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(
+            request.url().as_str(),
+            "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
+        );
+        assert_eq!(request.headers()["chatgpt-account-id"], "workspace");
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"credit_id":"specific-credit", "redeem_request_id":uuid})
+        );
+        for (code, expected) in [
+            ("reset", ResetOutcome::Reset),
+            ("no_credit", ResetOutcome::NoCredit),
+            ("already_redeemed", ResetOutcome::AlreadyRedeemed),
+            ("nothing_to_reset", ResetOutcome::NothingToReset),
+        ] {
+            let response: ConsumeResponse =
+                serde_json::from_value(serde_json::json!({"code":code})).unwrap();
+            assert_eq!(response.code, expected);
+        }
+        assert!(serde_json::from_str::<ConsumeResponse>(r#"{"ok":true}"#).is_err());
+        assert!(serde_json::from_str::<ConsumeResponse>(r#"{"code":"unknown"}"#).is_err());
+    }
 
     #[test]
     fn profile_usage_response_maps_profile_stats() {

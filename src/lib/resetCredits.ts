@@ -23,7 +23,7 @@ export function getAvailableResetCredits(
   return resetCredits.credits
     .map((credit, index) => ({ credit, index, timestamp: expiryTimestamp(credit) }))
     .filter(({ credit, timestamp }) => {
-      if (credit.status.toLowerCase() !== "available") return false;
+      if (credit.status.toLowerCase() !== "available" || credit.redeem_started_at || credit.redeemed_at) return false;
       return timestamp === null || timestamp > now;
     })
     .sort((a, b) => {
@@ -50,12 +50,23 @@ export function getResetCreditsDisplayCount(
   return count;
 }
 
+export function getResetCreditDetails(resetCredits: AccountResetCredits | null, now = Date.now()) {
+  const count = getResetCreditsDisplayCount(resetCredits, now);
+  const available = count ? getAvailableResetCredits(resetCredits, now).slice(0, count) : [];
+  // A cached summary can outlive the credit that supplied its date. Only use
+  // the aggregate expiry when no individual rows were provided.
+  const summary = !resetCredits?.credits.length && resetCredits?.next_expires_at;
+  const nextExpiry = available[0]?.expires_at ??
+    (count && summary && Date.parse(summary) > now ? summary : null);
+  return { count, available, nextExpiry };
+}
+
 // Account cards mount together, but OAuth refresh is serialized by the backend.
 // Queue their independent credit checks instead of causing lock contention.
 let resetCreditsQueue: Promise<void> = Promise.resolve();
 
 export function queueResetCreditsCheck<T>(request: () => Promise<T>): Promise<T> {
-  // The backend GET has a 20s timeout. Never retry OAuth error strings that
+  // The backend bounds the GET duration. Never retry OAuth error strings that
   // are not emitted by upstream, and let a failed check release the queue.
   const next = resetCreditsQueue.then(request);
   resetCreditsQueue = next.then(
