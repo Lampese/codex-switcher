@@ -81,12 +81,16 @@ struct CloseCodexArgs {
 
 #[derive(Debug, Deserialize)]
 struct UploadAuthJsonArgs {
+    #[serde(alias = "skipDuplicate")]
+    skip_duplicate: Option<bool>,
     name: String,
     contents: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct FileImportArgs {
+    #[serde(alias = "skipDuplicate")]
+    skip_duplicate: Option<bool>,
     path: String,
     name: String,
 }
@@ -212,11 +216,14 @@ async fn invoke_web_command(
         "get_active_account_info" => to_json(get_active_account_info().await?),
         "add_account_from_file" => {
             let args: FileImportArgs = parse_args(payload)?;
-            to_json(add_account_from_file(args.path, args.name).await?)
+            to_json(add_account_from_file(args.path, args.name, args.skip_duplicate).await?)
         }
         "add_account_from_auth_json_text" => {
             let args: UploadAuthJsonArgs = parse_args(payload)?;
-            to_json(add_account_from_auth_json_text(args.name, args.contents).await?)
+            to_json(
+                add_account_from_auth_json_text(args.name, args.contents, args.skip_duplicate)
+                    .await?,
+            )
         }
         "get_usage" => {
             let args: AccountIdArgs = parse_args(payload)?;
@@ -253,6 +260,19 @@ async fn invoke_web_command(
             to_json(start_login(args.account_name, args.reauth_account_id).await?)
         }
         "complete_login" => to_json(complete_login_queued(&COMMAND_QUEUE).await?),
+        "finish_account_replacement" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Confirmation {
+                confirmation_id: String,
+                confirm: bool,
+            }
+            let args: Confirmation = parse_args(payload)?;
+            to_json(
+                crate::commands::finish_account_replacement(args.confirmation_id, args.confirm)
+                    .await?,
+            )
+        }
         "cancel_login" => to_json(cancel_login().await?),
         "export_accounts_slim_text" => to_json(export_accounts_slim_text().await?),
         "import_accounts_slim_text" => {

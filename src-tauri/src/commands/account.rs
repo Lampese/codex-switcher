@@ -1,7 +1,7 @@
 //! Account management Tauri commands
 
 use crate::auth::{
-    acquire_auth_operation_lock, add_account, create_chatgpt_account_from_refresh_token,
+    acquire_auth_operation_lock, create_chatgpt_account_from_refresh_token,
     ensure_chatgpt_tokens_fresh_locked, get_active_account, import_from_auth_json,
     import_from_auth_json_contents, live_auth_matches_account, load_accounts, mutate_accounts,
     mutate_accounts_with_auth, read_current_auth, remove_account, switch_to_account,
@@ -131,31 +131,22 @@ pub async fn get_live_active_account_info() -> Result<Option<AccountInfo>, Strin
 
 /// Add an account from an auth.json file
 #[tauri::command]
-pub async fn add_account_from_file(path: String, name: String) -> Result<AccountInfo, String> {
-    // Import from the file
+pub async fn add_account_from_file(
+    path: String,
+    name: String,
+    skip_duplicate: Option<bool>,
+) -> Result<super::AccountAddition, String> {
     let account = import_from_auth_json(&path, name).map_err(|e| e.to_string())?;
-
-    // Add to storage
-    let stored = add_account(account).map_err(|e| e.to_string())?;
-
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let active_id = store.active_account_id.as_deref();
-
-    Ok(AccountInfo::from_stored(&stored, active_id))
+    super::replacement::add_or_confirm(account, skip_duplicate.unwrap_or(false))
 }
 
-/// Add an account from uploaded auth.json contents.
 pub async fn add_account_from_auth_json_text(
     name: String,
     contents: String,
-) -> Result<AccountInfo, String> {
+    skip_duplicate: Option<bool>,
+) -> Result<super::AccountAddition, String> {
     let account = import_from_auth_json_contents(&contents, name).map_err(|e| e.to_string())?;
-    let stored = add_account(account).map_err(|e| e.to_string())?;
-
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let active_id = store.active_account_id.as_deref();
-
-    Ok(AccountInfo::from_stored(&stored, active_id))
+    super::replacement::add_or_confirm(account, skip_duplicate.unwrap_or(false))
 }
 
 /// Switch to a different account
@@ -1057,6 +1048,7 @@ mod active_account_repair_tests {
 #[cfg(test)]
 mod full_backup_tests {
     use super::*;
+    use crate::auth::add_account;
     use crate::auth::{
         get_accounts_file, get_config_dir, set_masked_account_ids, test_support::TestHome,
     };

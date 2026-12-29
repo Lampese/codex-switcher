@@ -40,20 +40,16 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-export async function pickAuthJsonFile(): Promise<FileSource | null> {
+export async function pickAuthJsonFiles(): Promise<FileSource[]> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({
-      multiple: false,
+    return await open({
+      multiple: true,
       filters: [{ name: "JSON", extensions: ["json"] }],
-      title: t("Select auth.json file"),
-    });
-
-    if (!selected || Array.isArray(selected)) return null;
-    return selected;
+      title: t("Select one or more auth.json files"),
+    }) ?? [];
   }
-
-  return pickBrowserFile(".json,application/json");
+  return pickBrowserFiles(".json,application/json", true);
 }
 
 export async function pickCredentialFile(): Promise<FileSource | null> {
@@ -138,7 +134,7 @@ export async function uploadWebBackup(file: Blob, passphrase?: string): Promise<
 }
 
 export function describeFileSource(source: FileSource | null): string {
-  if (!source) return "No file selected";
+  if (!source) return t("No file selected");
   return typeof source === "string" ? source : source.name;
 }
 
@@ -179,34 +175,29 @@ function downloadBase64File(
 }
 
 async function pickBrowserFile(accept: string): Promise<File | null> {
+  return (await pickBrowserFiles(accept, false))[0] ?? null;
+}
+
+async function pickBrowserFiles(accept: string, multiple: boolean): Promise<File[]> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
     input.accept = accept;
+    input.multiple = multiple;
     input.style.display = "none";
     let settled = false;
 
-    const finish = (file: File | null) => {
+    const finish = () => {
       if (settled) return;
       settled = true;
       window.removeEventListener("focus", handleWindowFocus);
       input.remove();
-      resolve(file);
+      resolve(Array.from(input.files ?? []));
     };
 
-    const handleWindowFocus = () => {
-      window.setTimeout(() => {
-        finish(input.files?.[0] ?? null);
-      }, 0);
-    };
-
-    input.addEventListener(
-      "change",
-      () => {
-        finish(input.files?.[0] ?? null);
-      },
-      { once: true }
-    );
+    const handleWindowFocus = () => window.setTimeout(finish, 0);
+    input.addEventListener("change", finish, { once: true });
+    input.addEventListener("cancel", finish, { once: true });
 
     document.body.appendChild(input);
     window.addEventListener("focus", handleWindowFocus, { once: true });

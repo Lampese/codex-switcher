@@ -6,6 +6,7 @@ import type {
   WarmupSummary,
   ImportAccountsSummary,
 } from "../types";
+import { importAuthFiles, type Addition } from "../lib/accountImport";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
 
 export function useAccounts() {
@@ -318,26 +319,25 @@ export function useAccounts() {
     [loadAccounts]
   );
 
-  const importFromFile = useCallback(
-    async (source: FileSource, name: string) => {
-      try {
-        if (typeof source === "string") {
-          await invokeBackend<AccountInfo>("add_account_from_file", { path: source, name });
-        } else {
-          const contents = await source.text();
-          await invokeBackend<AccountInfo>("add_account_from_auth_json_text", {
-            name,
-            contents,
-          });
-        }
-        const accountList = await loadAccounts();
-        await refreshUsage(accountList);
-      } catch (err) {
-        throw err;
-      }
+  const refreshAfterAddition = useCallback(() => {
+    void loadAccounts().then(refreshUsage).catch(() => {});
+  }, [loadAccounts, refreshUsage]);
+
+  const importFromFiles = useCallback(
+    async (sources: FileSource[], name: string) => {
+      const result = await importAuthFiles(sources, name, invokeBackend);
+      if ("id" in result || ("added" in result && result.added)) refreshAfterAddition();
+      return result;
     },
-    [loadAccounts, refreshUsage]
+    [refreshAfterAddition]
   );
+
+  const finishReplacement = useCallback(async (confirmationId: string, confirm: boolean) => {
+    const saved = await invokeBackend<AccountInfo | null>("finish_account_replacement", {
+      confirmationId, confirm,
+    });
+    if (saved) refreshAfterAddition();
+  }, [refreshAfterAddition]);
 
   const startOAuthLogin = useCallback(async (accountName: string, reauthAccountId?: string) => {
     try {
@@ -355,15 +355,10 @@ export function useAccounts() {
   }, []);
 
   const completeOAuthLogin = useCallback(async () => {
-    try {
-      const account = await invokeBackend<AccountInfo>("complete_login");
-      // The login is saved: let the dialog close instead of still offering Cancel.
-      void loadAccounts().then(refreshUsage).catch(() => {});
-      return account;
-    } catch (err) {
-      throw err;
-    }
-  }, [loadAccounts, refreshUsage]);
+    const result = await invokeBackend<Addition>("complete_login");
+    if ("id" in result) refreshAfterAddition();
+    return result;
+  }, [refreshAfterAddition]);
 
   const exportAccountsSlimText = useCallback(async () => {
     try {
@@ -453,7 +448,8 @@ export function useAccounts() {
     switchAccount,
     deleteAccount,
     renameAccount,
-    importFromFile,
+    importFromFiles,
+    finishReplacement,
     exportAccountsSlimText,
     importAccountsSlimText,
     startOAuthLogin,

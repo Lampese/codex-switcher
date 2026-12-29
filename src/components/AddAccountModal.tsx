@@ -4,10 +4,11 @@ import {
   describeFileSource,
   isTauriRuntime,
   openExternalUrl,
-  pickAuthJsonFile,
+  pickAuthJsonFiles,
   type FileSource,
 } from "../lib/platform";
 
+import type { Addition, ImportReport, Replacement } from "../lib/accountImport";
 import type { AccountInfo } from "../types";
 
 interface AddAccountModalProps {
@@ -15,9 +16,10 @@ interface AddAccountModalProps {
   masked?: boolean;
   isOpen: boolean;
   onClose: () => void;
-  onImportFile: (source: FileSource, name: string) => Promise<void>;
+  onImportFiles: (sources: FileSource[], name: string) => Promise<Addition | ImportReport>;
+  onFinishReplacement: (id: string, confirm: boolean) => Promise<void>;
   onStartOAuth: (name: string, reauthAccountId?: string) => Promise<{ auth_url: string }>;
-  onCompleteOAuth: () => Promise<unknown>;
+  onCompleteOAuth: () => Promise<Addition>;
   onCancelOAuth: () => Promise<void>;
 }
 
@@ -28,14 +30,18 @@ export function AddAccountModal({
   reloginAccount,
   masked = false,
   onClose,
-  onImportFile,
+  onImportFiles,
+  onFinishReplacement,
   onStartOAuth,
   onCompleteOAuth,
   onCancelOAuth,
 }: AddAccountModalProps) {
   const [activeTab, setActiveTab] = useState<Tab>("oauth");
   const [name, setName] = useState(reloginAccount?.name ?? "");
-  const [fileSource, setFileSource] = useState<FileSource | null>(null);
+  const [files, setFiles] = useState<FileSource[]>([]);
+  const [replacement, setReplacement] = useState<Replacement | null>(null);
+  const [report, setReport] = useState<ImportReport | null>(null);
+  const batch = activeTab === "import" && files.length > 1;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [oauthPending, setOauthPending] = useState(false);
@@ -49,7 +55,9 @@ export function AddAccountModal({
 
   const resetForm = () => {
     setName("");
-    setFileSource(null);
+    setFiles([]);
+    setReport(null);
+    setReplacement(null);
     setError(null);
     setLoading(false);
     setOauthPending(false);
@@ -60,9 +68,35 @@ export function AddAccountModal({
   const handleClose = () => {
     requestId.current += 1;
     if (oauthActive.current) void onCancelOAuth();
+    if (replacement) void onFinishReplacement(replacement.confirmation_id, false).catch(() => {});
     oauthActive.current = false;
     resetForm();
     onClose();
+  };
+
+  const handleAddition = (result: Addition | ImportReport, request: number) => {
+    if (request !== requestId.current) {
+      if ("confirmation_id" in result) void onFinishReplacement(result.confirmation_id, false).catch(() => {});
+      return;
+    }
+    oauthActive.current = false;
+    resetForm();
+    if ("confirmation_id" in result) setReplacement(result);
+    else if ("added" in result) setReport(result);
+    else onClose();
+  };
+
+  const handleReplace = async () => {
+    if (!replacement || loading) return;
+    setLoading(true);
+    try {
+      await onFinishReplacement(replacement.confirmation_id, true);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setReplacement(null);
+      setLoading(false);
+    }
   };
 
   const handleOAuthLogin = async () => {
@@ -76,11 +110,7 @@ export function AddAccountModal({
       setAuthUrl(info.auth_url);
       setOauthPending(true);
       setLoading(false);
-      await onCompleteOAuth();
-      if (currentRequest !== requestId.current) return;
-      oauthActive.current = false;
-      resetForm();
-      onClose();
+      handleAddition(await onCompleteOAuth(), currentRequest);
     } catch (err) {
       if (currentRequest !== requestId.current) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -92,15 +122,18 @@ export function AddAccountModal({
 
   const handleSelectFile = async () => {
     try {
-      const selected = await pickAuthJsonFile();
-      if (selected) setFileSource(selected);
+      const selected = await pickAuthJsonFiles();
+      if (selected.length) {
+        setFiles(selected);
+        setError(null);
+      }
     } catch (err) {
-      console.error("Failed to open file dialog:", err);
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleImportFile = async () => {
-    if (!fileSource) {
+    if (!files.length) {
       setError(t("Please select an auth.json file"));
       return;
     }
@@ -109,10 +142,7 @@ export function AddAccountModal({
     try {
       setLoading(true);
       setError(null);
-      await onImportFile(fileSource, name.trim());
-      if (currentRequest !== requestId.current) return;
-      resetForm();
-      onClose();
+      handleAddition(await onImportFiles(files, name.trim()), currentRequest);
     } catch (err) {
       if (currentRequest !== requestId.current) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -122,6 +152,43 @@ export function AddAccountModal({
 
   if (!isOpen) return null;
 
+  if (replacement || report) {
+    return (
+      <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
+        <div role="dialog" aria-modal="true" aria-labelledby="import-title" className="bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 rounded-2xl w-full max-w-md mx-4 shadow-xl p-5 space-y-4">
+          <h2 id="import-title" className="text-lg font-semibold">
+            {replacement ? t("Replace saved login?") : t("Import results")}
+          </h2>
+          {replacement && (
+            <p className="text-sm">
+              {t("An account with this name belongs to the same user and workspace. Replace its login and keep its name and settings?")}
+            </p>
+          )}
+          {report && (
+            <div className="text-sm space-y-2">
+              <p>{t("Added {0}, skipped {1} duplicates, failed {2}.", report.added, report.skipped, report.failed.length)}</p>
+              {report.failed.length > 0 && (
+                <ul className="max-h-40 overflow-auto list-disc pl-5 break-all text-red-600 dark:text-red-300">
+                  {report.failed.map((file, index) => <li key={index}>{file}</li>)}
+                </ul>
+              )}
+            </div>
+          )}
+          <div className="flex justify-end gap-3 text-sm font-medium">
+            <button onClick={handleClose} disabled={loading} className="px-4 py-2 rounded-lg bg-gray-100 dark:bg-gray-800">
+              {report ? t("Done") : t("Cancel")}
+            </button>
+            {replacement && (
+              <button onClick={handleReplace} disabled={loading} className="px-4 py-2 rounded-lg bg-gray-900 dark:bg-gray-100 text-white dark:text-gray-900 disabled:opacity-50">
+                {loading ? t("Please wait...") : t("Replace login")}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
       <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
@@ -130,6 +197,7 @@ export function AddAccountModal({
           <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? t("Re-login to account") : t("Add Account")}</h2>
           <button
             onClick={handleClose}
+            disabled={loading && activeTab === "import"}
             className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
           >
             ✕
@@ -167,13 +235,14 @@ export function AddAccountModal({
             </div>
           )}
           {/* Account name is optional; the backend derives one when blank. */}
-          {!reloginAccount && <div>
+          {!reloginAccount && !batch && <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
               {t("Account Name (optional)")}
             </label>
             <input
               type="text"
               value={name}
+              disabled={loading || oauthPending}
               onChange={(e) => setName(e.target.value)}
               placeholder={t("Leave blank to use email")}
               className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 transition-colors"
@@ -243,29 +312,30 @@ export function AddAccountModal({
           {activeTab === "import" && (
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                {t("Select auth.json file")}
+                {t("Select one or more auth.json files")}
               </label>
               <div className="flex gap-2">
                 <div className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-600 dark:text-gray-300 truncate">
-                  {describeFileSource(fileSource)}
+                  {batch ? t("{0} files selected", files.length) : describeFileSource(files[0] ?? null)}
                 </div>
                 <button
                   onClick={handleSelectFile}
+                  disabled={loading}
                   className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap"
                 >
                   {t("Browse...")}
                 </button>
               </div>
               <p className="text-xs text-gray-400 dark:text-gray-500 mt-2">
-                {t("Import credentials from an existing Codex auth.json file")}
+                {batch ? t("Names are taken from each login. Duplicate names will be skipped.") : t("Import credentials from an existing Codex auth.json file")}
               </p>
             </div>
           )}
 
           {/* Error */}
           {error && (
-            <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
-              {error}
+            <div role="alert" className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
+              {t(error)}
             </div>
           )}
         </div>
@@ -274,6 +344,7 @@ export function AddAccountModal({
         <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
           <button
             onClick={handleClose}
+            disabled={loading && activeTab === "import"}
             className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
           >
             {t("Cancel")}
