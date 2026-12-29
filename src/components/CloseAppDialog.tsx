@@ -23,6 +23,8 @@ interface CloseAppDialogProps {
   reopenNote?: string;
   onCancel: () => void;
   onConfirm: () => void;
+  /** Force closes this time only, whatever the saved choice is. */
+  onForceClose?: () => void;
   children?: ReactNode;
 }
 
@@ -44,6 +46,7 @@ export function CloseAppDialog({
   reopenNote,
   onCancel,
   onConfirm,
+  onForceClose,
   children,
 }: CloseAppDialogProps) {
   return (
@@ -130,7 +133,7 @@ export function CloseAppDialog({
             <p className="text-sm text-red-600 dark:text-red-300">Unsaved {appName} work may be lost.</p>
           )}
         </div>
-        <div className="flex shrink-0 justify-end gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
+        <div className="flex shrink-0 flex-wrap justify-end gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
           <button
             onClick={onCancel}
             disabled={busy}
@@ -138,6 +141,16 @@ export function CloseAppDialog({
           >
             Cancel
           </button>
+          {onForceClose && !close.forceClose && (
+            <button
+              onClick={onForceClose}
+              disabled={busy || isClosing || reopen?.checking || notice !== undefined}
+              title={`Stops ${appName} immediately. Unsaved work may be lost.`}
+              className="px-4 py-2.5 text-sm font-medium rounded-lg bg-red-600 hover:bg-red-700 text-white transition-colors disabled:opacity-50"
+            >
+              Force close
+            </button>
+          )}
           <button
             onClick={onConfirm}
             disabled={isClosing || reopen?.checking || notice !== undefined}

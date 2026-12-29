@@ -249,7 +249,24 @@ fn terminate_codex_processes(
         let _ = request_macos_codex_quit();
     }
 
-    for pid in targets.iter().copied() {
+    // Codex desktop takes a plain close request as hiding to the tray and keeps
+    // running, so ask it to quit first. `taskkill` below handles what is left.
+    #[cfg(windows)]
+    let targets_to_close: Vec<u32> = if force_close {
+        targets.clone()
+    } else {
+        super::windows_native::end_session(&targets);
+        wait_for_processes_to_exit(&targets, Duration::from_secs(8));
+        targets
+            .iter()
+            .copied()
+            .filter(|pid| process_exists(*pid))
+            .collect()
+    };
+    #[cfg(not(windows))]
+    let targets_to_close = targets.clone();
+
+    for pid in targets_to_close.iter().copied() {
         #[cfg(target_os = "macos")]
         if !force_close && desktop_processes.contains(&pid) {
             continue;
@@ -299,8 +316,17 @@ fn terminate_codex_processes(
         failed_pids = still_failed;
     }
 
+    // The switch check runs right after this, so let ended processes disappear.
+    #[cfg(windows)]
+    if force_close {
+        wait_for_processes_to_exit(&targets, Duration::from_secs(5));
+    }
+
     if !force_close {
-        wait_for_processes_to_exit(&targets, Duration::from_secs(8));
+        wait_for_processes_to_exit(
+            &targets,
+            Duration::from_secs(if cfg!(windows) { 3 } else { 8 }),
+        );
         killed_pids = targets
             .iter()
             .copied()

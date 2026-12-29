@@ -30,6 +30,8 @@ export function useForceCloseCodexProcesses({
     forceClose = false,
     requireAllDesktops = false,
   ) => {
+    // Stay open when Codex is still running, so force close is one click away.
+    let isStillRunning = false;
     try {
       setIsForceClosing(true);
 
@@ -39,6 +41,7 @@ export function useForceCloseCodexProcesses({
       );
       const latestProcessInfo = await checkProcesses();
       const remainingCount = latestProcessInfo?.count ?? processCount;
+      isStillRunning = !!latestProcessInfo && remainingCount > 0;
       const closedCount = Math.max(0, processCount - remainingCount);
 
       if (!latestProcessInfo) {
@@ -72,7 +75,7 @@ export function useForceCloseCodexProcesses({
       showToast(`Close failed: ${formatError(err)}`, true);
       return null;
     } finally {
-      setConfirmOpen(false);
+      if (!isStillRunning) setConfirmOpen(false);
       setIsForceClosing(false);
     }
   }, [checkProcesses, formatError, processCount, showToast]);
