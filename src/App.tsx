@@ -1642,8 +1642,8 @@ function App() {
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
       <WindowResizeBorders isMaximized={isWindowMaximized} />
-      <header className="sticky top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-        <div className="flex h-9 items-center bg-white px-3 dark:bg-gray-900">
+      <header className="sticky [@media(max-height:30rem)]:relative top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+        <div className={isTauriRuntime() ? "flex h-9 items-center bg-white px-3 dark:bg-gray-900" : "hidden"}>
           <div
             onMouseDown={handleTitlebarDrag}
             onDoubleClick={handleTitlebarDoubleClick}
@@ -1695,7 +1695,7 @@ function App() {
           )}
         </div>
 
-        <div className="max-w-5xl mx-auto px-6 py-4">
+        <div className="max-w-5xl mx-auto px-3 sm:px-6 py-4">
           <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_max-content] md:items-center md:gap-4">
             <div className="flex items-center gap-3 min-w-0 flex-1">
               <div className="min-w-0">
@@ -1753,7 +1753,7 @@ function App() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0 md:ml-4 md:w-max md:flex-nowrap md:justify-end">
+            <div className="flex flex-wrap items-center justify-end gap-2 shrink-0 md:ml-4 md:w-max md:flex-nowrap">
               <button
                 onClick={shownApp.onToggleMaskAll}
                 className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
@@ -1843,7 +1843,7 @@ function App() {
 
           {/* Provider Switcher Tabs */}
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-gray-800">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
             {/* The browser version only serves Codex */}
             {isTauriRuntime() && PROVIDER_TABS.map((tab) => {
               const isSelected = activeProvider === tab;
@@ -1863,7 +1863,7 @@ function App() {
               );
             })}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="relative ml-auto grid w-full grid-cols-2 items-center gap-2 sm:flex sm:w-auto sm:flex-wrap">
               {activeExternalProvider ? (
                 <WarmupActions
                   key={activeExternalProvider}
@@ -1923,10 +1923,10 @@ function App() {
                   onTimerTimesChange={setTimedWarmupTimes}
                 />
               )}
-              {!isAntigravity && <div className="relative" ref={actionsMenuRef}>
+              {!isAntigravity && <div className="sm:relative" ref={actionsMenuRef}>
                 <button
                   onClick={() => setIsActionsMenuOpen((prev) => !prev)}
-                  className="h-9 px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
+                  className="h-9 w-full px-4 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
                 >
                   Account ▾
                 </button>
@@ -1993,7 +1993,7 @@ function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+      <main className="max-w-5xl mx-auto px-3 sm:px-6 pt-4 pb-8">
         {isAntigravity && (
           <AntigravityTab
             antigravity={antigravity}
@@ -2082,12 +2082,12 @@ function App() {
           activeAccount={accounts.find((account) => account.is_active)}
           loading={loading}
           error={error}
-          errorActions={
-            <AccountRecovery onReload={async (restored) => {
+          renderError={(message) => (
+            <AccountRecovery error={message} onReload={async (restored) => {
               await loadAccounts();
               if (restored) showWarmupToast("Account list restored. The original file was preserved.");
             }} />
-          }
+          )}
           emptyHint="Add your first Codex account to get started"
           onAdd={() => setIsAddModalOpen(true)}
           hasExpiry

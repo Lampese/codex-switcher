@@ -97,6 +97,12 @@ pnpm tauri build
 
 The built application will be in `src-tauri/target/release/bundle/`.
 
+For Linux AppImages, use `pnpm tauri build` so the project's packaging script
+runs before signing. The AppImage uses the host's GLib, Wayland and GStreamer
+libraries with the bundled WebKit. GTK selects the session backend unless you
+set `GDK_BACKEND`. On minimal desktops, install the system GStreamer base plugins
+or use the native package to install dependencies.
+
 ### Run the Dashboard in a Browser
 
 Run `pnpm lan` and open [the local dashboard](http://127.0.0.1:3210).
@@ -323,6 +329,22 @@ the account's email and limits from the output of `agy`.
   icon includes Gemini's limits (`AGY`) for up to ten minutes after each reading.
 - **Close and open** – the header shows whether Antigravity is running and can close or
   open it, on macOS and Windows.
+
+## Command line
+
+Use the main executable without opening a window. On macOS the executable is
+`/Applications/Codex Switcher.app/Contents/MacOS/codex-switcher`.
+
+```sh
+codex-switcher list
+codex-switcher switch "Work account"
+```
+
+`list` marks the selected Codex account with `*`. Masked names appear as
+`[hidden]`. Use the full local account ID from the first column or an exact
+name to switch. The same running-process checks apply as in the desktop app.
+The command never prompts to close Codex. A failed switch exits with status 1
+and invalid command arguments with status 2.
 
 ## Safe Account Switching
 
