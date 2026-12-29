@@ -149,6 +149,20 @@ check access. `GET /api/health` remains public and returns only a liveness
 check. Requests are limited to 2 MiB. The browser splits encrypted backups
 up to 8 MiB into smaller requests, with one active upload at a time.
 
+### OAuth in Docker or over SSH
+
+The OAuth callback normally listens on `127.0.0.1`. Switcher tries 1455,
+then 1457. If both fail, check the two reported OS errors. On Windows,
+`netsh interface ipv4 show excludedportrange protocol=tcp` lists reserved
+ranges that can cause error 10013.
+
+In a container, set `CODEX_SWITCHER_OAUTH_HOST=0.0.0.0` and publish
+`-p 127.0.0.1:1455:1455 -p 127.0.0.1:1457:1457`. The browser returns to
+its own loopback address. If the browser runs on another machine, also
+forward both ports over SSH with `-L 1455:127.0.0.1:1455 -L 1457:127.0.0.1:1457`.
+Keep the port numbers unchanged. The dashboard has its own separate bind
+address and token. Finish the login within five minutes or request a new link.
+
 ### Portable encrypted backups
 
 Use **Account → Export Full Encrypted File** to create a v2 backup. Choose

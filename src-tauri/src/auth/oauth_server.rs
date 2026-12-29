@@ -1,5 +1,6 @@
 //! Local OAuth server for handling ChatGPT login flow
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -16,7 +17,37 @@ use crate::types::{parse_chatgpt_id_token_claims, OAuthLoginInfo, StoredAccount}
 
 const DEFAULT_ISSUER: &str = "https://auth.openai.com";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const DEFAULT_PORT: u16 = 1455; // Same as official Codex
+const CALLBACK_PORTS: [u16; 2] = [1455, 1457];
+
+fn callback_host(config: Option<&str>) -> Result<IpAddr> {
+    match config {
+        None | Some("localhost") => Ok(Ipv4Addr::LOCALHOST.into()),
+        Some(value) => value
+            .parse()
+            .context("CODEX_SWITCHER_OAUTH_HOST must be an IP address"),
+    }
+}
+
+// Only the listener may use a container address. The browser always returns
+// to the registered loopback URI and uses the very same port for token exchange.
+fn bind_callback<T, E: std::fmt::Display>(
+    host: IpAddr,
+    mut bind: impl FnMut(SocketAddr) -> std::result::Result<T, E>,
+) -> Result<(T, u16)> {
+    let [primary, fallback] = CALLBACK_PORTS;
+    match bind(SocketAddr::new(host, primary)) {
+        Ok(server) => Ok((server, primary)),
+        Err(first) => bind(SocketAddr::new(host, fallback))
+            .map(|server| (server, fallback))
+            .map_err(|second| anyhow::anyhow!(
+                "Cannot start OAuth callback on {host}. Port {primary}: {first}. Port {fallback}: {second}. Free one of these ports and retry."
+            )),
+    }
+}
+
+fn callback_uri(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/auth/callback")
+}
 
 /// PKCE codes for OAuth
 #[derive(Debug, Clone)]
@@ -59,7 +90,10 @@ fn build_authorize_url(
         ("response_type", "code"),
         ("client_id", client_id),
         ("redirect_uri", redirect_uri),
-        ("scope", "openid profile email offline_access"),
+        (
+            "scope",
+            "openid profile email offline_access api.connectors.read api.connectors.invoke",
+        ),
         ("code_challenge", &pkce.code_challenge),
         ("code_challenge_method", "S256"),
         ("id_token_add_organizations", "true"),
@@ -117,8 +151,7 @@ async fn exchange_code_for_tokens(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Token exchange failed: {status} - {body}");
+        anyhow::bail!("Token exchange failed: {status}");
     }
 
     let tokens: TokenResponse = resp
@@ -144,38 +177,14 @@ pub async fn start_oauth_login(
     let pkce = generate_pkce();
     let state = generate_state();
 
-    println!("[OAuth] Starting login for account: {account_name}");
-    println!("[OAuth] PKCE challenge: {}", &pkce.code_challenge[..20]);
-
-    // Try official default port first; fall back to a random free port if it is busy.
-    let server = match Server::http(format!("127.0.0.1:{DEFAULT_PORT}")) {
-        Ok(server) => server,
-        Err(default_err) => {
-            println!(
-                "[OAuth] Default callback port {DEFAULT_PORT} unavailable ({default_err}), using a random local port"
-            );
-            Server::http("127.0.0.1:0").map_err(|fallback_err| {
-                anyhow::anyhow!(
-                    "Failed to start OAuth server: default port {DEFAULT_PORT} error: {default_err}; fallback error: {fallback_err}"
-                )
-            })?
-        }
-    };
-
-    let actual_port = match server.server_addr().to_ip() {
-        Some(addr) => addr.port(),
-        None => anyhow::bail!("Failed to determine server port"),
-    };
-
-    let redirect_uri = format!("http://localhost:{actual_port}/auth/callback");
+    let config = std::env::var("CODEX_SWITCHER_OAUTH_HOST").ok();
+    let host = callback_host(config.as_deref())?;
+    let (server, actual_port) = bind_callback(host, Server::http)?;
+    let redirect_uri = callback_uri(actual_port);
     let auth_url = build_authorize_url(DEFAULT_ISSUER, CLIENT_ID, &redirect_uri, &pkce, &state);
 
-    println!("[OAuth] Server started on port {actual_port}");
-    println!("[OAuth] Redirect URI: {redirect_uri}");
-    println!("[OAuth] Auth URL: {auth_url}");
-
     let login_info = OAuthLoginInfo {
-        auth_url: auth_url.clone(),
+        auth_url,
         callback_port: actual_port,
     };
 
@@ -185,16 +194,14 @@ pub async fn start_oauth_login(
 
     // Spawn the server in a background thread
     let server = Arc::new(server);
-    let pkce_clone = pkce.clone();
-    let state_clone = state.clone();
     let cancelled_clone = cancelled.clone();
 
     thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(run_oauth_server(
             server,
-            pkce_clone,
-            state_clone,
+            pkce,
+            state,
             redirect_uri,
             account_name,
             cancelled_clone,
@@ -222,17 +229,23 @@ async fn run_oauth_server(
             anyhow::bail!("OAuth login cancelled");
         }
 
-        if start.elapsed() > timeout {
-            anyhow::bail!("OAuth login timed out");
-        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "OAuth login timed out after five minutes. Start a new login."
+        );
 
         // Use recv_timeout to allow checking the timeout
-        let request = match server.recv_timeout(Duration::from_secs(1)) {
+        let request = match server.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(Some(req)) => req,
             Ok(None) => continue,
-            Err(_) => continue,
+            Err(error) => return Err(error).context("OAuth callback listener failed"),
         };
 
+        if cancelled.load(Ordering::Relaxed) || start.elapsed() >= timeout {
+            respond_to_login(request, 410);
+            continue;
+        }
         let result = handle_oauth_request(
             request,
             &pkce,
@@ -262,6 +275,68 @@ enum HandleResult {
     Error(anyhow::Error),
 }
 
+// Use fixed copy only. Never include provider parameters, codes or the
+// account name in the page shown by the callback listener.
+fn login_page(received: bool, chinese: bool) -> String {
+    let (title, message) = match (received, chinese) {
+        (true, false) => (
+            "Authorization received",
+            "You can close this tab. Return to Codex Switcher to finish signing in.",
+        ),
+        (false, false) => (
+            "Sign-in didn’t finish",
+            "Return to Codex Switcher and open a new sign-in link.",
+        ),
+        (true, true) => (
+            "已收到授权",
+            "可以关闭此标签页，回到 Codex Switcher 完成登录。",
+        ),
+        (false, true) => ("登录未完成", "请回到 Codex Switcher，重新生成登录链接。"),
+    };
+    include_str!("oauth_result.html")
+        .replace("{{language}}", if chinese { "zh-CN" } else { "en" })
+        .replace("{{status}}", if received { "success" } else { "error" })
+        .replace(
+            "{{icon}}",
+            if received {
+                "M7 12l3 3 7-7"
+            } else {
+                "M12 7v6m0 4h.01"
+            },
+        )
+        .replace("{{title}}", title)
+        .replace("{{message}}", message)
+}
+
+fn respond_to_login(request: Request, status: u16) {
+    // The browser can be on a different device to the one running Switcher.
+    let chinese = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Accept-Language"))
+        .and_then(|h| h.value.as_str().split([',', ';']).next())
+        .is_some_and(|lang| {
+            matches!(
+                lang.trim().to_ascii_lowercase().as_str(),
+                "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" | "zh-sg"
+            )
+        });
+    let mut response =
+        Response::from_string(login_page(status == 200, chinese)).with_status_code(status);
+    for (name, value) in [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    ] {
+        response.add_header(Header::from_bytes(name, value).expect("static response header"));
+    }
+    let _ = request.respond(response);
+}
+
 async fn handle_oauth_request(
     request: Request,
     pkce: &PkceCodes,
@@ -281,56 +356,35 @@ async fn handle_oauth_request(
     let path = parsed.path();
 
     if path == "/auth/callback" {
-        println!("[OAuth] Received callback request");
         let params: std::collections::HashMap<String, String> =
             parsed.query_pairs().into_owned().collect();
 
-        println!(
-            "[OAuth] Callback params: {:?}",
-            params.keys().collect::<Vec<_>>()
-        );
+        // Unrelated requests must not terminate a pending login, even if they
+        // carry an OAuth error. This matters for published container ports.
+        if request.method() != &tiny_http::Method::Get
+            || params.get("state").map(String::as_str) != Some(expected_state)
+        {
+            respond_to_login(request, 400);
+            return HandleResult::Continue;
+        }
 
-        // Check for error response
         if let Some(error) = params.get("error") {
-            let error_desc = params
-                .get("error_description")
-                .map(|s| s.as_str())
-                .unwrap_or("Unknown error");
-            println!("[OAuth] Error from provider: {error} - {error_desc}");
-            let _ = request.respond(
-                Response::from_string(format!("OAuth Error: {error} - {error_desc}"))
-                    .with_status_code(400),
-            );
-            return HandleResult::Error(anyhow::anyhow!("OAuth error: {error} - {error_desc}"));
+            respond_to_login(request, 400);
+            return HandleResult::Error(anyhow::anyhow!("OAuth error: {error}"));
         }
-
-        // Verify state
-        if params.get("state").map(String::as_str) != Some(expected_state) {
-            println!("[OAuth] State mismatch!");
-            let _ = request.respond(Response::from_string("State mismatch").with_status_code(400));
-            return HandleResult::Error(anyhow::anyhow!("OAuth state mismatch"));
-        }
-
-        println!("[OAuth] State verified OK");
 
         // Get the authorization code
         let code = match params.get("code") {
             Some(c) if !c.is_empty() => c.clone(),
             _ => {
-                println!("[OAuth] Missing authorization code");
-                let _ = request.respond(
-                    Response::from_string("Missing authorization code").with_status_code(400),
-                );
+                respond_to_login(request, 400);
                 return HandleResult::Error(anyhow::anyhow!("Missing authorization code"));
             }
         };
 
-        println!("[OAuth] Got authorization code, exchanging for tokens...");
-
         // Exchange code for tokens
         match exchange_code_for_tokens(DEFAULT_ISSUER, CLIENT_ID, redirect_uri, pkce, &code).await {
             Ok(tokens) => {
-                println!("[OAuth] Token exchange successful!");
                 // Parse claims from ID token
                 let claims = parse_chatgpt_id_token_claims(&tokens.id_token);
 
@@ -346,42 +400,11 @@ async fn handle_oauth_request(
                     claims.account_id,
                 );
 
-                // Send success response
-                let success_html = r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>Login Successful</title>
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }
-        .container { text-align: center; background: white; padding: 40px 60px; border-radius: 16px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); }
-        h1 { color: #333; margin-bottom: 10px; }
-        p { color: #666; }
-        .checkmark { font-size: 48px; margin-bottom: 20px; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="checkmark">✓</div>
-        <h1>Login Successful!</h1>
-        <p>You can close this window and return to Codex Switcher.</p>
-    </div>
-</body>
-</html>"#;
-
-                let response = Response::from_string(success_html).with_header(
-                    Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
-                        .unwrap(),
-                );
-                let _ = request.respond(response);
-
+                respond_to_login(request, 200);
                 return HandleResult::Success(account);
             }
             Err(e) => {
-                println!("[OAuth] Token exchange failed: {e}");
-                let _ = request.respond(
-                    Response::from_string(format!("Token exchange failed: {e}"))
-                        .with_status_code(500),
-                );
+                respond_to_login(request, 500);
                 return HandleResult::Error(e);
             }
         }
@@ -398,4 +421,127 @@ pub async fn wait_for_oauth_login(
 ) -> Result<StoredAccount> {
     let result = rx.await.context("OAuth login was cancelled")??;
     Ok(result.account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_page_distinguishes_authorization_from_finishing_sign_in() {
+        for chinese in [false, true] {
+            let page = login_page(true, chinese);
+            assert!(page.contains(if chinese {
+                "已收到授权"
+            } else {
+                "Authorization received"
+            }));
+            assert!(page.contains(r#"name="viewport""#));
+            assert!(!page.contains("{{"));
+            assert!(!page.contains("Login Successful"));
+        }
+    }
+
+    #[test]
+    fn fallback_uses_registered_loopback_uri_even_for_a_container() {
+        let mut attempts = Vec::new();
+        let host = callback_host(Some("0.0.0.0")).unwrap();
+        let (_, port) = bind_callback(host, |address| {
+            attempts.push(address.to_string());
+            if address.port() == 1455 {
+                Err("in use")
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, ["0.0.0.0:1455", "0.0.0.0:1457"]);
+        let pkce = generate_pkce();
+        let auth = build_authorize_url(
+            DEFAULT_ISSUER,
+            CLIENT_ID,
+            &callback_uri(port),
+            &pkce,
+            "state",
+        );
+        let url = url::Url::parse(&auth).unwrap();
+        let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(
+            params["redirect_uri"],
+            "http://127.0.0.1:1457/auth/callback"
+        );
+        assert_eq!(
+            params["scope"],
+            "openid profile email offline_access api.connectors.read api.connectors.invoke"
+        );
+        assert_eq!(params["state"], "state");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert!(!auth.contains(&pkce.code_verifier));
+    }
+
+    #[test]
+    fn default_listener_and_both_port_errors_are_preserved() {
+        let host = callback_host(None).unwrap();
+        let (addr, port) = bind_callback(host, Ok::<_, String>).unwrap();
+        assert_eq!(addr.to_string(), "127.0.0.1:1455");
+        assert_eq!(port, 1455);
+        assert!(callback_host(Some("invalid")).is_err());
+        let error = bind_callback(host, |a| {
+            Err::<(), _>(if a.port() == 1455 {
+                "os error 10013"
+            } else {
+                "in use"
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("1455: os error 10013") && error.contains("1457: in use"));
+    }
+
+    #[tokio::test]
+    async fn incorrect_state_does_not_cancel_another_login() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/auth/callback", server.server_addr());
+        let listener = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(run_oauth_server(
+                Arc::new(server),
+                generate_pkce(),
+                "expected".into(),
+                callback_uri(1455),
+                String::new(),
+                Arc::new(AtomicBool::new(false)),
+            ))
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for state in ["wrong", "expected"] {
+            let response = client
+                .get(format!("{base}?state={state}&error=access_denied"))
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+            assert!(response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html"));
+            let html = response.text().await.unwrap();
+            assert!(html.contains("登录未完成"));
+            assert!(!html.contains("access_denied"));
+        }
+        assert_eq!(
+            listener.await.unwrap().err().unwrap().to_string(),
+            "OAuth error: access_denied"
+        );
+    }
 }

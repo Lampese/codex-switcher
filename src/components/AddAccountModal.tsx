@@ -7,7 +7,8 @@ import {
   type FileSource,
 } from "../lib/platform";
 
-import type { AccountInfo } from "../types";
+import { Modal } from "./Modal";
+import type { AccountInfo, OAuthLoginInfo } from "../types";
 
 interface AddAccountModalProps {
   reloginAccount?: AccountInfo | null;
@@ -15,7 +16,7 @@ interface AddAccountModalProps {
   isOpen: boolean;
   onClose: () => void;
   onImportFile: (source: FileSource, name: string) => Promise<void>;
-  onStartOAuth: (name: string, reauthAccountId?: string) => Promise<{ auth_url: string }>;
+  onStartOAuth: (name: string, reauthAccountId?: string) => Promise<OAuthLoginInfo>;
   onCompleteOAuth: () => Promise<unknown>;
   onCancelOAuth: () => Promise<void>;
 }
@@ -37,22 +38,54 @@ export function AddAccountModal({
   const [fileSource, setFileSource] = useState<FileSource | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [oauthPending, setOauthPending] = useState(false);
-  const [authUrl, setAuthUrl] = useState<string>("");
+  const [login, setLogin] = useState<OAuthLoginInfo | null>(null);
+  const link = useRef<HTMLInputElement>(null);
+  const openButton = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState<boolean>(false);
-  const isPrimaryDisabled = loading || (activeTab === "oauth" && oauthPending);
   const tauriRuntime = isTauriRuntime();
   const requestId = useRef(0);
   const oauthActive = useRef(false);
   useEffect(() => () => { requestId.current += 1; }, []);
+
+  useEffect(() => {
+    if (login) openButton.current?.focus();
+  }, [login]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const copyLink = async () => {
+    if (!login) return;
+    setError(null);
+    try {
+      await navigator.clipboard.writeText(login.auth_url);
+      setCopied(true);
+    } catch {
+      link.current?.select();
+      setError("Clipboard unavailable. Copy the link manually.");
+    }
+  };
+
+  const openLink = async () => {
+    if (!login) return;
+    setError(null);
+    try {
+      await openExternalUrl(login.auth_url);
+    } catch {
+      setError("Couldn’t open the browser. Copy the link and open it manually.");
+    }
+  };
 
   const resetForm = () => {
     setName("");
     setFileSource(null);
     setError(null);
     setLoading(false);
-    setOauthPending(false);
-    setAuthUrl("");
+    setLogin(null);
+    setCopied(false);
   };
 
   // Never wait here: a stalled request must not keep the dialog open.
@@ -72,8 +105,7 @@ export function AddAccountModal({
       oauthActive.current = true;
       const info = await onStartOAuth(name.trim(), reloginAccount?.id);
       if (currentRequest !== requestId.current) return;
-      setAuthUrl(info.auth_url);
-      setOauthPending(true);
+      setLogin(info);
       setLoading(false);
       await onCompleteOAuth();
       if (currentRequest !== requestId.current) return;
@@ -85,7 +117,8 @@ export function AddAccountModal({
       setError(err instanceof Error ? err.message : String(err));
       oauthActive.current = false;
       setLoading(false);
-      setOauthPending(false);
+      setLogin(null);
+      setCopied(false);
     }
   };
 
@@ -122,25 +155,26 @@ export function AddAccountModal({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-      <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
+    <Modal labelledBy="add-account-title" onCancel={handleClose}>
+      <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
         {/* Header */}
-        <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
-          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? "Re-login to account" : "Add Account"}</h2>
+        <div className="flex shrink-0 items-center justify-between pl-5 pr-3 py-3 border-b border-gray-100 dark:border-gray-800 [@media(max-height:28rem)]:py-1.5">
+          <h2 id="add-account-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? "Re-login to account" : "Add Account"}</h2>
           <button
             onClick={handleClose}
-            className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+            aria-label="Close"
+            className="grid size-8 shrink-0 place-items-center rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-gray-500 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
           >
             ✕
           </button>
         </div>
 
         {/* Tabs */}
-        {!reloginAccount && <div className="flex border-b border-gray-100 dark:border-gray-800">
+        {!reloginAccount && !login && <div className="flex shrink-0 border-b border-gray-100 dark:border-gray-800">
           {(["oauth", "import"] as Tab[]).map((tab) => (
             <button
               key={tab}
-              disabled={loading || oauthPending}
+              disabled={loading}
               onClick={() => {
                 requestId.current += 1;
                 setActiveTab(tab);
@@ -157,7 +191,7 @@ export function AddAccountModal({
         </div>}
 
         {/* Content */}
-        <div className="p-5 space-y-4">
+        <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain p-5 [overflow-wrap:anywhere] [@media(max-height:28rem)]:py-3">
           {reloginAccount && (
             <div className="space-y-2 text-sm text-gray-600 dark:text-gray-300">
               <p>Sign in as {masked ? "this card's account" : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} and select the same workspace.</p>
@@ -166,12 +200,13 @@ export function AddAccountModal({
             </div>
           )}
           {/* Account name is optional; the backend derives one when blank. */}
-          {!reloginAccount && <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+          {!reloginAccount && !login && <div>
+            <label htmlFor="account-name" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
               Account Name (optional)
             </label>
             <input
               type="text"
+              id="account-name"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Leave blank to use email"
@@ -182,61 +217,38 @@ export function AddAccountModal({
           {/* Tab-specific content */}
           {activeTab === "oauth" && (
             <div className="text-sm text-gray-500 dark:text-gray-400">
-              {oauthPending ? (
-                <div className="text-center py-4">
-                  <div className="animate-spin h-8 w-8 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mx-auto mb-3"></div>
-                  <p className="text-gray-700 dark:text-gray-300 font-medium mb-2">Waiting for browser login...</p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mb-4">
-                    Please open the following link in your browser to proceed:
+              {login ? (
+                <div className="space-y-3 [@media(max-height:28rem)]:space-y-2">
+                  <p role="status" className="flex items-center gap-2 font-medium text-gray-800 dark:text-gray-200">
+                    <span aria-hidden="true" className="size-4 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none" />
+                    Waiting for browser login…
                   </p>
-                  <div className="flex items-center gap-2 mb-2 bg-gray-50 dark:bg-gray-800 p-2 rounded-lg border border-gray-200 dark:border-gray-700">
+                  <p>Open the link and sign in within five minutes.</p>
+                  <div className="flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-800">
                     <input
+                      ref={link}
+                      aria-label="Sign-in link"
                       type="text"
                       readOnly
-                      value={authUrl}
-                      className="flex-1 bg-transparent border-none text-xs text-gray-600 dark:text-gray-300 focus:outline-none focus:ring-0 truncate"
+                      value={login.auth_url}
+                      onFocus={(event) => event.currentTarget.select()}
+                      className="min-w-0 flex-1 truncate rounded bg-transparent text-xs text-gray-600 dark:text-gray-300"
                     />
                     <button
-                      onClick={() => {
-                        void navigator.clipboard
-                          .writeText(authUrl)
-                          .then(() => {
-                            setCopied(true);
-                            setTimeout(() => setCopied(false), 2000);
-                          })
-                          .catch(() => {
-                            setError("Clipboard unavailable. Copy the link manually.");
-                          });
-                      }}
-                      className={`px-3 py-1.5 border rounded text-xs font-medium transition-colors shrink-0 
-                        ${copied
-                          ? "bg-green-50 dark:bg-green-900/30 border-green-200 dark:border-green-700 text-green-700 dark:text-green-300"
-                          : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800"
-                        }`}
+                      onClick={copyLink}
+                      className="shrink-0 rounded border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200"
                     >
                       {copied ? "Copied!" : "Copy"}
                     </button>
-                    <button
-                      onClick={() => {
-                        void openExternalUrl(authUrl);
-                      }}
-                      className="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 border border-gray-900 dark:border-gray-100 rounded text-xs font-medium text-white dark:text-gray-900 transition-colors shrink-0"
-                    >
-                      Open
-                    </button>
                   </div>
                   {!tauriRuntime && (
-                    <p className="text-xs text-amber-600">
-                      OAuth login must finish on the same host machine because the callback
-                      redirects to `localhost`.
+                    <p className="text-xs leading-relaxed">
+                      Using Docker or SSH? Forward port {login.callback_port} to this device.
                     </p>
                   )}
                 </div>
               ) : (
-                <p>
-                  Click the button below to generate a login link.
-                  You will need to open it in your browser to authenticate.
-                </p>
+                <p>Generate a link to sign in to ChatGPT in your browser.</p>
               )}
             </div>
           )}
@@ -265,26 +277,27 @@ export function AddAccountModal({
 
           {/* Error */}
           {error && (
-            <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
+            <div role="alert" className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
               {error}
             </div>
           )}
         </div>
 
         {/* Footer */}
-        <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
+        <div className="flex shrink-0 gap-3 px-5 py-4 border-t border-gray-100 dark:border-gray-800 [@media(max-height:28rem)]:py-2">
           <button
             onClick={handleClose}
-            className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
+            className="flex-1 px-2 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
           >
             Cancel
           </button>
           <button
-            onClick={activeTab === "oauth" ? handleOAuthLogin : handleImportFile}
-            disabled={isPrimaryDisabled}
-            className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
+            ref={openButton}
+            onClick={login ? openLink : activeTab === "oauth" ? handleOAuthLogin : handleImportFile}
+            disabled={loading}
+            className="flex-[1.5] px-2 py-2.5 text-sm font-medium rounded-lg bg-gray-900 sm:flex-1 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
           >
-            {loading
+            {login ? "Open sign-in page" : loading
               ? "Please wait..."
               : activeTab === "oauth"
                 ? (reloginAccount ? "Start re-login" : "Generate Login Link")
@@ -292,6 +305,6 @@ export function AddAccountModal({
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

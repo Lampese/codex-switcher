@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { Modal } from "./Modal";
 import type { FileSource } from "../lib/platform";
 
 export type BackupAction = { mode: "export" } | { mode: "import"; source: FileSource };
@@ -14,16 +15,9 @@ export function BackupDialog({ action, onSubmit, onClose }: Props) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const dialog = useRef<HTMLDialogElement>(null);
   const password = useRef<HTMLInputElement>(null);
   const confirm = useRef<HTMLInputElement>(null);
   const alert = useRef<HTMLParagraphElement>(null);
-
-  useLayoutEffect(() => {
-    const element = dialog.current!;
-    element.showModal();
-    return () => element.close();
-  }, []);
 
   useLayoutEffect(() => {
     if (!error || busy) return;
@@ -57,18 +51,9 @@ export function BackupDialog({ action, onSubmit, onClose }: Props) {
 
   const input = "mt-1 w-full rounded-lg border border-gray-300 bg-transparent px-3 py-2 dark:border-gray-600 [@media(max-height:28rem)]:py-1.5";
   return (
-    <dialog
-      ref={dialog}
-      aria-labelledby="backup-title"
-      aria-describedby="backup-hint"
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!busy) onClose();
-      }}
-      className="m-auto w-[calc(100%-2rem)] max-w-md overflow-hidden rounded-2xl bg-white text-sm text-gray-900 shadow-xl backdrop:bg-black/45 dark:bg-gray-900 dark:text-gray-100"
-    >
+    <Modal labelledBy="backup-title" describedBy="backup-hint" onCancel={busy ? undefined : onClose}>
       <form
-        className="flex max-h-[calc(100dvh-2rem)] flex-col"
+        className="flex max-h-[calc(100dvh-2rem)] flex-col text-sm"
         autoComplete="off"
         onInput={() => setError("")}
         onSubmit={submit}
@@ -97,6 +82,6 @@ export function BackupDialog({ action, onSubmit, onClose }: Props) {
           </button>
         </div>
       </form>
-    </dialog>
+    </Modal>
   );
 }
