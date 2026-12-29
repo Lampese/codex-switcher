@@ -1,3 +1,4 @@
+import { resetCountdown } from "../lib/usageTime";
 import { clockOptions } from "../lib/clockFormat";
 import { t } from "../i18n";
 import type { UsageInfo } from "../types";
@@ -8,19 +9,6 @@ interface UsageBarProps {
   loading?: boolean;
   /** The account is of another provider than Codex. */
   isProvider?: boolean;
-}
-
-function formatResetTime(resetAt: number | null | undefined): string {
-  if (!resetAt) return "";
-  const now = Math.floor(Date.now() / 1000);
-  const diff = resetAt - now;
-  if (diff <= 0) return t("now");
-  if (diff < 60) return `${diff}s`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86_400) {
-    return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
-  }
-  return `${Math.floor(diff / 86_400)}d ${Math.floor((diff % 86_400) / 3600)}h`;
 }
 
 function formatExactResetTime(resetAt: number | null | undefined): string {
@@ -35,10 +23,10 @@ function formatExactResetTime(resetAt: number | null | undefined): string {
 
 function formatWindowDuration(minutes: number | null | undefined): string {
   if (!minutes) return "";
-  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60) return t("{0}m", minutes);
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
+  if (hours < 24) return t("{0}h", hours);
+  return t("{0}d", Math.floor(hours / 24));
 }
 
 function RateLimitBar({
@@ -66,16 +54,16 @@ function RateLimitBar({
         : "bg-emerald-500";
 
   const windowLabel = formatWindowDuration(windowMinutes);
-  const resetLabel = formatResetTime(resetsAt);
+  const resetLabel = resetCountdown(resetsAt);
   const exactResetLabel = formatExactResetTime(resetsAt);
 
   return (
     <div className="space-y-1">
       <div className="flex justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
-        <span className="shrink-0">{explicitLabel ?? (windowLabel ? `${windowLabel}${t(" limit")}` : label)}</span>
-        <span className="text-right">
-          {remainingPercent.toFixed(0)}{t("% left")}
-          {resetLabel && ` • ${t("resets")} ${resetLabel}`}
+        <span className="max-w-[45%] shrink-0 [overflow-wrap:anywhere]">{explicitLabel ?? (windowLabel ? t("{0} limit", windowLabel) : label)}</span>
+        <span className="text-right text-balance">
+          <span className="inline-block">{t("{0}% left", remainingPercent.toFixed(0))}</span>
+          {resetLabel && <> · <span className="inline-block">{resetLabel}</span></>}
           {resetLabel && exactResetLabel && <> <span className="inline-block">({exactResetLabel})</span></>}
         </span>
       </div>
@@ -146,7 +134,7 @@ export function UsageBar({
           <RateLimitBar
             key={win.id}
             label={win.label}
-            explicitLabel={win.label}
+            explicitLabel={t(win.label)}
             usedPercent={win.used_percent}
             windowMinutes={win.window_minutes}
             resetsAt={win.resets_at}

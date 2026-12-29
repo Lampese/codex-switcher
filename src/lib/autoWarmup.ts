@@ -86,16 +86,12 @@ export function writeTimedWarmupTimes(
   );
 }
 
-export function getTimedWarmupLabel(
-  enabled: boolean,
+export function nextWarmupTime(
   times: readonly string[],
-  running: boolean,
-  now = new Date()
-): string {
-  if (running) return "Timed warming...";
-  if (!enabled || times.length === 0) return "Timed: off";
-  const current = formatTime(now);
-  return `Timed: ${times.find((time) => time > current) ?? times[0]}`;
+  now: Date | string = new Date()
+): string | undefined {
+  const current = typeof now === "string" ? now : formatTime(now);
+  return times.find((time) => time > current) ?? times[0];
 }
 
 function formatTime(date: Date): string {

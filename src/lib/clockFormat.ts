@@ -61,3 +61,12 @@ export function clockOptions(format = current): Intl.DateTimeFormatOptions {
 export function formatClock(date: Date): string {
   return new Intl.DateTimeFormat(undefined, clockOptions()).format(date);
 }
+
+// A saved HH:mm is wall time on the host. Change its notation without
+// converting time zones or normalizing a missing hour during a DST change.
+export function formatScheduleTime(time: string, format = current): string {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return time;
+  const [hours, minutes] = time.split(":").map(Number);
+  const value = Date.UTC(2000, 0, 1, hours, minutes);
+  return new Intl.DateTimeFormat(undefined, { ...clockOptions(format), timeZone: "UTC" }).format(value);
+}

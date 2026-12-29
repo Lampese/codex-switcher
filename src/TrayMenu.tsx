@@ -1,3 +1,4 @@
+import { resetCountdown } from "./lib/usageTime";
 import { formatClock } from "./lib/clockFormat";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "./i18n";
@@ -74,20 +75,6 @@ function remainingTone(remaining: number): { text: string; bar: string; dot: str
     bar: "bg-emerald-500",
     dot: "bg-emerald-500",
   };
-}
-
-// "time until reset" label, e.g. "4h 55m" / "4d 18h" / "now".
-function formatResetAt(resetAt: number | null | undefined): string | null {
-  if (!resetAt) return null;
-
-  const diff = resetAt - Math.floor(Date.now() / 1000);
-  if (diff <= 0) return t("now");
-  if (diff < 60) return `${diff}s`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  if (diff < 86_400) {
-    return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
-  }
-  return `${Math.floor(diff / 86_400)}d ${Math.floor((diff % 86_400) / 3600)}h`;
 }
 
 function formatExactResetTime(
@@ -602,7 +589,7 @@ function TrayMenu() {
       {windows.map((w) => {
         const remaining = Math.max(0, 100 - w.used);
         const tone = remainingTone(remaining);
-        const reset = formatResetAt(w.resetAt);
+        const reset = resetCountdown(w.resetAt);
         const exactReset = formatExactResetTime(w.resetAt, w.isWeekly);
         return (
           <span key={w.label} className="block">
@@ -618,11 +605,11 @@ function TrayMenu() {
                 style={{ width: `${Math.min(remaining, 100)}%` }}
               />
             </span>
-            <span className="mt-0.5 flex justify-between text-[11px] text-gray-500 dark:text-gray-400">
-              <span className={tone.text}>{remaining.toFixed(0)}{t("% left")}</span>
+            <span className="mt-0.5 flex flex-wrap justify-between gap-x-1 text-[11px] text-gray-500 dark:text-gray-400">
+              <span className={tone.text}>{t("{0}% left", remaining.toFixed(0))}</span>
               {reset && (
-                <span className="shrink-0 whitespace-nowrap">
-                  {reset === "now" ? t("Resets now") : t("Resets in {0}", reset)}
+                <span className="ml-auto text-right">
+                  {reset}
                   {exactReset && ` • ${exactReset}`}
                 </span>
               )}
@@ -778,6 +765,7 @@ function TrayMenu() {
           <button
             onClick={auto.onToggle}
             disabled={auto.isDisabled}
+            aria-pressed={auto.isOn}
             title={
               t("{0} auto warm-up{1}", auto.isOn ? t("Disable") : t("Enable"), activeTab === "antigravity" ? "" : t(" for all accounts"))
             }
@@ -787,7 +775,7 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Auto:")} {auto.isOn ? t("on") : t("off")}
+            {t("Auto: {0}", auto.isOn ? t("on") : t("off"))}
           </button>
         )}
         <button
@@ -888,29 +876,28 @@ function TrayMenu() {
       )}
 
       {dockDisplayMode && (
-        <div className="flex items-center gap-1 border-t border-gray-100 px-1.5 py-1.5 dark:border-gray-800">
-          <span className="px-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
-            {t("Dock")}
-          </span>
+        <div role="group" aria-label={t("Dock Icon")} className="grid grid-cols-2 gap-1 border-t border-gray-100 px-2 py-1.5 dark:border-gray-800">
           <button
             onClick={() => void handleDockDisplayMode("show_in_dock")}
+            aria-pressed={dockDisplayMode === "show_in_dock"}
             className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
               dockDisplayMode === "show_in_dock"
                 ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Show")}
+            {t("Show in Dock")}
           </button>
           <button
             onClick={() => void handleDockDisplayMode("menu_bar_only")}
+            aria-pressed={dockDisplayMode === "menu_bar_only"}
             className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
               dockDisplayMode === "menu_bar_only"
                 ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Menu Bar")}
+            {t("Menu Bar Only")}
           </button>
         </div>
       )}
