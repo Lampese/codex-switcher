@@ -97,6 +97,12 @@ pnpm tauri build
 
 The built application will be in `src-tauri/target/release/bundle/`.
 
+For Linux AppImages, use `pnpm tauri build` so the project's packaging script
+runs before signing. The AppImage uses the host's GLib, Wayland and GStreamer
+libraries with the bundled WebKit. GTK selects the session backend unless you
+set `GDK_BACKEND`. On minimal desktops, install the system GStreamer base plugins
+or use the native package to install dependencies.
+
 ### Run the Dashboard in a Browser
 
 You can also serve the built dashboard over HTTP instead of opening the Tauri shell.
