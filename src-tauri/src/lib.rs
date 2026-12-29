@@ -5,6 +5,8 @@ pub mod api;
 pub mod app_menu;
 pub mod auth;
 pub mod auto_warmup;
+mod cli;
+pub use cli::run_cli;
 pub mod commands;
 pub mod providers;
 #[cfg(desktop)]
