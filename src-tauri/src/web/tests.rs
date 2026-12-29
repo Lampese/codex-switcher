@@ -53,6 +53,8 @@ async fn bearer_is_checked_before_json_or_command_dispatch() {
     for command in [
         "list_accounts",
         "cancel_login",
+        "get_warmup_state",
+        "set_warmup_policy",
         "complete_login",
         "restore_account_list",
         "kill_codex_processes",
@@ -272,5 +274,42 @@ async fn backup_chunks_require_an_ordered_complete_upload_before_import() {
     assert_eq!(imported["imported_count"], 1);
     assert_eq!(load_accounts().unwrap().accounts[0].name, "test");
     assert_eq!(post(last(id, 32)).await.unwrap().status(), 400);
+    server.abort();
+}
+
+#[tokio::test]
+async fn policy_changes_can_stop_background_work_while_web_commands_are_busy() {
+    let _home = TestHome::new();
+    let (base, server) = test_server(Some("policy-token")).await;
+    let http = client();
+    let command = |name: &str| {
+        http.post(format!("{base}/api/invoke/{name}"))
+            .timeout(Duration::from_secs(3))
+            .bearer_auth("policy-token")
+    };
+    let _slow_command = COMMAND_QUEUE.lock().await;
+    let patch = json!({"patch":{"times":["5:01"], "timedEnabled":false}});
+    let saved = command("set_warmup_policy")
+        .json(&patch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    let view = command("get_warmup_state")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(view["times"], json!(["05:01"]));
+    assert_eq!(view["timedEnabled"], false);
+    let forged = command("set_warmup_policy")
+        .json(&json!({"patch":{"ledger":{}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 400);
     server.abort();
 }

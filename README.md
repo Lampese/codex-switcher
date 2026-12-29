@@ -463,13 +463,21 @@ has activity before you need it.
   warms once after the weekly reset and automatically returns to the 5-hour
   schedule if that window reappears.
 - **Timed** – pick specific times of day (e.g. `08:00`, `13:00`, `18:00`) from
-  the **Timed** control in the main window. At each time the app warms all
-  accounts (skipping any whose weekly limit is exhausted), so you control when
+  the **Timed** control in the main window. At each time the app warms saved
+  ChatGPT accounts with available usage data and remaining weekly quota, so you control when
   your 5-hour windows start instead of letting them drift.
 
-Timed warm-up checks the schedule every 30 seconds, runs each configured minute
-only once per day, and skips missed times if the machine was asleep instead of
-warming accounts late.
+For Codex, the desktop app and `codex-web` share one schedule and history
+in `~/.codex-switcher/auto-warmup.json`. Leave either host running. Browser
+tabs and the main window can be closed. Times follow the host’s local clock.
+A scheduled minute runs once per day for each account. If it coincides with
+an automatic warm-up, one successful request counts for both. Missed times
+are skipped. Failed requests do not count as successful warm-ups.
+
+The host keeps existing desktop automatic settings. Browser-only choices
+need to be enabled again. If you previously set times locally, open **Timed**
+and choose **Use previous times** to copy them to an empty host schedule.
+Check the displayed time zone before enabling it.
 
 On macOS you can keep the machine awake with the built-in `caffeinate` command,
 which stops automatically when the app quits:

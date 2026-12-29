@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
-import { getTimedWarmupLabel, normalizeTimedWarmupTimes } from "../lib/autoWarmup";
+import { nextWarmupTime, normalizeTimedWarmupTimes, readTimedWarmupTimes } from "../lib/autoWarmup";
 
 interface WarmupActionsProps {
   warmingAll: boolean;
@@ -13,6 +13,8 @@ interface WarmupActionsProps {
   autoDisabled: boolean;
   autoTitle: string;
   onToggleAuto: () => void;
+  hostSchedule?: { hostTime: string; timeZone: string };
+  timerDisabled?: boolean;
   timerEnabled: boolean;
   timerRunning: boolean;
   timerTimes: string[];
@@ -39,6 +41,8 @@ export function WarmupActions({
   autoTitle,
   onToggleAuto,
   timerEnabled,
+  hostSchedule,
+  timerDisabled,
   timerRunning,
   timerTimes,
   onTimerEnabledChange,
@@ -46,6 +50,8 @@ export function WarmupActions({
 }: WarmupActionsProps) {
   const [isTimerOpen, setIsTimerOpen] = useState(false);
   const [draft, setDraft] = useState("");
+  const legacyTimes = hostSchedule && isTimerOpen && !timerTimes.length ? readTimedWarmupTimes() : [];
+  const nextTime = timerEnabled ? nextWarmupTime(timerTimes, hostSchedule?.hostTime) : undefined;
   const timerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -94,10 +100,11 @@ export function WarmupActions({
           type="button"
           onClick={() => setIsTimerOpen((prev) => !prev)}
           aria-expanded={isTimerOpen}
+          disabled={timerDisabled}
           className={`${BUTTON} ${timerEnabled && timerTimes.length > 0 ? ON : OFF}`}
           title={t("Warm up at set times")}
         >
-          {t(getTimedWarmupLabel(timerEnabled, timerTimes, timerRunning))}
+          {timerRunning ? t("Timed warming...") : nextTime ? t("Timed: {0}", nextTime) : t("Timed: off")}
         </button>
         {isTimerOpen && (
           <div className="absolute left-0 sm:left-auto sm:right-0 z-50 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
@@ -106,10 +113,21 @@ export function WarmupActions({
               <input
                 type="checkbox"
                 checked={timerEnabled}
+                disabled={timerDisabled}
                 onChange={(e) => onTimerEnabledChange(e.target.checked)}
                 className="h-4 w-4 accent-emerald-600"
               />
             </label>
+            {hostSchedule && (
+              <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {t("Runs on the host at the selected times ({0}).", hostSchedule.timeZone)}
+              </p>
+            )}
+            {legacyTimes.length > 0 && (
+              <button className="mt-2 text-xs underline" disabled={timerDisabled} onClick={() => onTimerTimesChange(legacyTimes)}>
+                {t("Use previous times ({0})", legacyTimes.join(", "))}
+              </button>
+            )}
             <div className="mt-3 space-y-1">
               {timerTimes.length === 0 ? (
                 <p className="text-xs italic text-gray-400 dark:text-gray-500">{t("No times added yet.")}</p>
@@ -122,6 +140,7 @@ export function WarmupActions({
                     <span className="font-mono text-gray-800 dark:text-gray-100">{time}</span>
                     <button
                       type="button"
+                      disabled={timerDisabled}
                       onClick={() => onTimerTimesChange(timerTimes.filter((entry) => entry !== time))}
                       className="text-gray-400 transition-colors hover:text-red-500"
                       title={t("Remove {0}", time)}
@@ -146,7 +165,7 @@ export function WarmupActions({
               <button
                 type="button"
                 onClick={addTime}
-                disabled={!draft}
+                disabled={!draft || timerDisabled}
                 className="h-8 rounded-md bg-gray-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-black dark:hover:bg-neutral-900"
               >
                 {t("Add")}

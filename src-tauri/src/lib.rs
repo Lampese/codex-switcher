@@ -28,9 +28,8 @@ use commands::{
     provider_import_file, provider_kill_processes, provider_list_accounts, provider_open_app,
     provider_rename_account, provider_switch_account, provider_warmup_account,
     provider_warmup_all_accounts, quit_app, refresh_account_metadata, refresh_all_accounts_usage,
-    rename_account, report_usage, resume_codex_session_recovery, set_auto_warmup_config,
-    set_dock_display_mode, set_masked_account_ids, start_login, switch_account, warmup_account,
-    warmup_all_accounts,
+    rename_account, report_usage, resume_codex_session_recovery, set_dock_display_mode,
+    set_masked_account_ids, start_login, switch_account, warmup_account, warmup_all_accounts,
 };
 use tauri::Emitter;
 
@@ -50,7 +49,7 @@ pub fn run() {
                 }
                 app_menu::setup(app.handle())?;
                 tray::setup(app.handle())?;
-                auto_warmup::spawn_scheduler(app.handle().clone());
+                tauri::async_runtime::spawn(auto_warmup::run_scheduler(Some(app.handle().clone())));
                 providers::claude::auto::spawn_scheduler(app.handle().clone());
                 providers::antigravity::auto::spawn_scheduler(app.handle().clone());
             }
@@ -117,7 +116,8 @@ pub fn run() {
             refresh_all_accounts_usage,
             warmup_account,
             warmup_all_accounts,
-            set_auto_warmup_config,
+            commands::get_warmup_state,
+            commands::set_warmup_policy,
             // Process detection
             check_codex_processes,
             kill_codex_processes,

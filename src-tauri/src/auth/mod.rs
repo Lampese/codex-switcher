@@ -11,7 +11,9 @@ pub mod token_refresh;
 pub(crate) mod test_support;
 
 pub use oauth_server::*;
-pub(crate) use persistence::{acquire_auth_operation_lock, write_atomic};
+pub(crate) use persistence::{
+    acquire_auth_operation_lock, lock_store, try_lock_store, write_atomic,
+};
 pub use storage::*;
 pub use switcher::*;
 pub use token_refresh::*;

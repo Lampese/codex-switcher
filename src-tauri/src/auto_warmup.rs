@@ -1,21 +1,17 @@
-//! Native auto warm-up scheduler.
-//!
-//! On macOS the main webview is suspended a few minutes after the window is
-//! closed to the menu bar, so a JavaScript timer cannot be trusted to notice a
-//! fresh 5h window. Warm-up decisions therefore live here, in a plain thread
-//! that keeps running while the UI sleeps. The policy mirrors
-//! `src/lib/autoWarmupPolicy.ts`, which the browser runtime still uses.
+//! Host-owned warm-ups. The desktop app and codex-web share policy and
+//! completion history even when every webview or browser tab is closed.
+mod scheduler;
+pub(crate) use scheduler::manual_warmup;
+pub use scheduler::{observe_usage, run_scheduler};
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::get_config_dir;
+use crate::auth::{get_config_dir, lock_store, write_atomic};
 use crate::types::UsageInfo;
 
 const DEFAULT_SESSION_WINDOW_MINUTES: i64 = 5 * 60;
@@ -25,9 +21,6 @@ pub(crate) const LIMIT_FULL_THRESHOLD: f64 = 99.5;
 const MIN_SUCCESS_INTERVAL_MS: i64 = 60 * 60 * 1000;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(60);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
-
-/// Serializes read-modify-write cycles on the state file.
-static STATE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,7 +56,7 @@ impl WarmupWindow {
     }
 }
 
-/// Same shape as the frontend ledger entry so it can be forwarded as-is.
+/// Kept compatible with existing desktop auto-warmup.json files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LedgerEntry {
@@ -76,29 +69,12 @@ pub struct LedgerEntry {
 }
 
 impl LedgerEntry {
-    /// A manual warm-up clears the auto window, exactly like the frontend ledger.
+    /// Manual and timed requests also count toward the success interval.
     pub fn after_warmup(at_ms: i64, window: Option<&WarmupWindow>) -> Self {
         Self {
             last_successful_warmup_at: Some(at_ms),
             last_auto_window_key: window.map(WarmupWindow::key),
             last_auto_window_kind: window.map(|window| window.kind),
-        }
-    }
-
-    fn warmed_at(&self) -> i64 {
-        self.last_successful_warmup_at.unwrap_or(0)
-    }
-}
-
-/// Merge history kept by an older build in the webview's localStorage.
-/// For each account the entry with the later successful warm-up wins.
-fn merge_ledger(ledger: &mut HashMap<String, LedgerEntry>, incoming: HashMap<String, LedgerEntry>) {
-    for (account_id, entry) in incoming {
-        match ledger.get(&account_id) {
-            Some(existing) if existing.warmed_at() >= entry.warmed_at() => {}
-            _ => {
-                ledger.insert(account_id, entry);
-            }
         }
     }
 }
@@ -146,6 +122,10 @@ pub struct AutoWarmupState {
     pub enabled_all: bool,
     pub account_ids: Vec<String>,
     pub ledger: HashMap<String, LedgerEntry>,
+    pub timed_enabled: bool,
+    pub times: Vec<String>,
+    // Account -> HH:MM -> date in the host time zone.
+    pub timed_successes: HashMap<String, HashMap<String, String>>,
 }
 
 impl AutoWarmupState {
@@ -155,7 +135,7 @@ impl AutoWarmupState {
 }
 
 // ============================================================================
-// Policy (mirror of src/lib/autoWarmupPolicy.ts)
+// Eligibility for an automatic request
 // ============================================================================
 
 fn window_kind(usage: &UsageInfo) -> Option<WindowKind> {
@@ -252,9 +232,8 @@ fn read_state(file: &str) -> Result<AutoWarmupState> {
     match serde_json::from_slice(&content) {
         Ok(state) => Ok(state),
         Err(error) => {
-            // A damaged file must not stop auto warm-up for good: keep it for
-            // diagnosis and start over. The UI re-sends its toggles and ledger
-            // on its next launch.
+            // Preserve the evidence and fail closed. No web client can re-enable
+            // a schedule just by opening the page.
             let backup = path.with_extension("json.corrupt");
             eprintln!(
                 "[AutoWarmup] {} is unreadable ({error}); moved to {} and reset",
@@ -269,29 +248,11 @@ fn read_state(file: &str) -> Result<AutoWarmupState> {
     }
 }
 
-/// Write to a sibling temp file, flush it, then rename it over the old file,
-/// so an interrupted write leaves the previous state rather than a torn one.
 fn write_state(file: &str, state: &AutoWarmupState) -> Result<()> {
-    let path = get_config_dir()?.join(file);
-    let parent = path
-        .parent()
-        .context("State file path has no parent directory")?;
-    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
-    let content = serde_json::to_vec_pretty(state).context("Failed to serialize state")?;
-
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&tmp)
-            .with_context(|| format!("Failed to create {}", tmp.display()))?;
-        file.write_all(&content)
-            .and_then(|()| file.sync_all())
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("Failed to replace {}", path.display()))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    write_atomic(
+        &get_config_dir()?.join(file),
+        &serde_json::to_vec_pretty(state)?,
+    )
 }
 
 fn update_state<T>(change: impl FnOnce(&mut AutoWarmupState) -> T) -> Result<T> {
@@ -302,9 +263,7 @@ pub(crate) fn update_state_file<T>(
     file: &str,
     change: impl FnOnce(&mut AutoWarmupState) -> T,
 ) -> Result<T> {
-    let _guard = STATE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_store("warmup-state.lock")?;
     let mut state = read_state(file)?;
     let result = change(&mut state);
     write_state(file, &state)?;
@@ -316,241 +275,126 @@ pub fn load_state() -> Result<AutoWarmupState> {
 }
 
 pub(crate) fn load_state_file(file: &str) -> Result<AutoWarmupState> {
-    let _guard = STATE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_store("warmup-state.lock")?;
     read_state(file)
 }
 
-/// Store the toggles chosen in the UI. `None` leaves a field unchanged.
-/// `ledger` carries the UI's warm-up history; it is merged in the same write
-/// that enables the scheduler, so an upgrade never starts without it.
-pub fn set_config(
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupPolicy {
+    enabled_all: bool,
+    account_ids: Vec<String>,
+    timed_enabled: bool,
+    times: Vec<String>,
+    last_success: HashMap<String, i64>,
+    host_time: String,
+    time_zone: String,
+}
+
+impl From<&AutoWarmupState> for WarmupPolicy {
+    fn from(state: &AutoWarmupState) -> Self {
+        let now = chrono::Local::now();
+        Self {
+            host_time: now.format("%H:%M").to_string(),
+            time_zone: now.format("UTC%:z").to_string(),
+            enabled_all: state.enabled_all,
+            account_ids: state.account_ids.clone(),
+            timed_enabled: state.timed_enabled,
+            times: state.times.clone(),
+            last_success: state
+                .ledger
+                .iter()
+                .filter_map(|(id, entry)| Some((id.clone(), entry.last_successful_warmup_at?)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountToggle {
+    account_id: String,
+    enabled: bool,
+}
+
+// Patches change only the fields the user edited. A second tab cannot replay
+// a stale snapshot, replace another account's selection or write completions.
+#[derive(Default, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PolicyPatch {
     enabled_all: Option<bool>,
-    account_ids: Option<Vec<String>>,
-    ledger: Option<HashMap<String, LedgerEntry>>,
-) -> Result<()> {
+    account: Option<AccountToggle>,
+    timed_enabled: Option<bool>,
+    times: Option<Vec<String>>,
+}
+
+fn normalized_times(times: Vec<String>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in times {
+        let (hours, minutes) = raw.trim().split_once(':').context("Expected HH:MM")?;
+        anyhow::ensure!(
+            [hours, minutes]
+                .iter()
+                .all(|part| (1..=2).contains(&part.len())
+                    && part.bytes().all(|b| b.is_ascii_digit())),
+            "Expected HH:MM"
+        );
+        let time = chrono::NaiveTime::from_hms_opt(hours.parse()?, minutes.parse()?, 0)
+            .context("Time must be between 00:00 and 23:59")?;
+        out.push(time.format("%H:%M").to_string());
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+fn set_toggle(list: &mut Vec<String>, toggle: AccountToggle) {
+    list.retain(|id| *id != toggle.account_id);
+    if toggle.enabled {
+        list.push(toggle.account_id);
+    }
+}
+
+pub fn set_policy(patch: PolicyPatch) -> Result<WarmupPolicy> {
+    let times = patch.times.map(normalized_times).transpose()?;
+    if let Some(toggle) = &patch.account {
+        if toggle.enabled {
+            anyhow::ensure!(
+                crate::auth::get_account(&toggle.account_id)?.is_some_and(|account| matches!(
+                    account.auth_data,
+                    crate::types::AuthData::ChatGPT { .. }
+                )),
+                "Select a saved ChatGPT account"
+            );
+        }
+    }
     update_state(|state| {
-        if let Some(enabled_all) = enabled_all {
-            state.enabled_all = enabled_all;
+        if let Some(enabled) = patch.enabled_all {
+            state.enabled_all = enabled;
         }
-        if let Some(account_ids) = account_ids {
-            state.account_ids = account_ids;
+        if let Some(account) = patch.account {
+            set_toggle(&mut state.account_ids, account);
         }
-        if let Some(ledger) = ledger {
-            merge_ledger(&mut state.ledger, ledger);
+        if let Some(enabled) = patch.timed_enabled {
+            state.timed_enabled = enabled;
         }
+        if let Some(times) = times {
+            state.times = times;
+        }
+        WarmupPolicy::from(&*state)
     })
 }
 
-/// Record a successful warm-up (manual, timed or automatic).
-pub fn record_warmup(
-    account_id: &str,
-    at_ms: i64,
-    window: Option<&WarmupWindow>,
-) -> Result<LedgerEntry> {
-    let entry = LedgerEntry::after_warmup(at_ms, window);
+pub(crate) fn forget(account_id: &str) -> Result<()> {
     update_state(|state| {
-        state.ledger.insert(account_id.to_string(), entry.clone());
-    })?;
-    Ok(entry)
+        state.account_ids.retain(|id| id != account_id);
+        state.ledger.remove(account_id);
+        state.timed_successes.remove(account_id);
+    })
 }
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-
-// ============================================================================
-// Scheduler (desktop only)
-// ============================================================================
-
-#[cfg(desktop)]
-pub use scheduler::{observe_usage, spawn_scheduler};
-
-#[cfg(desktop)]
-mod scheduler {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    use std::time::{Duration, Instant};
-
-    use tauri::{AppHandle, Emitter, Runtime};
-
-    use super::{
-        due_window, load_state, now_ms, record_warmup, LedgerEntry, RetryBackoff, WindowKind,
-    };
-    use crate::api::usage::{get_account_usage, warmup_account};
-    use crate::auth::load_accounts;
-    use crate::types::{AuthData, UsageInfo};
-
-    const CHECK_INTERVAL: Duration = Duration::from_secs(30);
-    /// Usage reported by the UI or the tray poller is reused while this fresh.
-    const USAGE_MAX_AGE: Duration = Duration::from_secs(55);
-    const STARTED_EVENT: &str = "auto-warmup-started";
-    const FINISHED_EVENT: &str = "auto-warmup-finished";
-
-    static RECENT_USAGE: LazyLock<Mutex<HashMap<String, (Instant, UsageInfo)>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-
-    static BACKOFF: LazyLock<Mutex<RetryBackoff>> =
-        LazyLock::new(|| Mutex::new(RetryBackoff::default()));
-
-    fn backoff() -> std::sync::MutexGuard<'static, RetryBackoff> {
-        BACKOFF
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn back_off(account_id: &str, account_name: &str, reason: &str) {
-        let delay = backoff().record_failure(account_id, Instant::now());
-        eprintln!(
-            "[AutoWarmup] {reason} for {account_name}; next try in {}s",
-            delay.as_secs()
-        );
-    }
-
-    #[derive(Clone, serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct StartedPayload {
-        account_id: String,
-    }
-
-    #[derive(Clone, serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct FinishedPayload {
-        account_id: String,
-        account_name: String,
-        kind: WindowKind,
-        entry: Option<LedgerEntry>,
-        error: Option<String>,
-    }
-
-    /// Remember usage fetched elsewhere so the scheduler does not repeat it.
-    pub fn observe_usage(usage: &UsageInfo) {
-        if usage.error.is_some() {
-            return;
-        }
-        if let Ok(mut recent) = RECENT_USAGE.lock() {
-            recent.insert(usage.account_id.clone(), (Instant::now(), usage.clone()));
-        }
-    }
-
-    fn recent_usage(account_id: &str) -> Option<UsageInfo> {
-        let recent = RECENT_USAGE.lock().ok()?;
-        let (seen_at, usage) = recent.get(account_id)?;
-        (seen_at.elapsed() <= USAGE_MAX_AGE).then(|| usage.clone())
-    }
-
-    pub fn spawn_scheduler<R: Runtime>(app: AppHandle<R>) {
-        std::thread::spawn(move || loop {
-            tauri::async_runtime::block_on(run_cycle(&app));
-            std::thread::sleep(CHECK_INTERVAL);
-        });
-    }
-
-    async fn run_cycle<R: Runtime>(app: &AppHandle<R>) {
-        let state = match load_state() {
-            Ok(state) => state,
-            Err(error) => {
-                eprintln!("[AutoWarmup] Failed to load state: {error}");
-                return;
-            }
-        };
-        if !state.enabled_all && state.account_ids.is_empty() {
-            return;
-        }
-        let Ok(store) = load_accounts() else {
-            return;
-        };
-
-        for account in store.accounts {
-            if matches!(account.auth_data, AuthData::ApiKey { .. })
-                || !state.is_enabled_for(&account.id)
-                || backoff().is_waiting(&account.id, Instant::now())
-            {
-                continue;
-            }
-
-            let usage = match recent_usage(&account.id) {
-                Some(usage) => usage,
-                None => match get_account_usage(&account).await {
-                    Ok(usage) => {
-                        // Feeds the tray labels and RECENT_USAGE.
-                        crate::tray::ingest_usage(app, vec![usage.clone()]);
-                        usage
-                    }
-                    Err(error) => {
-                        back_off(
-                            &account.id,
-                            &account.name,
-                            &format!("Usage check failed: {error}"),
-                        );
-                        continue;
-                    }
-                },
-            };
-            if let Some(error) = &usage.error {
-                back_off(
-                    &account.id,
-                    &account.name,
-                    &format!("Usage check failed: {error}"),
-                );
-                continue;
-            }
-
-            // Re-read toggles and history right before sending: the user may
-            // have turned auto warm-up off, or warmed manually, mid-cycle.
-            let current = match load_state() {
-                Ok(current) => current,
-                Err(error) => {
-                    eprintln!("[AutoWarmup] Failed to load state: {error}");
-                    return;
-                }
-            };
-            if !current.is_enabled_for(&account.id) {
-                continue;
-            }
-            let Some(window) = due_window(&usage, current.ledger.get(&account.id), now_ms()) else {
-                // Nothing left to retry for this account.
-                backoff().record_success(&account.id);
-                continue;
-            };
-
-            let _ = app.emit(
-                STARTED_EVENT,
-                StartedPayload {
-                    account_id: account.id.clone(),
-                },
-            );
-            let (entry, error) = match warmup_account(&account).await {
-                Ok(()) => match record_warmup(&account.id, now_ms(), Some(&window)) {
-                    Ok(entry) => (Some(entry), None),
-                    Err(error) => (None, Some(error.to_string())),
-                },
-                Err(error) => (None, Some(error.to_string())),
-            };
-            match &error {
-                None => {
-                    backoff().record_success(&account.id);
-                    println!("[AutoWarmup] Warm-up sent for {}", account.name);
-                }
-                Some(error) => back_off(
-                    &account.id,
-                    &account.name,
-                    &format!("Warm-up failed: {error}"),
-                ),
-            }
-            let _ = app.emit(
-                FINISHED_EVENT,
-                FinishedPayload {
-                    account_id: account.id.clone(),
-                    account_name: account.name.clone(),
-                    kind: window.kind,
-                    entry,
-                    error,
-                },
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -658,25 +502,44 @@ mod tests {
         assert!(manual.get("lastAutoWindowKey").is_none());
     }
 
-    #[test]
-    fn state_persists_config_and_ledger() {
-        let _home = crate::auth::test_support::TestHome::new();
-        set_config(Some(true), Some(vec!["b".into()]), None).unwrap();
-        record_warmup("a", NOW_MS, None).unwrap();
-        set_config(None, Some(vec![]), None).unwrap();
+    fn enable_all() {
+        set_policy(PolicyPatch {
+            enabled_all: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    }
 
-        let state = load_state().unwrap();
-        assert!(state.enabled_all);
-        assert!(state.account_ids.is_empty());
-        assert_eq!(state.ledger["a"].last_successful_warmup_at, Some(NOW_MS));
-        assert!(state.is_enabled_for("anything"));
+    #[test]
+    fn patches_preserve_legacy_policy_and_cannot_write_history() {
+        let _home = crate::auth::test_support::TestHome::new();
+        write_atomic(&get_config_dir().unwrap().join(STATE_FILE), br#"{"enabledAll":true,"accountIds":["b"],"ledger":{"b":{"lastSuccessfulWarmupAt":123}}}"#).unwrap();
+        let state = set_policy(PolicyPatch {
+            times: Some(vec!["9:5".into(), "04:02".into(), "09:05".into()]),
+            timed_enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(state.times, ["04:02", "09:05"]);
+        assert_eq!(state.last_success["b"], 123);
+        assert_eq!(state.account_ids, ["b"]);
+        assert!(state.enabled_all && state.timed_enabled);
+        assert!(serde_json::from_str::<PolicyPatch>(r#"{"ledger":{}}"#).is_err());
+        for invalid in ["24:00", "0:61", "-1:10", "123", "1:2:3"] {
+            assert!(set_policy(PolicyPatch {
+                times: Some(vec![invalid.into()]),
+                ..Default::default()
+            })
+            .is_err());
+        }
+        assert_eq!(load_state().unwrap().times, ["04:02", "09:05"]);
     }
 
     #[test]
     fn state_write_replaces_file_without_leaving_temp_files() {
         let _home = crate::auth::test_support::TestHome::new();
-        set_config(Some(true), None, None).unwrap();
-        record_warmup("a", NOW_MS, None).unwrap();
+        enable_all();
+        scheduler::record_success("a", NOW_MS, None, None).unwrap();
 
         let path = get_config_dir().unwrap().join(STATE_FILE);
         let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
@@ -705,49 +568,8 @@ mod tests {
         assert!(!path.exists());
         assert!(path.with_extension("json.corrupt").exists());
 
-        set_config(Some(true), None, None).unwrap();
+        enable_all();
         assert!(load_state().unwrap().enabled_all);
-    }
-
-    #[test]
-    fn config_sync_migrates_ui_ledger_and_keeps_newer_native_entries() {
-        let _home = crate::auth::test_support::TestHome::new();
-        let window = due_window(&usage(Some(300), 0.0), None, NOW_MS).unwrap();
-        record_warmup("native-newer", NOW_MS, None).unwrap();
-        record_warmup("ui-newer", NOW_MS - 5_000, None).unwrap();
-
-        let ui_ledger = HashMap::from([
-            (
-                "native-newer".to_string(),
-                LedgerEntry::after_warmup(NOW_MS - 60_000, Some(&window)),
-            ),
-            (
-                "ui-newer".to_string(),
-                LedgerEntry::after_warmup(NOW_MS, Some(&window)),
-            ),
-            (
-                "ui-only".to_string(),
-                LedgerEntry::after_warmup(NOW_MS - 1_000, Some(&window)),
-            ),
-        ]);
-        set_config(Some(true), None, Some(ui_ledger)).unwrap();
-
-        let state = load_state().unwrap();
-        assert!(state.enabled_all);
-        assert_eq!(
-            state.ledger["native-newer"],
-            LedgerEntry::after_warmup(NOW_MS, None)
-        );
-        assert_eq!(
-            state.ledger["ui-newer"],
-            LedgerEntry::after_warmup(NOW_MS, Some(&window))
-        );
-        assert_eq!(
-            state.ledger["ui-only"].last_auto_window_key.as_deref(),
-            Some(window.key().as_str())
-        );
-        // The migrated key stops a second warm-up of the same window.
-        assert!(due_window(&usage(Some(300), 0.0), state.ledger.get("ui-only"), NOW_MS).is_none());
     }
 
     #[test]
