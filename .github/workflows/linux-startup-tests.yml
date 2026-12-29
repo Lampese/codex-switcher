@@ -17,6 +17,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Test Linux desktop and CLI process detection
+        run: |
+          rustc --edition=2021 --test src-tauri/src/commands/linux_process.rs -o "$RUNNER_TEMP/linux-process-tests"
+          "$RUNNER_TEMP/linux-process-tests"
       - name: Test GTK module filtering
         run: |
           rustc --edition=2021 --test src-tauri/src/linux_gtk.rs -o "$RUNNER_TEMP/linux-gtk-tests"
