@@ -1,3 +1,4 @@
+import { shownWindows, type ShownWindow } from "./lib/trayWindows";
 import { resetCountdown } from "./lib/usageTime";
 import { formatClock } from "./lib/clockFormat";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -61,17 +62,17 @@ function formatPlan(plan: string | null): string | null {
 // Color classes for a rate-limit window based on remaining %, matching the main app.
 function remainingTone(remaining: number): { text: string; bar: string; dot: string } {
   if (remaining <= 10) {
-    return { text: "text-red-500 dark:text-red-400", bar: "bg-red-500", dot: "bg-red-500" };
+    return { text: "text-red-700 dark:text-red-300", bar: "bg-red-500", dot: "bg-red-500" };
   }
   if (remaining <= 30) {
     return {
-      text: "text-amber-500 dark:text-amber-400",
+      text: "text-amber-800 dark:text-amber-300",
       bar: "bg-amber-500",
       dot: "bg-amber-500",
     };
   }
   return {
-    text: "text-green-600 dark:text-green-400",
+    text: "text-emerald-800 dark:text-emerald-300",
     bar: "bg-emerald-500",
     dot: "bg-emerald-500",
   };
@@ -79,14 +80,14 @@ function remainingTone(remaining: number): { text: string; bar: string; dot: str
 
 function formatExactResetTime(
   resetAt: number | null | undefined,
-  isWeekly: boolean,
+  isLongWindow: boolean,
 ): string | null {
   if (!resetAt) return null;
 
   const date = new Date(resetAt * 1000);
   const diff = resetAt - Math.floor(Date.now() / 1000);
 
-  if (isWeekly && diff > 86_400) {
+  if (isLongWindow && diff > 86_400) {
     return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
   }
 
@@ -125,41 +126,6 @@ function retainUsageForAccounts<T extends { id: string }>(
       usageById[account.id] ? [[account.id, usageById[account.id]]] : []
     )
   );
-}
-
-interface ShownWindow {
-  label: string;
-  used: number;
-  resetAt: number | null;
-  isWeekly: boolean;
-}
-
-function shownWindows(usage: UsageInfo | undefined): ShownWindow[] {
-  if (!usage || usage.error) return [];
-  const windows = [
-    {
-      label: t("Session"),
-      used: usage.primary_used_percent,
-      resetAt: usage.primary_resets_at,
-      isWeekly: false,
-    },
-    {
-      label: t("Weekly"),
-      used: usage.secondary_used_percent,
-      resetAt: usage.secondary_resets_at,
-      isWeekly: true,
-    },
-    // The limits of single models come on top of these two
-    ...(usage.windows ?? [])
-      .filter((window) => !["five_hour", "seven_day"].includes(window.id))
-      .map((window) => ({
-        label: window.label,
-        used: window.used_percent,
-        resetAt: window.resets_at,
-        isWeekly: (window.window_minutes ?? 0) >= 1440,
-      })),
-  ];
-  return windows.filter((window): window is ShownWindow => window.used != null);
 }
 
 function TrayMenu() {
@@ -587,14 +553,14 @@ function TrayMenu() {
   const renderWindowBars = (windows: ShownWindow[]) => (
     <span className="mt-1.5 block space-y-1.5">
       {windows.map((w) => {
-        const remaining = Math.max(0, 100 - w.used);
+        const remaining = Math.min(100, Math.max(0, 100 - w.used));
         const tone = remainingTone(remaining);
         const reset = resetCountdown(w.resetAt);
-        const exactReset = formatExactResetTime(w.resetAt, w.isWeekly);
+        const exactReset = formatExactResetTime(w.resetAt, w.isLongWindow);
         return (
           <span key={w.label} className="block">
             <span className="flex items-center gap-1">
-              <span className="text-[11px] font-medium text-gray-700 dark:text-gray-200">
+              <span className="min-w-0 text-[11px] font-medium text-gray-700 [overflow-wrap:anywhere] dark:text-gray-200">
                 {w.label}
               </span>
               <span className={`h-1.5 w-1.5 rounded-full ${tone.dot}`} />
@@ -602,11 +568,11 @@ function TrayMenu() {
             <span className="mt-0.5 block h-1.5 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800">
               <span
                 className={`block h-full rounded-full ${tone.bar}`}
-                style={{ width: `${Math.min(remaining, 100)}%` }}
+                style={{ width: `${remaining}%` }}
               />
             </span>
-            <span className="mt-0.5 flex flex-wrap justify-between gap-x-1 text-[11px] text-gray-500 dark:text-gray-400">
-              <span className={tone.text}>{t("{0}% left", remaining.toFixed(0))}</span>
+            <span className="mt-0.5 flex flex-wrap justify-between gap-x-1 text-[11px] tabular-nums text-gray-600 dark:text-gray-300">
+              <span className={`font-medium ${tone.text}`}>{t("{0}% left", remaining.toFixed(0))}</span>
               {reset && (
                 <span className="ml-auto text-right">
                   {reset}

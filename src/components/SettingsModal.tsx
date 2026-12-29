@@ -389,7 +389,7 @@ export function SettingsModal({
                         </>
                       )}
                       <p className="text-xs text-gray-500 dark:text-gray-400">
-                        {t("Shows what is left. Automatic shows the 5-hour limit for several apps. For one app it shows both limits, or next to the icon preferably the 5-hour one. An app without a signed-in account is left out.")}
+                        {t("Automatic prioritizes the 5-hour limit. Usage Only shows both limits for a single app. If only a monthly limit is available, it appears instead. Signed-out apps are hidden.")}
                       </p>
                     </>
                   )}
