@@ -9,6 +9,7 @@ import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { canLockWebSession, lockWebSession } from "./lib/webSession";
+import { BackupDialog, type BackupAction } from "./components/BackupDialog";
 import { AccountRecovery } from "./components/AccountRecovery";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
@@ -30,6 +31,7 @@ import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, 
 import {
   exportFullBackupFile,
   importFullBackupFile,
+  pickFullBackupFile,
   isTauriRuntime,
   invokeBackend,
 } from "./lib/platform";
@@ -225,8 +227,7 @@ function App() {
     startOAuthLogin,
     completeOAuthLogin,
     cancelOAuthLogin,
-    loadMaskedAccountIds,
-    saveMaskedAccountIds,
+    saveAccountMask,
   } = useAccounts();
 
   const [onlyAppTab, setOnlyAppTab] = useState<ProviderTab | null>(null);
@@ -279,8 +280,7 @@ function App() {
   const [isOpeningCodex, setIsOpeningCodex] = useState(false);
   const [isExportingSlim, setIsExportingSlim] = useState(false);
   const [isImportingSlim, setIsImportingSlim] = useState(false);
-  const [isExportingFull, setIsExportingFull] = useState(false);
-  const [isImportingFull, setIsImportingFull] = useState(false);
+  const [backupAction, setBackupAction] = useState<BackupAction | null>(null);
   const [isWarmingAll, setIsWarmingAll] = useState(false);
   const [warmingUpId, setWarmingUpId] = useState<string | null>(null);
   const [refreshSuccess, setRefreshSuccess] = useState(false);
@@ -306,7 +306,6 @@ function App() {
     readTimedWarmupTimes()
   );
   const [timedWarmupRunning, setTimedWarmupRunning] = useState(false);
-  const [maskedAccounts, setMaskedAccounts] = useState<Set<string>>(new Set());
   const listedCount = (activeExternalProvider ? providerState.accounts : accounts).length;
   const isAccountSearchEnabled = !isAntigravity && listedCount >= ACCOUNT_SEARCH_THRESHOLD;
   const [listStates, setListStates] = useState<Record<ProviderTab, ListState>>({
@@ -498,30 +497,15 @@ function App() {
     void getTauriWindow()?.toggleMaximize();
   }, []);
 
-  const toggleMask = (accountId: string) => {
-    setMaskedAccounts((prev) => {
-      const next = new Set(prev);
-      if (next.has(accountId)) {
-        next.delete(accountId);
-      } else {
-        next.add(accountId);
-      }
-      void saveMaskedAccountIds(Array.from(next));
-      return next;
+  const allMasked = accounts.length > 0 && accounts.every(account => account.is_masked);
+
+  const changeMask = (ids: string[], masked: boolean) => {
+    void saveAccountMask(ids, masked).catch(() => {
+      showWarmupToast("Could not save account visibility.", true);
     });
   };
 
-  const allMasked =
-    accounts.length > 0 && accounts.every((account) => maskedAccounts.has(account.id));
-
-  const toggleMaskAll = () => {
-    setMaskedAccounts((prev) => {
-      const shouldMaskAll = !accounts.every((account) => prev.has(account.id));
-      const next = shouldMaskAll ? new Set(accounts.map((account) => account.id)) : new Set<string>();
-      void saveMaskedAccountIds(Array.from(next));
-      return next;
-    });
-  };
+  const toggleMaskAll = () => changeMask(accounts.map(account => account.id), !allMasked);
 
   const checkProcesses = useCallback(async () => {
     try {
@@ -552,15 +536,6 @@ function App() {
     const interval = setInterval(checkProcesses, 5000);
     return () => clearInterval(interval);
   }, [checkProcesses]);
-
-  // Load masked accounts from storage on mount
-  useEffect(() => {
-    loadMaskedAccountIds().then((ids) => {
-      if (ids.length > 0) {
-        setMaskedAccounts(new Set(ids));
-      }
-    });
-  }, [loadMaskedAccountIds]);
 
   useEffect(() => {
     if (!isActionsMenuOpen) return;
@@ -1502,7 +1477,6 @@ function App() {
       setIsImportingSlim(true);
       setConfigModalError(null);
       const summary = await importAccountsSlimText(configPayload);
-      setMaskedAccounts(new Set());
       setIsConfigModalOpen(false);
       showWarmupToast(
         `Imported ${summary.imported_count}, skipped ${summary.skipped_count} (total ${summary.total_in_payload})`
@@ -1517,38 +1491,27 @@ function App() {
     }
   };
 
-  const handleExportFullFile = async () => {
+  const selectBackup = async () => {
     try {
-      setIsExportingFull(true);
-      const exported = await exportFullBackupFile();
-      if (!exported) return;
-      showWarmupToast("Full encrypted file exported.");
-    } catch (err) {
-      console.error("Failed to export full encrypted file:", err);
-      showWarmupToast("Full export failed", true);
-    } finally {
-      setIsExportingFull(false);
+      const source = await pickFullBackupFile();
+      if (source) setBackupAction({ mode: "import", source });
+    } catch {
+      showWarmupToast("Could not open the backup file.", true);
     }
   };
 
-  const handleImportFullFile = async () => {
-    try {
-      setIsImportingFull(true);
-      const summary = await importFullBackupFile();
-      if (!summary) return;
-      const accountList = await loadAccounts();
-      await refreshUsage(accountList);
-      const maskedIds = await loadMaskedAccountIds();
-      setMaskedAccounts(new Set(maskedIds));
-      showWarmupToast(
-        `Imported ${summary.imported_count}, skipped ${summary.skipped_count} (total ${summary.total_in_payload})`
-      );
-    } catch (err) {
-      console.error("Failed to import full encrypted file:", err);
-      showWarmupToast("Full import failed", true);
-    } finally {
-      setIsImportingFull(false);
+  const handleFullBackup = async (passphrase: string) => {
+    if (!backupAction) return;
+    if (backupAction.mode === "export") {
+      if (await exportFullBackupFile(passphrase)) showWarmupToast("Full encrypted file exported.");
+      return;
     }
+    const summary = await importFullBackupFile(backupAction.source, passphrase);
+    const accountList = await loadAccounts();
+    void refreshUsage(accountList);
+    showWarmupToast(
+      `Imported ${summary.imported_count}, skipped ${summary.skipped_count} (total ${summary.total_in_payload})`
+    );
   };
 
   const handleOpenCodexApp = async () => {
@@ -1679,7 +1642,7 @@ function App() {
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
       <WindowResizeBorders isMaximized={isWindowMaximized} />
-      <header className="sticky top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+      <header className="sticky [@media(max-height:30rem)]:relative top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
         <div className={isTauriRuntime() ? "flex h-9 items-center bg-white px-3 dark:bg-gray-900" : "hidden"}>
           <div
             onMouseDown={handleTitlebarDrag}
@@ -2004,22 +1967,20 @@ function App() {
                         <button
                           onClick={() => {
                             setIsActionsMenuOpen(false);
-                            void handleExportFullFile();
+                            setBackupAction({ mode: "export" });
                           }}
-                          disabled={isExportingFull}
                           className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
                         >
-                          {isExportingFull ? "Exporting..." : "Export Full Encrypted File"}
+                          Export Full Encrypted File
                         </button>
                         <button
                           onClick={() => {
                             setIsActionsMenuOpen(false);
-                            void handleImportFullFile();
+                            void selectBackup();
                           }}
-                          disabled={isImportingFull}
                           className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
                         >
-                          {isImportingFull ? "Importing..." : "Import Full Encrypted File"}
+                          Import Full Encrypted File
                         </button>
                       </>
                     )}
@@ -2123,7 +2084,6 @@ function App() {
           error={error}
           renderError={(message) => (
             <AccountRecovery error={message} onReload={async (restored) => {
-              setMaskedAccounts(new Set(await loadMaskedAccountIds()));
               await loadAccounts();
               if (restored) showWarmupToast("Account list restored. The original file was preserved.");
             }} />
@@ -2149,8 +2109,8 @@ function App() {
                 warmingUpId === account.id ||
                 autoWarmupRunningIds.has(account.id)
               }
-              masked={maskedAccounts.has(account.id)}
-              onToggleMask={() => toggleMask(account.id)}
+              masked={account.is_masked}
+              onToggleMask={() => changeMask([account.id], !account.is_masked)}
               autoWarmupEnabled={autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id)}
               autoWarmupManagedByAll={autoWarmupAllEnabled}
               autoWarmupLabel={getAutoWarmupLabel(
@@ -2309,7 +2269,7 @@ function App() {
         key={reloginAccount?.id ?? (isAddModalOpen ? "add-open" : "closed")}
         isOpen={isAddModalOpen || reloginAccount !== null}
         reloginAccount={accounts.find((account) => account.id === reloginAccount?.id) ?? reloginAccount}
-        masked={reloginAccount !== null && maskedAccounts.has(reloginAccount.id)}
+        masked={accounts.find(account => account.id === reloginAccount?.id)?.is_masked ?? reloginAccount?.is_masked}
         onClose={() => { setIsAddModalOpen(false); setReloginAccount(null); }}
         onImportFile={importFromFile}
         onStartOAuth={startOAuthLogin}
@@ -2318,6 +2278,10 @@ function App() {
       />
 
       {/* Import/Export Config Modal */}
+      {backupAction && (
+        <BackupDialog action={backupAction} onSubmit={handleFullBackup} onClose={() => setBackupAction(null)} />
+      )}
+
       {isConfigModalOpen && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
           <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-2xl mx-4 shadow-xl">

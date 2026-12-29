@@ -402,6 +402,9 @@ pub struct AccountInfo {
     pub subscription_expires_at: Option<DateTime<Utc>>,
     pub auth_mode: AuthMode,
     pub is_active: bool,
+    /// Included on list snapshots, alongside the account it describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_masked: Option<bool>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -418,6 +421,7 @@ impl AccountInfo {
             subscription_expires_at: None,
             auth_mode: account.auth_mode,
             is_active: active_id == Some(&account.id),
+            is_masked: None,
             created_at: account.created_at,
             last_used_at: account.last_used_at,
         }

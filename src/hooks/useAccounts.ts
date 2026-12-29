@@ -389,34 +389,6 @@ export function useAccounts() {
     [loadAccounts, refreshUsage]
   );
 
-  const exportAccountsFullEncryptedFile = useCallback(
-    async (path: string) => {
-      try {
-        await invokeBackend("export_accounts_full_encrypted_file", { path });
-      } catch (err) {
-        throw err;
-      }
-    },
-    []
-  );
-
-  const importAccountsFullEncryptedFile = useCallback(
-    async (path: string) => {
-      try {
-        const summary = await invokeBackend<ImportAccountsSummary>(
-          "import_accounts_full_encrypted_file",
-          { path }
-        );
-        const accountList = await loadAccounts();
-        await refreshUsage(accountList);
-        return summary;
-      } catch (err) {
-        throw err;
-      }
-    },
-    [loadAccounts, refreshUsage]
-  );
-
   const cancelOAuthLogin = useCallback(async () => {
     const cancel = oauthOrderRef.current
       .then(() => invokeBackend("cancel_login"))
@@ -425,22 +397,10 @@ export function useAccounts() {
     await cancel;
   }, []);
 
-  const loadMaskedAccountIds = useCallback(async () => {
-    try {
-      return await invokeBackend<string[]>("get_masked_account_ids");
-    } catch (err) {
-      console.error("Failed to load masked account IDs:", err);
-      return [];
-    }
-  }, []);
-
-  const saveMaskedAccountIds = useCallback(async (ids: string[]) => {
-    try {
-      await invokeBackend("set_masked_account_ids", { ids });
-    } catch (err) {
-      console.error("Failed to save masked account IDs:", err);
-    }
-  }, []);
+  const saveAccountMask = useCallback(async (ids: string[], masked: boolean) => {
+    await invokeBackend("set_masked_account_ids", { ids, masked });
+    await loadAccounts(true);
+  }, [loadAccounts]);
 
   useEffect(() => {
     loadAccounts().then((accountList) => {
@@ -496,12 +456,9 @@ export function useAccounts() {
     importFromFile,
     exportAccountsSlimText,
     importAccountsSlimText,
-    exportAccountsFullEncryptedFile,
-    importAccountsFullEncryptedFile,
     startOAuthLogin,
     completeOAuthLogin,
     cancelOAuthLogin,
-    loadMaskedAccountIds,
-    saveMaskedAccountIds,
+    saveAccountMask,
   };
 }

@@ -70,7 +70,7 @@ export async function pickCredentialFile(): Promise<FileSource | null> {
   return pickBrowserFile("*");
 }
 
-export async function exportFullBackupFile(): Promise<boolean> {
+export async function exportFullBackupFile(passphrase: string): Promise<boolean> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
@@ -80,11 +80,11 @@ export async function exportFullBackupFile(): Promise<boolean> {
     });
 
     if (!selected) return false;
-    await invokeBackend("export_accounts_full_encrypted_file", { path: selected });
+    await invokeBackend("export_accounts_full_encrypted_file", { path: selected, passphrase });
     return true;
   }
 
-  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes");
+  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes", { passphrase });
   downloadBase64File(
     contentsBase64,
     "codex-switcher-full.cswf",
@@ -93,7 +93,7 @@ export async function exportFullBackupFile(): Promise<boolean> {
   return true;
 }
 
-export async function importFullBackupFile(): Promise<ImportAccountsSummary | null> {
+export async function pickFullBackupFile(): Promise<FileSource | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
@@ -102,25 +102,24 @@ export async function importFullBackupFile(): Promise<ImportAccountsSummary | nu
       filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
     });
 
-    if (!selected || Array.isArray(selected)) return null;
-    return invokeBackend<ImportAccountsSummary>("import_accounts_full_encrypted_file", {
-      path: selected,
-    });
+    return Array.isArray(selected) ? null : selected;
   }
+  return pickBrowserFile(".cswf,application/octet-stream");
+}
 
-  const selected = await pickBrowserFile(".cswf,application/octet-stream");
-  if (!selected) return null;
-
-  return uploadWebBackup(selected);
+export function importFullBackupFile(source: FileSource, passphrase: string): Promise<ImportAccountsSummary> {
+  return typeof source === "string"
+    ? invokeBackend("import_accounts_full_encrypted_file", { path: source, passphrase })
+    : uploadWebBackup(source, passphrase);
 }
 
 // Each 1 MiB slice stays below the 2 MiB request cap after Base64 and JSON encoding.
-export async function uploadWebBackup(file: Blob): Promise<ImportAccountsSummary> {
+export async function uploadWebBackup(file: Blob, passphrase?: string): Promise<ImportAccountsSummary> {
   const chunkSize = 1024 * 1024;
   const command = "import_accounts_full_encrypted_bytes";
   if (file.size > 8 * chunkSize) throw new Error("Encrypted file exceeds 8 MiB");
   if (file.size <= chunkSize) {
-    return invokeBackend(command, { contentsBase64: await fileToBase64(file) });
+    return invokeBackend(command, { contentsBase64: await fileToBase64(file), passphrase });
   }
 
   let uploadId: string | undefined;
@@ -129,7 +128,7 @@ export async function uploadWebBackup(file: Blob): Promise<ImportAccountsSummary
       contentsBase64: await fileToBase64(file.slice(offset, offset + chunkSize)),
       chunk: { uploadId, offset, total: file.size },
     };
-    if (offset + chunkSize >= file.size) return invokeBackend(command, args);
+    if (offset + chunkSize >= file.size) return invokeBackend(command, { ...args, passphrase });
     const pending = await invokeBackend<{ uploadId: string }>(command, args);
     if (!pending.uploadId) throw new Error("Backup upload interrupted");
     uploadId = pending.uploadId;

@@ -67,6 +67,7 @@ struct ImportSlimArgs {
 #[derive(Debug, Deserialize)]
 struct MaskedIdsArgs {
     ids: Vec<String>,
+    masked: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -259,19 +260,25 @@ async fn invoke_web_command(
             to_json(import_accounts_slim_text(args.payload).await?)
         }
         "export_accounts_full_encrypted_bytes" => {
-            let encoded = STANDARD.encode(export_accounts_full_encrypted_bytes().await?);
+            #[derive(Deserialize)]
+            struct ExportArgs {
+                passphrase: String,
+            }
+            let args: ExportArgs = parse_args(payload)?;
+            let encoded =
+                STANDARD.encode(export_accounts_full_encrypted_bytes(args.passphrase).await?);
             to_json(encoded)
         }
         "import_accounts_full_encrypted_bytes" => match upload.receive(parse_args(payload)?)? {
             upload::Received::Pending(id) => Ok(json!({ "uploadId": id })),
-            upload::Received::Complete(bytes) => {
-                to_json(import_accounts_full_encrypted_bytes(bytes).await?)
+            upload::Received::Complete(bytes, passphrase) => {
+                to_json(import_accounts_full_encrypted_bytes(bytes, passphrase).await?)
             }
         },
         "get_masked_account_ids" => to_json(get_masked_account_ids().await?),
         "set_masked_account_ids" => {
             let args: MaskedIdsArgs = parse_args(payload)?;
-            to_json(set_masked_account_ids(args.ids).await?)
+            to_json(set_masked_account_ids(args.ids, args.masked).await?)
         }
         "check_codex_processes" => to_json(check_codex_processes().await?),
         "kill_codex_processes" => {

@@ -149,6 +149,19 @@ check access. `GET /api/health` remains public and returns only a liveness
 check. Requests are limited to 2 MiB. The browser splits encrypted backups
 up to 8 MiB into smaller requests, with one active upload at a time.
 
+### Portable encrypted backups
+
+Use **Account → Export Full Encrypted File** to create a v2 backup. Choose
+a unique passphrase, confirm it and store it separately. You need the same
+passphrase, including any leading or trailing spaces, to import the file on
+another device. Switcher does not save the passphrase. On the Web, the server
+performs encryption and decryption, so use an encrypted connection.
+
+**Import Full Encrypted File** also accepts older v1 files with the passphrase
+left blank. Re-export legacy backups as v2. Import skips duplicate names
+and IDs and keeps the current login. A wrong passphrase or damaged file
+leaves the account list untouched.
+
 ## Recovering the Codex account list
 
 The desktop app and `codex-web` coordinate writes when they share the same

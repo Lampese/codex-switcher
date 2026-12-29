@@ -223,7 +223,9 @@ async fn backup_chunks_require_an_ordered_complete_upload_before_import() {
 
     let _home = TestHome::new();
     let account = add_account(StoredAccount::new_api_key("test".into(), "fixture".into())).unwrap();
-    let file = export_accounts_full_encrypted_bytes().await.unwrap();
+    let file = export_accounts_full_encrypted_bytes("two words".into())
+        .await
+        .unwrap();
     remove_account(&account.id).unwrap();
     let (base, server) = test_server(Some("test-token")).await;
     let http = client();
@@ -252,7 +254,7 @@ async fn backup_chunks_require_an_ordered_complete_upload_before_import() {
         .unwrap();
     let last = |id: &Value, offset| {
         json!({
-            "contentsBase64": STANDARD.encode(&file[32..]),
+            "contentsBase64": STANDARD.encode(&file[32..]), "passphrase": "two words",
             "chunk": {"offset": offset, "total": file.len(), "uploadId": id}
         })
     };
