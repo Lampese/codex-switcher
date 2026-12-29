@@ -91,6 +91,12 @@ pub fn import_from_auth_json_contents(
     } else if let Some(tokens) = auth.tokens {
         let claims = parse_chatgpt_id_token_claims(&tokens.id_token);
 
+        if let (Some(claim), Some(stored)) = (&claims.account_id, &tokens.account_id) {
+            anyhow::ensure!(
+                claim == stored,
+                "Workspace in auth.json does not match the login"
+            );
+        }
         Ok(StoredAccount::new_chatgpt(
             account_name,
             claims.email,

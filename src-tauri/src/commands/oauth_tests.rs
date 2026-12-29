@@ -61,7 +61,9 @@ async fn adding_oauth_account_preserves_active_account_and_live_auth() {
         account: account("B"),
     }));
 
-    let added = complete_login().await.unwrap();
+    let crate::commands::AccountAddition::Saved(added) = complete_login().await.unwrap() else {
+        panic!("expected a saved account")
+    };
     let store = load_accounts().unwrap();
     assert_eq!(store.active_account_id.as_deref(), Some(active.id.as_str()));
     assert_eq!(fs::read(auth_path).unwrap(), auth_before);
@@ -83,7 +85,9 @@ async fn adding_first_oauth_account_does_not_activate_or_create_auth() {
         account: account("first"),
     }));
 
-    let added = complete_login().await.unwrap();
+    let crate::commands::AccountAddition::Saved(added) = complete_login().await.unwrap() else {
+        panic!("expected a saved account")
+    };
     let store = load_accounts().unwrap();
     assert!(store.active_account_id.is_none());
     assert!(!get_codex_auth_file().unwrap().exists());
@@ -109,7 +113,9 @@ async fn adding_oauth_account_preserves_no_active_account_and_external_auth() {
         account: account("new"),
     }));
 
-    let added = complete_login().await.unwrap();
+    let crate::commands::AccountAddition::Saved(added) = complete_login().await.unwrap() else {
+        panic!("expected a saved account")
+    };
     let store = load_accounts().unwrap();
     assert!(store.active_account_id.is_none());
     assert_eq!(fs::read(auth_path).unwrap(), auth_before);
@@ -183,7 +189,9 @@ async fn relogin_updates_in_place_without_touching_other_accounts_or_live_auth()
         *refresh_token = "renewed-test-refresh".into();
     }
     relogin_result(&old, fresh.clone());
-    let info = complete_login().await.unwrap();
+    let crate::commands::AccountAddition::Saved(info) = complete_login().await.unwrap() else {
+        panic!("expected a renewed account")
+    };
     let store = load_accounts().unwrap();
     assert_eq!(info.id, old.id);
     assert_eq!(store.accounts.len(), 2);
@@ -485,4 +493,88 @@ async fn web_cancel_skips_the_queue_but_saving_a_login_waits_for_it() {
     assert_eq!(response.status().as_u16(), 400);
     assert!(response.text().await.unwrap().contains("cancelled"));
     serving.abort();
+}
+
+#[tokio::test]
+async fn replacement_is_explicit_one_shot_and_preserves_active_and_masking() {
+    use crate::commands::replacement::{
+        add_or_confirm, finish_account_replacement, AccountAddition,
+    };
+    let _lock = OAUTH_TEST_LOCK.lock().await;
+    let _home = TestHome::new();
+    let active = account("active");
+    let mut old = account("duplicate");
+    old.email = Some("old@example.test".into());
+    let initial = AccountsStore {
+        accounts: vec![active.clone(), old.clone()],
+        active_account_id: Some(active.id.clone()),
+        masked_account_ids: vec![old.id.clone()],
+        ..AccountsStore::default()
+    };
+    save_accounts(&initial).unwrap();
+    switch_to_account(&active).unwrap();
+    let auth_before = fs::read(get_codex_auth_file().unwrap()).unwrap();
+    let mut incoming = account("duplicate");
+    assert!(add_or_confirm(incoming.clone(), false).is_err());
+    incoming.email = old.email.clone();
+    if let AuthData::ChatGPT { refresh_token, .. } = &mut incoming.auth_data {
+        *refresh_token = "renewed-secret".into();
+    }
+    assert!(matches!(
+        add_or_confirm(incoming.clone(), true),
+        Ok(AccountAddition::Skipped { skipped: true })
+    ));
+    let request = || {
+        let result = add_or_confirm(incoming.clone(), false).unwrap();
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 2);
+        assert_eq!(json["account_id"], old.id);
+        json["confirmation_id"].as_str().unwrap().to_owned()
+    };
+    let cancelled = request();
+    assert!(finish_account_replacement(cancelled.clone(), false)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(finish_account_replacement(cancelled, true).await.is_err());
+    assert_eq!(load_accounts().unwrap(), initial);
+
+    let stale = request();
+    let mut changed = initial.clone();
+    if let AuthData::ChatGPT { refresh_token, .. } = &mut changed.accounts[1].auth_data {
+        *refresh_token = "already-rotated".into();
+    }
+    save_accounts(&changed).unwrap();
+    assert!(finish_account_replacement(stale, true).await.is_err());
+    assert_eq!(load_accounts().unwrap(), changed);
+
+    let id = request();
+    let saved = finish_account_replacement(id.clone(), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.id, old.id);
+    assert!(finish_account_replacement(id, true).await.is_err());
+    changed.accounts[1].auth_data = incoming.auth_data;
+    assert_eq!(load_accounts().unwrap(), changed);
+    assert_eq!(
+        fs::read(get_codex_auth_file().unwrap()).unwrap(),
+        auth_before
+    );
+}
+
+#[test]
+fn conflicting_workspace_in_import_is_not_a_match() {
+    use base64::Engine;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"sub":"u","https://api.openai.com/auth":{"chatgpt_account_id":"w1"}}"#);
+    let contents = serde_json::json!({"tokens":{
+        "id_token":format!("e30.{token}.fixture"), "access_token":"a", "refresh_token":"r", "account_id":"w2"
+    }});
+    assert!(
+        crate::auth::import_from_auth_json_contents(&contents.to_string(), "name".into())
+            .unwrap_err()
+            .to_string()
+            .contains("Workspace")
+    );
 }

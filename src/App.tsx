@@ -223,7 +223,8 @@ function App() {
     switchAccount,
     deleteAccount,
     renameAccount,
-    importFromFile,
+    importFromFiles,
+    finishReplacement,
     exportAccountsSlimText,
     importAccountsSlimText,
     startOAuthLogin,
@@ -2298,7 +2299,9 @@ function App() {
         reloginAccount={accounts.find((account) => account.id === reloginAccount?.id) ?? reloginAccount}
         masked={accounts.find(account => account.id === reloginAccount?.id)?.is_masked ?? reloginAccount?.is_masked}
         onClose={() => { setIsAddModalOpen(false); setReloginAccount(null); }}
-        onImportFile={importFromFile}
+        savedAccounts={accounts}
+        onImportFiles={importFromFiles}
+        onFinishReplacement={finishReplacement}
         onStartOAuth={startOAuthLogin}
         onCompleteOAuth={completeOAuthLogin}
         onCancelOAuth={cancelOAuthLogin}

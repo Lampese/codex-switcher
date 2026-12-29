@@ -163,6 +163,18 @@ forward both ports over SSH with `-L 1455:127.0.0.1:1455 -L 1457:127.0.0.1:1457`
 Keep the port numbers unchanged. The dashboard has its own separate bind
 address and token. Finish the login within five minutes or request a new link.
 
+### Import one or more Codex accounts
+
+Choose **Account → Add Account → Import File → Browse** on the desktop or
+the Web. Select one or more Codex `auth.json` files. With a single file you
+can supply a name. If that name is taken, Switcher offers **Replace login**
+only when both the ChatGPT user and workspace match. Confirmation expires
+after five minutes. The existing ID, name and visibility settings stay intact.
+
+A batch uses the names derived from the files. It skips duplicate names,
+continues past invalid files and reports which files failed. Importing a
+batch leaves the current Codex login unchanged.
+
 ### Portable encrypted backups
 
 Use **Account → Export Full Encrypted File** to create a v2 backup. Choose

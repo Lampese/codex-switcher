@@ -110,6 +110,7 @@ pub fn run() {
             // OAuth
             start_login,
             complete_login,
+            commands::finish_account_replacement,
             cancel_login,
             // Usage
             get_usage,
