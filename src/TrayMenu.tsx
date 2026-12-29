@@ -136,9 +136,7 @@ function TrayMenu() {
   const [statsById, setStatsById] = useState<Record<string, AccountUsageStats>>({});
   const [refreshing, setRefreshing] = useState(false);
   const { state: warmup, reload: reloadWarmup, save: saveWarmup, saving: savingWarmup, error: warmupError } = useWarmupPolicy();
-  useEffect(() => {
-    if (warmupError) setError(warmupError);
-  }, [warmupError]);
+  const visibleError = error ?? (activeTab === "codex" ? warmupError : null);
   const [dockDisplayMode, setDockDisplayMode] = useState<DockDisplayMode | null>(null);
 
   const activeTabRef = useRef(activeTab);
@@ -715,7 +713,9 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Auto: {0}", auto.isOn ? t("on") : t("off"))}
+            {activeTab === "codex" && !auto.isOn && warmup?.accountIds.length
+              ? t("Auto: custom")
+              : t("Auto: {0}", auto.isOn ? t("on") : t("off"))}
           </button>
         )}
         <button
@@ -809,9 +809,9 @@ function TrayMenu() {
         )}
       </div>
 
-      {error && (
-        <div className="border-t border-gray-100 px-3 py-2 text-xs text-red-600 dark:border-gray-800 dark:text-red-400">
-          {error}
+      {visibleError && (
+        <div role="alert" className="border-t border-gray-100 px-3 py-2 text-xs text-red-600 dark:border-gray-800 dark:text-red-400">
+          {visibleError}
         </div>
       )}
 

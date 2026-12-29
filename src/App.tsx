@@ -983,9 +983,8 @@ function App() {
 
   const headerAutoWarmupLabel = (() => {
     if (autoWarmupRunningIds.size > 0) return t("Auto warming...");
-    return autoWarmupAllEnabled || autoWarmupAccountIds.size > 0
-      ? t("Auto: on")
-      : t("Auto: off");
+    if (autoWarmupAllEnabled) return t("Auto: on");
+    return autoWarmupAccountIds.size > 0 ? t("Auto: custom") : t("Auto: off");
   })();
 
   // These events only report progress. The host has already saved the result.
@@ -1528,9 +1527,12 @@ function App() {
                   timerRunning={timedRunningIds.size > 0}
                   timerTimes={warmupPolicy.state?.times ?? []}
                   hostSchedule={warmupPolicy.state}
+                  timerError={warmupPolicy.timerError}
                   timerDisabled={!warmupPolicy.state || warmupPolicy.saving}
-                  onTimerEnabledChange={enabled => void warmupPolicy.save({ timedEnabled: enabled })}
-                  onTimerTimesChange={times => void warmupPolicy.save({ times })}
+                  onTimerEnabledChange={enabled => void warmupPolicy.save({
+                    timedEnabled: enabled, expectedTimes: enabled ? warmupPolicy.state?.times : undefined,
+                  })}
+                  onTimerTimesChange={times => warmupPolicy.save({ times, expectedTimes: warmupPolicy.state?.times })}
                 />
               )}
               {!isAntigravity && <div className="min-[480px]:relative" ref={actionsMenuRef}>
