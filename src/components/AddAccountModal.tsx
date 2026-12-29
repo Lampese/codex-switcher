@@ -227,8 +227,8 @@ export function AddAccountModal({
                   </div>
                   {!tauriRuntime && (
                     <p className="text-xs text-amber-600">
-                      OAuth login must finish on the same host machine because the callback
-                      redirects to `localhost`.
+                      Finish within five minutes. If you use Docker or a remote host,
+                      forward the callback port (1455 or 1457) to this browser’s machine.
                     </p>
                   )}
                 </div>
