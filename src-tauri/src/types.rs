@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// The main storage structure for all accounts
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountsStore {
     /// Schema version for future migrations
     pub version: u32,
@@ -82,7 +82,7 @@ fn default_close_behavior_prompt_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub tray_display_mode: TrayDisplayMode,
@@ -115,7 +115,7 @@ impl Default for AccountsStore {
 }
 
 /// A stored account with all its metadata and credentials
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredAccount {
     /// Unique identifier (UUID)
     pub id: String,
@@ -288,7 +288,7 @@ pub enum AuthMode {
 }
 
 /// Authentication data (credentials)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthData {
     /// API key authentication
@@ -361,7 +361,7 @@ pub fn parse_chatgpt_id_token_claims(id_token: &str) -> ChatGptIdTokenClaims {
 // ============================================================================
 
 /// The official Codex auth.json format
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthDotJson {
     /// OpenAI API key (for API key auth mode)
     #[serde(rename = "OPENAI_API_KEY", skip_serializing_if = "Option::is_none")]
@@ -375,7 +375,7 @@ pub struct AuthDotJson {
 }
 
 /// Token data stored in auth.json
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenData {
     /// JWT ID token
     pub id_token: String,

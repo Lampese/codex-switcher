@@ -87,3 +87,10 @@ jobs:
 
       - name: Compile platform-specific Rust
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Check Windows file replacement and shared account locks
+        if: runner.os == 'Windows'
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --
+          auth::persistence::tests auth::recovery::tests desktop_and_web_share_transactions
+          failed_backup_cannot_partially_switch an_external_login_during_refresh

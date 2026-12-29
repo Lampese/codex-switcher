@@ -22,6 +22,7 @@ interface AccountListProps<T extends ListedAccount> {
   activeAccount: T | undefined;
   loading: boolean;
   error: string | null;
+  renderError?: (message: string) => ReactNode;
   /** Provider named in the texts, left out for Codex. */
   label?: string;
   emptyHint: string;
@@ -147,6 +148,7 @@ export function AccountList<T extends ListedAccount>({
   activeAccount,
   loading,
   error,
+  renderError,
   label,
   emptyHint,
   onAdd,
@@ -180,10 +182,11 @@ export function AccountList<T extends ListedAccount>({
   }
 
   if (error) {
+    if (renderError) return <>{renderError(error)}</>;
     return (
       <div className="text-center py-20">
         <div className="text-red-600 dark:text-red-300 mb-2">Failed to load {accountsLabel}</div>
-        <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
+        <p className="text-sm text-gray-500 dark:text-gray-400 break-words">{error}</p>
       </div>
     );
   }

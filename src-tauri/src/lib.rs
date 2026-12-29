@@ -83,6 +83,8 @@ pub fn run() {
             commands::reopen_closed_codex_desktop,
             // Account management
             list_accounts,
+            commands::preview_account_recovery,
+            commands::restore_account_list,
             get_active_account_info,
             add_account_from_file,
             switch_account,

@@ -8,6 +8,7 @@ import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
+import { AccountRecovery } from "./components/AccountRecovery";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { readsQuotaAlone } from "./lib/antigravity";
@@ -2110,6 +2111,13 @@ function App() {
           activeAccount={accounts.find((account) => account.is_active)}
           loading={loading}
           error={error}
+          renderError={(message) => (
+            <AccountRecovery error={message} onReload={async (restored) => {
+              setMaskedAccounts(new Set(await loadMaskedAccountIds()));
+              await loadAccounts();
+              if (restored) showWarmupToast("Account list restored. The original file was preserved.");
+            }} />
+          )}
           emptyHint="Add your first Codex account to get started"
           onAdd={() => setIsAddModalOpen(true)}
           hasExpiry

@@ -113,6 +113,25 @@ Optional environment variables:
 
 The browser dashboard serves the same UI and backend actions through `/api/invoke/*`, which makes it usable over LAN, Tailscale, or a remote host tunnel when you expose the chosen port safely.
 
+## Recovering the Codex account list
+
+The desktop app and `codex-web` coordinate writes when they share the same
+home directory. Before replacing a changed account list, Switcher keeps the
+previous valid copy in `~/.codex-switcher/accounts.json.bak`. The first save
+has no previous version to keep.
+
+If Switcher cannot parse `accounts.json`, choose **Recover accounts** to
+review the source and number of accounts, then **Confirm restore**. Without
+a backup, Switcher can still offer a complete JSON object followed by stray
+bytes from an older write. It cannot reconstruct a truncated account. If
+neither source is usable, keep the original, close both Switcher clients,
+and restore a known good copy on the machine running Switcher.
+
+Recovery saves the damaged file as `accounts.json.corrupt-<id>` and leaves
+the current Codex login alone. You may need to sign in again. These local
+copies contain credentials and may include recently removed accounts. Keep
+them private and never attach them to an issue.
+
 ## Usage and Reset Credits
 
 Codex Switcher shows two kinds of account usage information:

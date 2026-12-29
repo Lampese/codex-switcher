@@ -98,7 +98,7 @@ pub fn run_lan_server(host: &str, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Commands run one at a time, because their account-file updates rely on it.
+/// Keep Web command ordering independent of the shared storage locks.
 /// Only cancelling a login and waiting for its browser step skip the queue.
 pub(crate) static COMMAND_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -157,6 +157,15 @@ fn handle_request(mut request: Request, runtime: &Runtime, dist_dir: &Path) -> a
 async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, String> {
     match command {
         "list_accounts" => to_json(list_accounts().await?),
+        "preview_account_recovery" => to_json(crate::commands::preview_account_recovery().await?),
+        "restore_account_list" => {
+            #[derive(Deserialize)]
+            struct RestoreArgs {
+                revision: String,
+            }
+            let args: RestoreArgs = parse_args(payload)?;
+            to_json(crate::commands::restore_account_list(args.revision).await?)
+        }
         "get_active_account_info" => to_json(get_active_account_info().await?),
         "add_account_from_file" => {
             let args: FileImportArgs = parse_args(payload)?;
