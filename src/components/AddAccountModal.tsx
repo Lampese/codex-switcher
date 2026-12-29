@@ -17,7 +17,8 @@ interface AddAccountModalProps {
   masked?: boolean;
   savedAccounts: readonly AccountInfo[];
   isOpen: boolean;
-  onClose: () => void;
+  retrySwitch?: boolean;
+  onClose: (savedId?: string) => void;
   onImportFiles: (sources: FileSource[], name: string) => Promise<Addition | ImportReport>;
   onFinishReplacement: (id: string, confirm: boolean) => Promise<void>;
   onStartOAuth: (name: string, reauthAccountId?: string) => Promise<OAuthLoginInfo>;
@@ -32,6 +33,7 @@ export function AddAccountModal({
   reloginAccount,
   masked = false,
   savedAccounts,
+  retrySwitch = false,
   onClose,
   onImportFiles,
   onFinishReplacement,
@@ -124,7 +126,7 @@ export function AddAccountModal({
     resetForm();
     if ("confirmation_id" in result) setReplacement(result);
     else if ("added" in result) setReport(result);
-    else onClose();
+    else onClose(result.id);
   };
 
   const handleReplace = async () => {
@@ -258,7 +260,7 @@ export function AddAccountModal({
       <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between pl-5 pr-3 py-3 border-b border-gray-100 dark:border-gray-800 [@media(max-height:28rem)]:py-1.5">
-          <h2 id="add-account-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? t("Re-login to account") : t("Add Account")}</h2>
+          <h2 id="add-account-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">{reloginAccount ? t("Sign in again") : t("Add Account")}</h2>
           <button
             onClick={handleClose}
             disabled={importing}
@@ -295,8 +297,12 @@ export function AddAccountModal({
         <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain p-5 [overflow-wrap:anywhere] [@media(max-height:28rem)]:py-3">
           {reloginAccount && (
             <div className="space-y-2 text-sm text-gray-600 dark:text-gray-300">
-              <p>{t("Sign in as")} {masked ? t("this card's account") : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} {t("and select the same workspace.")}</p>
-              <p>{t("Your saved account name and settings will be kept.")}</p>
+              {retrySwitch && !login && <p>{t("Your session expired. If Codex stays closed, Switcher will retry the switch once after you sign in.")}</p>}
+              <p>
+                {t("Use the same account and workspace as before.")}
+                {!masked && <bdi className="mt-1 block font-medium text-gray-900 dark:text-gray-100">{reloginAccount.email ?? reloginAccount.name}</bdi>}
+              </p>
+              {!login && <p>{t("Your saved account name and settings will be kept.")}</p>}
               {reloginAccount.is_active && <p>{t("Close Codex or switch to another account first so Codex cannot overwrite the renewed login.")}</p>}
             </div>
           )}
@@ -404,7 +410,7 @@ export function AddAccountModal({
             {login ? t("Open sign-in page") : loading
               ? t("Please wait...")
               : activeTab === "oauth"
-                ? (reloginAccount ? t("Start re-login") : t("Generate Login Link"))
+                ? t("Generate Login Link")
                 : t("Import")}
           </button>
         </div>

@@ -282,13 +282,10 @@ export function useAccounts() {
   }, []);
 
   const switchAccount = useCallback(
-    async (accountId: string, expectedActiveId?: string) => {
-      try {
-        await invokeBackend(expectedActiveId ? "switch_account_if_current" : "switch_account", { accountId, ...(expectedActiveId ? { expectedActiveId } : {}) });
-        await loadAccounts(true); // Preserve usage data
-      } catch (err) {
-        throw err;
-      }
+    async (accountId: string, expectedActiveId?: string | null) => {
+      if (expectedActiveId === undefined) await invokeBackend("switch_account", { accountId });
+      else await invokeBackend("switch_account_if_current", { accountId, expectedActiveId });
+      await loadAccounts(true);
     },
     [loadAccounts]
   );
@@ -354,9 +351,9 @@ export function useAccounts() {
     }
   }, []);
 
-  const completeOAuthLogin = useCallback(async () => {
+  const completeOAuthLogin = useCallback(async (deferRefresh = false) => {
     const result = await invokeBackend<Addition>("complete_login");
-    if ("id" in result) refreshAfterAddition();
+    if ("id" in result && !deferRefresh) refreshAfterAddition();
     return result;
   }, [refreshAfterAddition]);
 

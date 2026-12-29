@@ -412,25 +412,25 @@ export function AccountCard({
         )}
       </div>
 
-      {/* Usage */}
-      <div className="mb-3">
-        <UsageBar
-          usage={account.usage}
-          loading={isRefreshing || account.usageLoading}
-          isProvider={!account.auth_mode}
-        />
-      </div>
-
-      {account.auth_mode === "chat_g_p_t" && needsRelogin(account.usage?.error) && (
+      {/* A rejected saved login gets one explanation and a direct action. */}
+      {account.auth_mode === "chat_g_p_t" && onRelogin && needsRelogin(account.usage?.error) ? (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
-          <span>{t("Your login needs renewing.")}</span>
+          <span role="status" className="min-w-0 flex-[1_1_12rem]">{t("Your session in Switcher expired. Other apps may still be signed in.")}</span>
           <button
             onClick={onRelogin}
             disabled={switching || switchDisabled}
             className="rounded-lg border border-amber-300 px-3 py-1.5 font-medium hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900/40 disabled:opacity-50"
           >
-            {t("Re-login")}
+            {t("Sign in again")}
           </button>
+        </div>
+      ) : (
+        <div className="mb-3">
+          <UsageBar
+            usage={account.usage}
+            loading={isRefreshing || account.usageLoading}
+            isProvider={!account.auth_mode}
+          />
         </div>
       )}
 

@@ -96,7 +96,7 @@ async fn refresh_chatgpt_tokens_locked(
     };
 
     if current_refresh_token.is_empty() {
-        anyhow::bail!("Missing refresh token for account {}", current.name);
+        anyhow::bail!("{SIGN_IN_EXPIRED}Missing refresh token");
     }
 
     let refreshed = refresh_tokens_with_refresh_token(&current_refresh_token).await?;
@@ -323,6 +323,32 @@ fn parse_jwt_exp(token: &str) -> Option<i64> {
     json.get("exp").and_then(|v| v.as_i64())
 }
 
+pub(crate) const SIGN_IN_EXPIRED: &str = "Sign-in expired: ";
+
+// Only failures of the token exchange identify a rejected refresh token.
+// Never pass an upstream response body (which may contain secrets) to the UI.
+fn refresh_error(status: reqwest::StatusCode, body: &str) -> String {
+    let rejected = status == reqwest::StatusCode::UNAUTHORIZED
+        || (status == reqwest::StatusCode::BAD_REQUEST && {
+            let payload = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+            let code = payload["error"]["code"]
+                .as_str()
+                .or_else(|| payload["error"].as_str());
+            matches!(
+                code,
+                Some(
+                    "invalid_grant"
+                        | "refresh_token_expired"
+                        | "refresh_token_invalidated"
+                        | "refresh_token_reused"
+                        | "refresh_token_revoked"
+                )
+            )
+        });
+    let prefix = if rejected { SIGN_IN_EXPIRED } else { "" };
+    format!("{prefix}Token refresh failed: {status}")
+}
+
 async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<RefreshTokenResponse> {
     let client = reqwest::Client::new();
     let body = format!(
@@ -367,7 +393,7 @@ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<Refres
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        anyhow::bail!("Token refresh failed: {status} - {body}");
+        anyhow::bail!(refresh_error(status, &body));
     }
 
     response
@@ -378,6 +404,36 @@ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<Refres
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_rejections_are_explicit_and_never_include_response_bodies() {
+        use reqwest::StatusCode as Status;
+        let error = |status, body| super::refresh_error(status, body);
+        for (status, body) in [
+            (Status::UNAUTHORIZED, "sensitive"),
+            (
+                Status::BAD_REQUEST,
+                r#"{"error":"invalid_grant","hint":"sensitive"}"#,
+            ),
+            (
+                Status::BAD_REQUEST,
+                r#"{"error":{"code":"refresh_token_reused"}}"#,
+            ),
+        ] {
+            let message = error(status, body);
+            assert!(message.starts_with(super::SIGN_IN_EXPIRED));
+            assert!(!message.contains("sensitive"));
+        }
+        for status in [
+            Status::TOO_MANY_REQUESTS,
+            Status::INTERNAL_SERVER_ERROR,
+            Status::BAD_REQUEST,
+        ] {
+            let message = error(status, "sensitive invalid_grant");
+            assert!(!message.starts_with(super::SIGN_IN_EXPIRED));
+            assert!(!message.contains("sensitive"));
+        }
+    }
+
     use super::{
         chatgpt_tokens_need_refresh, chatgpt_tokens_need_refresh_at, merge_refresh_response,
         reconcile_active_account_from_auth, resolve_refreshed_id_token, RefreshTokenResponse,

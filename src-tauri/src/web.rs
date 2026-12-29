@@ -247,6 +247,22 @@ async fn invoke_web_command(
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(switch_account(args.account_id).await?)
         }
+        "switch_account_if_current" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ConditionalSwitch {
+                account_id: String,
+                expected_active_id: Option<String>,
+            }
+            let args: ConditionalSwitch = parse_args(payload)?;
+            to_json(
+                crate::commands::switch_account_if_current(
+                    args.account_id,
+                    args.expected_active_id,
+                )
+                .await?,
+            )
+        }
         "delete_account" => {
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(delete_account(args.account_id).await?)

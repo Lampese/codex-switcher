@@ -21,6 +21,7 @@ import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
 import { readCarryChats } from "./lib/claudeChats";
 import { selectTrayTab } from "./lib/trayTitle";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
+import { switchNeedsLogin } from "./lib/switchRetry";
 import { readProviderMaskedIds } from "./lib/providerMasks";
 import { describeSides, findActive, isTerminalSwitch } from "./lib/providerSides";
 import {
@@ -565,7 +566,7 @@ function TrayMenu() {
         void invokeBackend("hide_tray_window");
       } catch (err) {
         const message = formatError(err);
-        if (message.startsWith(RUNNING_GUARD_PREFIX)) {
+        if (message.startsWith(RUNNING_GUARD_PREFIX) || (!provider && switchNeedsLogin(message))) {
           const { emit } = await import("@tauri-apps/api/event");
           await emit(SWITCH_ACCOUNT_BLOCKED_EVENT, {
             provider,
