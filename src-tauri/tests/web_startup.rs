@@ -1,9 +1,7 @@
 use std::{process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    time::timeout,
-};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::{process::Command, time::timeout};
 
 fn server(home: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codex-web"));
@@ -20,6 +18,10 @@ fn server(home: &std::path::Path) -> Command {
     command
 }
 
+// The live server starts the scheduler. HOME isolates it on Unix. Windows
+// resolves the profile through Known Folders, independently of USERPROFILE.
+// Test the router in-process with TestHome there to avoid reading real schedules.
+#[cfg(unix)]
 #[tokio::test]
 async fn default_listener_is_loopback_and_startup_logs_omit_the_token() {
     let home = tempfile::tempdir().unwrap();

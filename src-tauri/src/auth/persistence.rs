@@ -25,7 +25,18 @@ fn open_lock(name: &str) -> Result<File> {
 }
 
 /// The OS releases the lock on close, including after a process exits abnormally.
-pub(super) fn lock_store(name: &str) -> Result<File> {
+pub(crate) fn try_lock_store(name: &str) -> Result<Option<File>> {
+    let file = open_lock(name)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("Failed to acquire {name}"))
+        }
+    }
+}
+
+pub(crate) fn lock_store(name: &str) -> Result<File> {
     let lock = open_lock(name)?;
     lock.lock()
         .with_context(|| format!("Failed to acquire {name}"))?;

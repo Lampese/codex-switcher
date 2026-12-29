@@ -1,8 +1,7 @@
 //! Usage query Tauri commands
 
 use crate::api::usage::{
-    fetch_chatgpt_account_metadata, get_account_usage, refresh_all_usage,
-    warmup_account as send_warmup, ChatGptAccountMetadata,
+    fetch_chatgpt_account_metadata, get_account_usage, refresh_all_usage, ChatGptAccountMetadata,
 };
 use crate::auth::{
     ensure_chatgpt_tokens_fresh, get_account, load_accounts, update_account_metadata,
@@ -37,7 +36,11 @@ pub async fn fetch_usage(account_id: &str) -> Result<UsageInfo, String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Account not found: {account_id}"))?;
 
-    get_account_usage(&account).await.map_err(|e| e.to_string())
+    let usage = get_account_usage(&account)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::auto_warmup::observe_usage(&usage);
+    Ok(usage)
 }
 
 /// Get usage info for a specific account
@@ -117,28 +120,23 @@ pub async fn warmup_account(account_id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Account not found: {account_id}"))?;
 
-    send_warmup(&account).await.map_err(|e| e.to_string())?;
-    record_manual_warmup(&account_id);
-    Ok(())
+    crate::auto_warmup::manual_warmup(&account)
+        .await
+        .map_err(|e| e.to_string())
 }
 
-/// Keep the native auto warm-up ledger aware of manual and timed warm-ups.
-fn record_manual_warmup(account_id: &str) {
-    if let Err(error) =
-        crate::auto_warmup::record_warmup(account_id, crate::auto_warmup::now_ms(), None)
-    {
-        eprintln!("[AutoWarmup] Failed to record warm-up for {account_id}: {error}");
-    }
-}
-
-/// Mirror the UI auto warm-up toggles into the native scheduler.
 #[tauri::command]
-pub fn set_auto_warmup_config(
-    enabled_all: Option<bool>,
-    account_ids: Option<Vec<String>>,
-    ledger: Option<std::collections::HashMap<String, crate::auto_warmup::LedgerEntry>>,
-) -> Result<(), String> {
-    crate::auto_warmup::set_config(enabled_all, account_ids, ledger).map_err(|e| e.to_string())
+pub fn get_warmup_state() -> Result<crate::auto_warmup::WarmupPolicy, String> {
+    crate::auto_warmup::load_state()
+        .map(|state| (&state).into())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_warmup_policy(
+    patch: crate::auto_warmup::PolicyPatch,
+) -> Result<crate::auto_warmup::WarmupPolicy, String> {
+    crate::auto_warmup::set_policy(patch).map_err(|e| e.to_string())
 }
 
 /// Send minimal warm-up requests for all accounts
@@ -151,10 +149,7 @@ pub async fn warmup_all_accounts() -> Result<WarmupSummary, String> {
     let results: Vec<(String, bool)> = stream::iter(store.accounts.into_iter())
         .map(|account| async move {
             let account_id = account.id.clone();
-            let failed = send_warmup(&account).await.is_err();
-            if !failed {
-                record_manual_warmup(&account_id);
-            }
+            let failed = crate::auto_warmup::manual_warmup(&account).await.is_err();
             (account_id, failed)
         })
         .buffer_unordered(concurrency)

@@ -37,6 +37,7 @@ interface AccountCardProps {
   warmingUp?: boolean;
   masked?: boolean;
   onToggleMask?: () => void;
+  autoWarmupSaving?: boolean;
   autoWarmupEnabled?: boolean;
   autoWarmupManagedByAll?: boolean;
   autoWarmupLabel?: string;
@@ -130,6 +131,7 @@ export function AccountCard({
   warmingUp,
   masked = false,
   onToggleMask,
+  autoWarmupSaving = false,
   autoWarmupEnabled = false,
   autoWarmupManagedByAll = false,
   autoWarmupLabel,
@@ -498,7 +500,7 @@ export function AccountCard({
           <button
             onClick={onToggleAutoWarmup}
             aria-pressed={autoWarmupEnabled}
-            disabled={autoWarmupManagedByAll}
+            disabled={autoWarmupManagedByAll || autoWarmupSaving}
             className={`px-2 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
               autoWarmupEnabled
                 ? "bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300"

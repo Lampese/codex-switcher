@@ -3,11 +3,6 @@ import type { ProviderTab } from "../types";
 /** Codex keeps its times under the plain keys. */
 export type TimedProvider = Exclude<ProviderTab, "codex">;
 
-export const AUTO_WARMUP_ALL_STORAGE_KEY = "codex-switcher-auto-warmup-all";
-export const AUTO_WARMUP_ACCOUNTS_STORAGE_KEY = "codex-switcher-auto-warmup-accounts";
-export const AUTO_WARMUP_LEDGER_STORAGE_KEY = "codex-switcher-auto-warmup-last-success";
-export const AUTO_WARMUP_ALL_CHANGED_EVENT = "auto-warmup-all-changed";
-
 export const TIMED_WARMUP_ENABLED_STORAGE_KEY = "codex-switcher-timed-warmup-enabled";
 export const TIMED_WARMUP_TIMES_STORAGE_KEY = "codex-switcher-timed-warmup-times";
 export const TIMED_WARMUP_LEDGER_STORAGE_KEY = "codex-switcher-timed-warmup-last-fire";
@@ -15,20 +10,6 @@ export const TIMED_WARMUP_LEDGER_STORAGE_KEY = "codex-switcher-timed-warmup-last
 // Codex keeps the original keys, so existing settings survive the update.
 function timedKey(key: string, provider?: TimedProvider): string {
   return provider ? `${key}-${provider}` : key;
-}
-
-export function readAutoWarmupAllEnabled(): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return window.localStorage.getItem(AUTO_WARMUP_ALL_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-}
-
-export function writeAutoWarmupAllEnabled(enabled: boolean): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(AUTO_WARMUP_ALL_STORAGE_KEY, String(enabled));
 }
 
 /** Validate, normalize, dedupe and sort a list of "HH:MM" times. */

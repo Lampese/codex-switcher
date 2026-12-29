@@ -39,7 +39,7 @@ impl Drop for TestHome {
 }
 
 /// Run the same test binary as a separate client, with the same isolated home.
-/// The parent holds all three locks while the child probes them, then commits.
+/// The parent holds the shared locks while the child probes them, then commits.
 /// This fails deterministically if the locks are only in-process mutexes.
 #[tokio::test(flavor = "current_thread")]
 async fn desktop_and_web_share_transactions() {
@@ -54,7 +54,13 @@ async fn desktop_and_web_share_transactions() {
     if let Some(root) = std::env::var_os(CHILD_HOME) {
         TEST_HOME.with(|home| *home.borrow_mut() = Some(PathBuf::from(root)));
         let dir = get_config_dir().unwrap();
-        for name in ["auth-operation.lock", "accounts.lock", "settings.lock"] {
+        for name in [
+            "auth-operation.lock",
+            "accounts.lock",
+            "settings.lock",
+            "scheduler.lock",
+            "warmup-state.lock",
+        ] {
             let lock = fs::File::options()
                 .read(true)
                 .write(true)
@@ -98,6 +104,8 @@ async fn desktop_and_web_share_transactions() {
         Some("workspace".into()),
     ))
     .unwrap();
+    let _scheduler = super::try_lock_store("scheduler.lock").unwrap().unwrap();
+    let _state = super::lock_store("warmup-state.lock").unwrap();
     let auth = acquire_auth_operation_lock().await.unwrap();
     let mut child = mutate_accounts(|store| {
         mutate_app_settings(|settings| {

@@ -216,15 +216,10 @@ async fn warmup_with_chatgpt_auth(account: &StoredAccount) -> Result<()> {
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        println!("[Warmup] ChatGPT warm-up error response: {body}");
         anyhow::bail!("ChatGPT warm-up failed with status {status}");
     }
 
-    let body = response.text().await.unwrap_or_default();
-    log_warmup_response("ChatGPT", &body, true);
-
-    Ok(())
+    confirm_warmup(&response.text().await?)
 }
 
 async fn warmup_with_api_key(api_key: &str) -> Result<()> {
@@ -232,6 +227,7 @@ async fn warmup_with_api_key(api_key: &str) -> Result<()> {
     let payload = build_warmup_payload(false, true);
     let response = client
         .post(format!("{OPENAI_API}/responses"))
+        .timeout(std::time::Duration::from_secs(40))
         .header(USER_AGENT, BROWSER_USER_AGENT)
         .header(AUTHORIZATION, format!("Bearer {api_key}"))
         .json(&payload)
@@ -241,15 +237,10 @@ async fn warmup_with_api_key(api_key: &str) -> Result<()> {
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        println!("[Warmup] API key warm-up error response: {body}");
         anyhow::bail!("API key warm-up failed with status {status}");
     }
 
-    let body = response.text().await.unwrap_or_default();
-    log_warmup_response("API key", &body, false);
-
-    Ok(())
+    confirm_warmup(&response.text().await?)
 }
 
 fn build_warmup_payload(stream: bool, include_max_output_tokens: bool) -> serde_json::Value {
@@ -370,6 +361,7 @@ async fn send_chatgpt_get_request(
 
     client
         .get(url)
+        .timeout(std::time::Duration::from_secs(20))
         .headers(headers)
         .send()
         .await
@@ -387,6 +379,7 @@ async fn send_chatgpt_warmup_request(
 
     client
         .post(CHATGPT_CODEX_RESPONSES_API)
+        .timeout(std::time::Duration::from_secs(40))
         .headers(headers)
         .json(&payload)
         .send()
@@ -394,88 +387,52 @@ async fn send_chatgpt_warmup_request(
         .context("Failed to send ChatGPT warm-up request")
 }
 
-fn log_warmup_response(source: &str, body: &str, is_sse: bool) {
-    if body.trim().is_empty() {
-        println!("[Warmup] {source} warm-up response was empty");
-        return;
-    }
-
-    let preview = truncate_text(body, 300);
-    println!("[Warmup] {source} warm-up response preview: {preview}");
-
-    let extracted = if is_sse {
-        extract_text_from_sse(body)
-    } else {
-        extract_text_from_json(body)
+// A 200 can still contain a streaming failure. Keep response content out
+// of logs and require a terminal event before recording a successful send.
+fn confirm_warmup(body: &str) -> Result<()> {
+    let completed = |value: &Value| {
+        let response = value.get("response").unwrap_or(value);
+        value["error"].is_null()
+            && response["error"].is_null()
+            && (value["type"] == "response.completed"
+                || response["status"] == "completed"
+                || (response["status"] == "incomplete"
+                    && response["incomplete_details"]["reason"] == "max_output_tokens"))
     };
-
-    if let Some(message) = extracted {
-        let message_preview = truncate_text(&message, 200);
-        println!("[Warmup] {source} warm-up message: {message_preview}");
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        anyhow::ensure!(
+            completed(&value),
+            "Warm-up response did not confirm completion"
+        );
+        return Ok(());
     }
-}
-
-fn truncate_text(text: &str, max_len: usize) -> String {
-    if text.len() <= max_len {
-        return text.to_string();
-    }
-    let mut out = text[..max_len].to_string();
-    out.push_str("...");
-    out
-}
-
-fn extract_text_from_sse(body: &str) -> Option<String> {
-    let mut last_text: Option<String> = None;
     for line in body.lines() {
-        let line = line.trim();
-        if !line.starts_with("data:") {
-            continue;
-        }
-        let data = line.trim_start_matches("data:").trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str::<Value>(data) {
-            if let Some(text) = extract_last_text_from_value(&value) {
-                last_text = Some(text);
-            }
-        }
-    }
-    last_text.filter(|text| !text.trim().is_empty())
-}
-
-fn extract_text_from_json(body: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(body).ok()?;
-    extract_last_text_from_value(&value)
-}
-
-fn extract_last_text_from_value(value: &Value) -> Option<String> {
-    let mut last: Option<String> = None;
-    collect_last_text(value, &mut last);
-    last
-}
-
-fn collect_last_text(value: &Value, last: &mut Option<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, val) in map {
-                if matches!(key.as_str(), "text" | "delta" | "output_text") {
-                    if let Value::String(text) = val {
-                        if !text.is_empty() {
-                            *last = Some(text.clone());
-                        }
-                    }
+        if let Some(data) = line.trim().strip_prefix("data:") {
+            if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
+                if matches!(value["type"].as_str(), Some("error" | "response.failed")) {
+                    anyhow::bail!("Warm-up stream returned an error");
                 }
-                collect_last_text(val, last);
+                if completed(&value) {
+                    return Ok(());
+                }
             }
         }
-        Value::Array(items) => {
-            for item in items {
-                collect_last_text(item, last);
-            }
-        }
-        _ => {}
     }
+    anyhow::bail!("Warm-up stream ended without confirmation")
+}
+
+#[test]
+fn only_confirmed_warmup_responses_count() {
+    assert!(confirm_warmup(r#"{"status":"completed"}"#).is_ok());
+    assert!(
+        confirm_warmup("event: response.completed\ndata: {\"type\":\"response.completed\"}\n")
+            .is_ok()
+    );
+    assert!(
+        confirm_warmup(r#"data: {"type":"response.failed","error":{"message":"secret"}}"#).is_err()
+    );
+    assert!(confirm_warmup(r#"data: {"type":"response.created"}"#).is_err());
+    assert!(confirm_warmup("").is_err());
 }
 
 /// Convert API response to UsageInfo

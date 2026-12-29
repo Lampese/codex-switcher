@@ -125,13 +125,15 @@ pub fn run_lan_server(host: &str, port: u16, token: Option<String>) -> anyhow::R
             if !address.ip().is_loopback() {
                 eprintln!("Remote access requires an encrypted tunnel or a TLS-terminating proxy. This listener uses plain HTTP.");
             }
+            tokio::spawn(crate::auto_warmup::run_scheduler(None));
             axum::serve(listener, router(dist_dir, access)).await?;
             Ok(())
         })
 }
 
 /// Keep Web command ordering independent of the shared storage locks.
-/// Only cancelling a login and waiting for its browser step skip the queue.
+/// The browser step, cancellation and independent scheduler settings do not
+/// wait on slow usage requests. OAuth completion re-enters before saving.
 pub(crate) static COMMAND_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn router(dist_dir: PathBuf, access: WebAccess) -> Router {
@@ -184,7 +186,7 @@ async fn invoke(
     // through a credential refresh or leave a pending OAuth login without a receiver.
     let result = tokio::spawn(async move {
         let _queued = match command.as_str() {
-            "cancel_login" | "complete_login" => None,
+            "cancel_login" | "complete_login" | "get_warmup_state" | "set_warmup_policy" => None,
             _ => Some(COMMAND_QUEUE.lock().await),
         };
         invoke_web_command(&command, payload, &upload).await
@@ -238,6 +240,15 @@ async fn invoke_web_command(
             to_json(refresh_account_metadata(args.account_id).await?)
         }
         "refresh_all_accounts_usage" => to_json(refresh_all_accounts_usage().await?),
+        "get_warmup_state" => to_json(crate::commands::get_warmup_state()?),
+        "set_warmup_policy" => {
+            #[derive(Deserialize)]
+            struct Args {
+                patch: crate::auto_warmup::PolicyPatch,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(crate::commands::set_warmup_policy(args.patch)?)
+        }
         "warmup_account" => {
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(warmup_account(args.account_id).await?)

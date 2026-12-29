@@ -31,11 +31,7 @@ import {
   THEME_CHANGED_EVENT,
   type ThemeMode,
 } from "./lib/theme";
-import {
-  AUTO_WARMUP_ALL_CHANGED_EVENT,
-  readAutoWarmupAllEnabled,
-  writeAutoWarmupAllEnabled,
-} from "./lib/autoWarmup";
+import { useWarmupPolicy } from "./hooks/useWarmupPolicy";
 
 const TRAY_REFRESH_EVENT = "tray-refresh";
 const ACCOUNTS_CHANGED_EVENT = "accounts-changed";
@@ -139,7 +135,8 @@ function TrayMenu() {
   const [providerUsageById, setProviderUsageById] = useState<Record<string, UsageInfo>>({});
   const [statsById, setStatsById] = useState<Record<string, AccountUsageStats>>({});
   const [refreshing, setRefreshing] = useState(false);
-  const [autoWarmupAllEnabled, setAutoWarmupAllEnabled] = useState(readAutoWarmupAllEnabled);
+  const { state: warmup, reload: reloadWarmup, save: saveWarmup, saving: savingWarmup, error: warmupError } = useWarmupPolicy();
+  const visibleError = error ?? (activeTab === "codex" ? warmupError : null);
   const [dockDisplayMode, setDockDisplayMode] = useState<DockDisplayMode | null>(null);
 
   const activeTabRef = useRef(activeTab);
@@ -416,24 +413,6 @@ function TrayMenu() {
     }
   }, [activeTab, fetchProviderAccounts, loadActiveStats, loadAntigravity, loadProviderUsage, loadUsage]);
 
-  const handleAutoWarmupToggle = useCallback(async () => {
-    const next = !autoWarmupAllEnabled;
-    setAutoWarmupAllEnabled(next);
-    try {
-      if (isTauriRuntime()) {
-        await invokeBackend("set_auto_warmup_config", { enabledAll: next });
-      }
-      writeAutoWarmupAllEnabled(next);
-      if (isTauriRuntime()) {
-        const { emit } = await import("@tauri-apps/api/event");
-        await emit(AUTO_WARMUP_ALL_CHANGED_EVENT, next);
-      }
-    } catch (err) {
-      setAutoWarmupAllEnabled(!next);
-      setError(formatError(err));
-    }
-  }, [autoWarmupAllEnabled]);
-
   const handleDockDisplayMode = useCallback(
     async (mode: DockDisplayMode) => {
       const previous = dockDisplayMode;
@@ -466,7 +445,7 @@ function TrayMenu() {
       keep(
         await listen(TRAY_REFRESH_EVENT, () => {
           syncThemeFromStorage();
-          setAutoWarmupAllEnabled(readAutoWarmupAllEnabled());
+          void reloadWarmup();
           void handleOpened();
         })
       );
@@ -487,20 +466,13 @@ function TrayMenu() {
           }
         })
       );
-      keep(
-        await listen<boolean>(AUTO_WARMUP_ALL_CHANGED_EVENT, ({ payload }) => {
-          if (typeof payload === "boolean") {
-            setAutoWarmupAllEnabled(payload);
-          }
-        })
-      );
     })();
 
     return () => {
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [load, handleOpened]);
+  }, [load, handleOpened, reloadWarmup]);
 
   const handleSwitch = useCallback(
     async (account: { id: string; is_active: boolean }) => {
@@ -686,9 +658,9 @@ function TrayMenu() {
   const auto =
     activeTab === "codex"
       ? {
-          isOn: autoWarmupAllEnabled,
-          isDisabled: accounts.length === 0,
-          onToggle: () => void handleAutoWarmupToggle(),
+          isOn: !!warmup?.enabledAll,
+          isDisabled: !warmup || savingWarmup || (!warmup.enabledAll && accounts.length === 0),
+          onToggle: () => void saveWarmup({ enabledAll: !warmup?.enabledAll }),
         }
       : activeTab === "antigravity"
         ? antigravityAuto && {
@@ -741,7 +713,9 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Auto: {0}", auto.isOn ? t("on") : t("off"))}
+            {activeTab === "codex" && !auto.isOn && warmup?.accountIds.length
+              ? t("Auto: custom")
+              : t("Auto: {0}", auto.isOn ? t("on") : t("off"))}
           </button>
         )}
         <button
@@ -835,9 +809,9 @@ function TrayMenu() {
         )}
       </div>
 
-      {error && (
-        <div className="border-t border-gray-100 px-3 py-2 text-xs text-red-600 dark:border-gray-800 dark:text-red-400">
-          {error}
+      {visibleError && (
+        <div role="alert" className="border-t border-gray-100 px-3 py-2 text-xs text-red-600 dark:border-gray-800 dark:text-red-400">
+          {visibleError}
         </div>
       )}
 

@@ -30,7 +30,7 @@ import { CloseAppDialog } from "./components/CloseAppDialog";
 import { MaskIcon } from "./components/MaskIcon";
 import { ProviderTabView } from "./components/ProviderTabView";
 import { WarmupActions } from "./components/WarmupActions";
-import type { AccountInfo, AccountWithUsage, CodexProcessInfo, DockDisplayMode, ExternalProvider, ProviderTab, ProviderWarmupSummary, UsageInfo, WarmupOutcome } from "./types";
+import type { AccountInfo, CodexProcessInfo, DockDisplayMode, ExternalProvider, ProviderTab, ProviderWarmupSummary, UsageInfo, WarmupOutcome } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -45,32 +45,13 @@ import {
   THEME_STORAGE_KEY,
   type ThemeMode,
 } from "./lib/theme";
-import {
-  AUTO_WARMUP_ACCOUNTS_STORAGE_KEY,
-  AUTO_WARMUP_ALL_CHANGED_EVENT,
-  AUTO_WARMUP_LEDGER_STORAGE_KEY,
-  TIMED_WARMUP_LEDGER_STORAGE_KEY,
-  readAutoWarmupAllEnabled,
-  readTimedWarmupEnabled,
-  readTimedWarmupTimes,
-  writeAutoWarmupAllEnabled,
-  writeTimedWarmupEnabled,
-  writeTimedWarmupTimes,
-} from "./lib/autoWarmup";
-import {
-  getAutoWarmupWindowKey,
-  getAutoWarmupWindowKind,
-  getDueAutoWarmupWindow,
-  type AutoWarmupWindow,
-  type AutoWarmupWindowKind,
-} from "./lib/autoWarmupPolicy";
+import { useWarmupPolicy } from "./hooks/useWarmupPolicy";
+import { getAutoWarmupWindowKind } from "./lib/autoWarmupPolicy";
 import { readProviderMaskedIds, toggleAllMasks, writeProviderMaskedIds } from "./lib/providerMasks";
 import { getTauriWindow } from "./lib/tauriWindow";
 import { finishSessionRecovery, readAutoResumeSessions, writeAutoResumeSessions, type RecoveryState } from "./lib/sessionRecovery";
 import "./App.css";
 
-const AUTO_WARMUP_CHECK_INTERVAL_MS = 30 * 1000;
-const AUTO_WARMUP_RETRY_BACKOFF_MS = 60 * 1000;
 const LIMIT_FULL_THRESHOLD = 99.5;
 const ACCOUNT_SEARCH_THRESHOLD = 8;
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
@@ -84,41 +65,14 @@ interface SwitchAccountBlockedPayload {
 interface CloseBehaviorRequestedPayload {
   requestId?: number;
 }
-type AutoWarmupLedger = Record<
-  string,
-  {
-    lastSuccessfulWarmupAt?: number;
-    lastAutoWindowKey?: string;
-    lastAutoWindowKind?: AutoWarmupWindowKind;
-  }
->;
-// Desktop auto warm-ups run in the native scheduler (src-tauri/src/auto_warmup.rs)
-// because macOS suspends this webview while the window is closed to the menu bar.
-const NATIVE_AUTO_WARMUP_STARTED_EVENT = "auto-warmup-started";
-const NATIVE_AUTO_WARMUP_FINISHED_EVENT = "auto-warmup-finished";
-interface NativeAutoWarmupStartedPayload {
+interface NativeWarmupEvent {
   accountId: string;
-}
-interface NativeAutoWarmupFinishedPayload {
-  accountId: string;
-  accountName: string;
-  kind: AutoWarmupWindowKind;
-  entry: AutoWarmupLedger[string] | null;
-  error: string | null;
+  kind: "session" | "weekly" | "timed";
+  error?: string | null;
 }
 const isMacOs =
   typeof navigator !== "undefined" &&
   /(Mac|iPhone|iPod|iPad)/i.test(navigator.userAgent);
-
-function readStoredStringArray(key: string): string[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(key) ?? "[]");
-    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === "string") : [];
-  } catch {
-    return [];
-  }
-}
 
 const PROVIDER_AUTO_WARMUP_FINISHED_EVENT = "provider-auto-warmup-finished";
 interface ProviderAutoWarmupFinishedPayload {
@@ -139,69 +93,8 @@ function describeDetails(summary: ProviderWarmupSummary): string {
   );
 }
 
-function readStoredAutoWarmupLedger(): AutoWarmupLedger {
-  if (typeof window === "undefined") return {};
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(AUTO_WARMUP_LEDGER_STORAGE_KEY) ?? "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-
-    const entries: Array<[string, AutoWarmupLedger[string]]> = [];
-    for (const [accountId, value] of Object.entries(parsed)) {
-      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-
-      const entry: AutoWarmupLedger[string] = {};
-      if (
-        "lastSuccessfulWarmupAt" in value &&
-        typeof value.lastSuccessfulWarmupAt === "number"
-      ) {
-        entry.lastSuccessfulWarmupAt = value.lastSuccessfulWarmupAt;
-      }
-      if ("lastAutoWindowKey" in value && typeof value.lastAutoWindowKey === "string") {
-        entry.lastAutoWindowKey = value.lastAutoWindowKey;
-      }
-      if (
-        "lastAutoWindowKind" in value &&
-        (value.lastAutoWindowKind === "session" || value.lastAutoWindowKind === "weekly")
-      ) {
-        entry.lastAutoWindowKind = value.lastAutoWindowKind;
-      }
-
-      if (Object.keys(entry).length > 0) entries.push([accountId, entry]);
-    }
-    return Object.fromEntries(entries);
-  } catch {
-    return {};
-  }
-}
-
-function readStoredTimedWarmupLedger(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(TIMED_WARMUP_LEDGER_STORAGE_KEY) ?? "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return Object.fromEntries(
-      Object.entries(parsed).filter(
-        (entry): entry is [string, string] =>
-          typeof entry[0] === "string" && typeof entry[1] === "string"
-      )
-    );
-  } catch {
-    return {};
-  }
-}
-
 function isLimitFull(usedPercent: number | null | undefined): boolean {
   return usedPercent !== null && usedPercent !== undefined && usedPercent >= LIMIT_FULL_THRESHOLD;
-}
-
-function getTimedWarmupTargets(accounts: AccountWithUsage[]): AccountWithUsage[] {
-  return accounts.filter(
-    (account) =>
-      account.usage &&
-      !account.usageLoading &&
-      !account.usage.error &&
-      !isLimitFull(account.usage.secondary_used_percent)
-  );
 }
 
 interface ListState {
@@ -296,24 +189,11 @@ function App() {
     message: string;
     isError: boolean;
   } | null>(null);
-  const [autoWarmupAllEnabled, setAutoWarmupAllEnabled] = useState(() => {
-    return readAutoWarmupAllEnabled();
-  });
-  const [autoWarmupAccountIds, setAutoWarmupAccountIds] = useState<Set<string>>(
-    () => new Set(readStoredStringArray(AUTO_WARMUP_ACCOUNTS_STORAGE_KEY))
-  );
-  const [autoWarmupLedger, setAutoWarmupLedger] =
-    useState<AutoWarmupLedger>(() => readStoredAutoWarmupLedger());
-  const [autoWarmupRunningIds, setAutoWarmupRunningIds] = useState<Set<string>>(
-    new Set()
-  );
-  const [timedWarmupEnabled, setTimedWarmupEnabled] = useState(() =>
-    readTimedWarmupEnabled()
-  );
-  const [timedWarmupTimes, setTimedWarmupTimes] = useState<string[]>(() =>
-    readTimedWarmupTimes()
-  );
-  const [timedWarmupRunning, setTimedWarmupRunning] = useState(false);
+  const warmupPolicy = useWarmupPolicy();
+  const autoWarmupAllEnabled = warmupPolicy.state?.enabledAll ?? false;
+  const autoWarmupAccountIds = new Set(warmupPolicy.state?.accountIds);
+  const [autoWarmupRunningIds, setAutoWarmupRunningIds] = useState(new Set<string>());
+  const [timedRunningIds, setTimedRunningIds] = useState(new Set<string>());
   const listedCount = (activeExternalProvider ? providerState.accounts : accounts).length;
   const isAccountSearchEnabled = !isAntigravity && listedCount >= ACCOUNT_SEARCH_THRESHOLD;
   const [listStates, setListStates] = useState<Record<ProviderTab, ListState>>({
@@ -370,14 +250,6 @@ function App() {
   const [closeBehaviorDontAskAgain, setCloseBehaviorDontAskAgain] = useState(false);
   const [isCompletingCloseBehavior, setIsCompletingCloseBehavior] = useState(false);
   const accountsRef = useRef(accounts);
-  const autoWarmupAccountIdsRef = useRef(autoWarmupAccountIds);
-  const autoWarmupLedgerRef = useRef(autoWarmupLedger);
-  const autoWarmupRunningIdsRef = useRef(autoWarmupRunningIds);
-  const autoWarmupRetryAfterRef = useRef<Record<string, number>>({});
-  const timedWarmupRunningRef = useRef(timedWarmupRunning);
-  // Tracks the last calendar date (YYYY-MM-DD) each scheduled time fired on,
-  // so each time triggers at most once per day.
-  const timedWarmupLastFireRef = useRef<Record<string, string>>(readStoredTimedWarmupLedger());
 
   useEffect(() => {
     accountsRef.current = accounts;
@@ -389,108 +261,6 @@ function App() {
       changeListState({ searchQuery: "" });
     }
   }, [changeListState, isAccountSearchEnabled, listedCount, searchQuery]);
-
-  useEffect(() => {
-    autoWarmupAccountIdsRef.current = autoWarmupAccountIds;
-  }, [autoWarmupAccountIds]);
-
-  useEffect(() => {
-    autoWarmupRunningIdsRef.current = autoWarmupRunningIds;
-  }, [autoWarmupRunningIds]);
-
-  useEffect(() => {
-    timedWarmupRunningRef.current = timedWarmupRunning;
-  }, [timedWarmupRunning]);
-
-  useEffect(() => {
-    try {
-      writeTimedWarmupEnabled(timedWarmupEnabled);
-    } catch {
-      // Ignore storage errors; timed warm-up still works for the current session.
-    }
-  }, [timedWarmupEnabled]);
-
-  useEffect(() => {
-    try {
-      writeTimedWarmupTimes(timedWarmupTimes);
-    } catch {
-      // Ignore storage errors; timed warm-up still works for the current session.
-    }
-  }, [timedWarmupTimes]);
-
-  useEffect(() => {
-    if (loading || error) return;
-
-    const validAccountIds = new Set(accounts.map((account) => account.id));
-
-    setAutoWarmupAccountIds((prev) => {
-      const next = new Set(Array.from(prev).filter((id) => validAccountIds.has(id)));
-      return next.size === prev.size ? prev : next;
-    });
-
-    setAutoWarmupLedger((prev) => {
-      const next = Object.fromEntries(
-        Object.entries(prev).filter(([accountId]) => validAccountIds.has(accountId))
-      );
-      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
-    });
-
-    for (const accountId of Object.keys(autoWarmupRetryAfterRef.current)) {
-      if (!validAccountIds.has(accountId)) {
-        delete autoWarmupRetryAfterRef.current[accountId];
-      }
-    }
-  }, [accounts, error, loading]);
-
-  useEffect(() => {
-    autoWarmupLedgerRef.current = autoWarmupLedger;
-    try {
-      window.localStorage.setItem(
-        AUTO_WARMUP_LEDGER_STORAGE_KEY,
-        JSON.stringify(autoWarmupLedger)
-      );
-    } catch {
-      // Ignore storage errors; auto warm-up still works for the current session.
-    }
-  }, [autoWarmupLedger]);
-
-  useEffect(() => {
-    try {
-      writeAutoWarmupAllEnabled(autoWarmupAllEnabled);
-    } catch {
-      // Ignore storage errors; auto warm-up still works for the current session.
-    }
-
-    if (isTauriRuntime()) {
-      void import("@tauri-apps/api/event")
-        .then(({ emit }) => emit(AUTO_WARMUP_ALL_CHANGED_EVENT, autoWarmupAllEnabled))
-        .catch((err) => console.error("Failed to sync tray auto warm-up:", err));
-      // The ledger rides along so history from older builds migrates in the
-      // same write that enables the native scheduler (newer entries win).
-      void invokeBackend("set_auto_warmup_config", {
-        enabledAll: autoWarmupAllEnabled,
-        ledger: autoWarmupLedgerRef.current,
-      }).catch((err) => console.error("Failed to sync native auto warm-up:", err));
-    }
-  }, [autoWarmupAllEnabled]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        AUTO_WARMUP_ACCOUNTS_STORAGE_KEY,
-        JSON.stringify(Array.from(autoWarmupAccountIds))
-      );
-    } catch {
-      // Ignore storage errors; auto warm-up still works for the current session.
-    }
-
-    if (isTauriRuntime()) {
-      void invokeBackend("set_auto_warmup_config", {
-        accountIds: Array.from(autoWarmupAccountIds),
-        ledger: autoWarmupLedgerRef.current,
-      }).catch((err) => console.error("Failed to sync native auto warm-up:", err));
-    }
-  }, [autoWarmupAccountIds]);
 
   const handleTitlebarDrag = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
@@ -707,24 +477,9 @@ function App() {
     }
   }, []);
 
-  const markSuccessfulWarmup = useCallback(
-    (accountId: string, timestamp = Date.now(), window?: AutoWarmupWindow) => {
-      delete autoWarmupRetryAfterRef.current[accountId];
-      setAutoWarmupLedger((prev) => ({
-        ...prev,
-        [accountId]: {
-          lastSuccessfulWarmupAt: timestamp,
-          ...(window
-            ? {
-                lastAutoWindowKey: getAutoWarmupWindowKey(window),
-                lastAutoWindowKind: window.kind,
-              }
-            : {}),
-        },
-      }));
-    },
-    []
-  );
+  useEffect(() => {
+    if (warmupPolicy.error) showWarmupToast(warmupPolicy.error, true);
+  }, [warmupPolicy.error, showWarmupToast]);
 
   const {
     forceCloseConfirmOpen,
@@ -767,7 +522,6 @@ function App() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    let unlistenAutoWarmup: (() => void) | undefined;
     let unlistenCloseBehavior: (() => void) | undefined;
 
     void (async () => {
@@ -829,14 +583,6 @@ function App() {
           );
         }
       );
-      unlistenAutoWarmup = await listen<boolean>(
-        AUTO_WARMUP_ALL_CHANGED_EVENT,
-        ({ payload }) => {
-          if (typeof payload === "boolean") {
-            setAutoWarmupAllEnabled(payload);
-          }
-        }
-      );
       unlistenCloseBehavior = await listen<CloseBehaviorRequestedPayload>(
         CLOSE_BEHAVIOR_REQUESTED_EVENT,
         ({ payload }) => {
@@ -852,7 +598,6 @@ function App() {
 
     return () => {
       unlisten?.();
-      unlistenAutoWarmup?.();
       unlistenCloseBehavior?.();
     };
   }, [checkProcesses, formatWarmupError, offerSwitchLogin, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
@@ -1067,7 +812,6 @@ function App() {
     try {
       setWarmingUpId(accountId);
       await warmupAccount(accountId);
-      markSuccessfulWarmup(accountId);
       showWarmupToast(t("Warm-up sent for {0}", accountName));
     } catch (err) {
       console.error("Failed to warm up account:", err);
@@ -1182,14 +926,6 @@ function App() {
         return;
       }
 
-      const warmedAt = Date.now();
-      const failedAccountIds = new Set(summary.failed_account_ids);
-      accounts.forEach((account) => {
-        if (!failedAccountIds.has(account.id)) {
-          markSuccessfulWarmup(account.id, warmedAt);
-        }
-      });
-
       if (summary.failed_account_ids.length === 0) {
         showWarmupToast(
           summary.warmed_accounts === 1
@@ -1209,25 +945,6 @@ function App() {
       setIsWarmingAll(false);
     }
   };
-
-  const toggleAutoWarmupAccount = (accountId: string) => {
-    setAutoWarmupAccountIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(accountId)) {
-        next.delete(accountId);
-      } else {
-        next.add(accountId);
-      }
-      return next;
-    });
-  };
-
-  const getDueAutoWarmupForAccount = useCallback(
-    (accountId: string, usage: UsageInfo | undefined) => {
-      return getDueAutoWarmupWindow(usage, autoWarmupLedgerRef.current[accountId]);
-    },
-    []
-  );
 
   const formatWindowDuration = (minutes: number | null | undefined): string => {
     if (!minutes || minutes <= 0) return "";
@@ -1266,244 +983,49 @@ function App() {
 
   const headerAutoWarmupLabel = (() => {
     if (autoWarmupRunningIds.size > 0) return t("Auto warming...");
-    return autoWarmupAllEnabled || autoWarmupAccountIds.size > 0
-      ? t("Auto: on")
-      : t("Auto: off");
+    if (autoWarmupAllEnabled) return t("Auto: on");
+    return autoWarmupAccountIds.size > 0 ? t("Auto: custom") : t("Auto: off");
   })();
 
-  const timedWarmupTargetsReady = useMemo(
-    () =>
-      accounts.length > 0 &&
-      accounts.every((account) => account.usage && !account.usageLoading),
-    [accounts]
-  );
-
-  const timedWarmupTargetCount = useMemo(
-    () => getTimedWarmupTargets(accounts).length,
-    [accounts]
-  );
-
-  const backOffAutoWarmupRetry = useCallback((accountId: string) => {
-    autoWarmupRetryAfterRef.current[accountId] =
-      Date.now() + AUTO_WARMUP_RETRY_BACKOFF_MS;
-  }, []);
-
-  const runAutoWarmupForAccount = useCallback(
-    async (accountId: string, accountName: string) => {
-      setAutoWarmupRunningIds((prev) => new Set(prev).add(accountId));
-
-      try {
-        let freshUsage: UsageInfo;
-        try {
-          freshUsage = await refreshSingleUsage(accountId);
-        } catch (err) {
-          console.error("Auto warm-up usage refresh failed:", err);
-          backOffAutoWarmupRetry(accountId);
-          return;
-        }
-
-        const window = getDueAutoWarmupForAccount(accountId, freshUsage);
-        if (!window) return;
-
-        await warmupAccount(accountId);
-        markSuccessfulWarmup(accountId, Date.now(), window);
-        const modeLabel = window.kind === "session" ? t("5h") : t("weekly");
-        showWarmupToast(t("Auto {0} warm-up sent for {1}", modeLabel, accountName));
-      } catch (err) {
-        console.error("Auto warm-up failed:", err);
-        backOffAutoWarmupRetry(accountId);
-        showWarmupToast(
-          t("Auto warm-up failed for {0}: {1}", accountName, formatWarmupError(err)),
-          true
-        );
-      } finally {
-        setAutoWarmupRunningIds((prev) => {
-          const next = new Set(prev);
-          next.delete(accountId);
-          return next;
-        });
-      }
-    },
-    [
-      backOffAutoWarmupRetry,
-      formatWarmupError,
-      getDueAutoWarmupForAccount,
-      markSuccessfulWarmup,
-      refreshSingleUsage,
-      showWarmupToast,
-      warmupAccount,
-    ]
-  );
-
-  // Mirror the native scheduler's progress (it keeps running while this
-  // webview is suspended, so these events may arrive late, after a wake-up).
+  // These events only report progress. The host has already saved the result.
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let disposed = false;
-    const unlisteners: Array<() => void> = [];
-
-    void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      const unlistenStarted = await listen<NativeAutoWarmupStartedPayload>(
-        NATIVE_AUTO_WARMUP_STARTED_EVENT,
-        ({ payload }) => {
-          setAutoWarmupRunningIds((prev) => new Set(prev).add(payload.accountId));
-        }
-      );
-      const unlistenFinished = await listen<NativeAutoWarmupFinishedPayload>(
-        NATIVE_AUTO_WARMUP_FINISHED_EVENT,
-        ({ payload }) => {
-          setAutoWarmupRunningIds((prev) => {
+    const stops: Array<() => void> = [];
+    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+      for (const phase of ["started", "finished"]) {
+        const stop = await listen<NativeWarmupEvent>(`auto-warmup-${phase}`, ({ payload }) => {
+          const { accountId, kind, error } = payload;
+          const running = phase === "started";
+          const update = (prev: Set<string>) => {
             const next = new Set(prev);
-            next.delete(payload.accountId);
+            if (running) next.add(accountId);
+            else next.delete(accountId);
             return next;
-          });
-
-          if (payload.error) {
-            showWarmupToast(
-              t("Auto warm-up failed for {0}: {1}", payload.accountName, payload.error),
-              true
-            );
-            return;
+          };
+          setAutoWarmupRunningIds(update);
+          if (kind === "timed") setTimedRunningIds(update);
+          if (running) return;
+          const account = accountsRef.current.find(item => item.id === accountId);
+          const name = account && !account.is_masked ? account.name : t("this account");
+          if (error) {
+            showWarmupToast(t("Auto warm-up failed for {0}: {1}", name, error), true);
+          } else {
+            showWarmupToast(kind === "timed"
+              ? t("Timed warm-up sent for {0}", name)
+              : t("Auto {0} warm-up sent for {1}", kind === "session" ? t("5h") : t("weekly"), name));
+            void refreshSingleUsage(accountId).catch(() => {});
           }
-
-          const entry = payload.entry;
-          if (entry) {
-            setAutoWarmupLedger((prev) => ({ ...prev, [payload.accountId]: entry }));
-          }
-          const modeLabel = payload.kind === "session" ? t("5h") : t("weekly");
-          showWarmupToast(t("Auto {0} warm-up sent for {1}", modeLabel, payload.accountName));
-          void refreshSingleUsage(payload.accountId).catch(() => {});
-        }
-      );
-
-      if (disposed) {
-        unlistenStarted();
-        unlistenFinished();
-      } else {
-        unlisteners.push(unlistenStarted, unlistenFinished);
+        });
+        if (disposed) stop();
+        else stops.push(stop);
       }
-    })();
-
+    });
     return () => {
       disposed = true;
-      unlisteners.forEach((unlisten) => unlisten());
+      stops.forEach(stop => stop());
     };
   }, [refreshSingleUsage, showWarmupToast]);
-
-  useEffect(() => {
-    // The desktop app hands auto warm-up to the native scheduler.
-    if (isTauriRuntime()) return;
-    if (!autoWarmupAllEnabled && autoWarmupAccountIds.size === 0) return;
-
-    const checkAutoWarmup = () => {
-      for (const account of accountsRef.current) {
-        const autoEnabled =
-          autoWarmupAllEnabled || autoWarmupAccountIdsRef.current.has(account.id);
-        if (!autoEnabled || autoWarmupRunningIdsRef.current.has(account.id)) continue;
-
-        const retryAfter = autoWarmupRetryAfterRef.current[account.id];
-        if (retryAfter && Date.now() < retryAfter) continue;
-
-        if (!getDueAutoWarmupForAccount(account.id, account.usage)) continue;
-
-        void runAutoWarmupForAccount(account.id, account.name);
-      }
-    };
-
-    checkAutoWarmup();
-    const interval = window.setInterval(
-      checkAutoWarmup,
-      AUTO_WARMUP_CHECK_INTERVAL_MS
-    );
-
-    return () => window.clearInterval(interval);
-  }, [
-    autoWarmupAccountIds.size,
-    autoWarmupAllEnabled,
-    getDueAutoWarmupForAccount,
-    runAutoWarmupForAccount,
-  ]);
-
-  const runTimedWarmup = useCallback(async () => {
-    const targets = getTimedWarmupTargets(accountsRef.current);
-    if (targets.length === 0) return;
-
-    setTimedWarmupRunning(true);
-    try {
-      const warmedAt = Date.now();
-      let warmed = 0;
-      let failed = 0;
-      for (const account of targets) {
-        try {
-          await warmupAccount(account.id);
-          markSuccessfulWarmup(account.id, warmedAt);
-          warmed += 1;
-        } catch (err) {
-          console.error("Timed warm-up failed:", err);
-          failed += 1;
-        }
-      }
-
-      if (failed === 0) {
-        showWarmupToast(
-          warmed === 1
-            ? t("Timed warm-up sent for {0} account", warmed)
-            : t("Timed warm-up sent for {0} accounts", warmed)
-        );
-      } else {
-        showWarmupToast(t("Timed warm-up: {0} ok, {1} failed", warmed, failed), true);
-      }
-    } finally {
-      setTimedWarmupRunning(false);
-    }
-  }, [markSuccessfulWarmup, showWarmupToast, warmupAccount]);
-
-  useEffect(() => {
-    if (!timedWarmupEnabled || timedWarmupTimes.length === 0) return;
-
-    const checkTimedWarmup = () => {
-      if (timedWarmupRunningRef.current) return;
-
-      const now = new Date();
-      const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
-      const currentTime = `${String(now.getHours()).padStart(2, "0")}:${String(
-        now.getMinutes()
-      ).padStart(2, "0")}`;
-
-      // Only fire during the scheduled minute itself; a missed time (e.g. while
-      // asleep) is skipped rather than warmed late at the wrong moment.
-      if (!timedWarmupTimes.includes(currentTime)) return;
-      if (timedWarmupLastFireRef.current[currentTime] === todayKey) return;
-      if (!timedWarmupTargetsReady || timedWarmupTargetCount === 0) return;
-
-      // Mark before running so a slow warm-up can't double-fire on the next tick.
-      timedWarmupLastFireRef.current[currentTime] = todayKey;
-      try {
-        window.localStorage.setItem(
-          TIMED_WARMUP_LEDGER_STORAGE_KEY,
-          JSON.stringify(timedWarmupLastFireRef.current)
-        );
-      } catch {
-        // Ignore storage errors; timed warm-up still works for the current session.
-      }
-      void runTimedWarmup();
-    };
-
-    checkTimedWarmup();
-    const interval = window.setInterval(
-      checkTimedWarmup,
-      AUTO_WARMUP_CHECK_INTERVAL_MS
-    );
-
-    return () => window.clearInterval(interval);
-  }, [
-    timedWarmupEnabled,
-    timedWarmupTimes,
-    timedWarmupTargetsReady,
-    timedWarmupTargetCount,
-    runTimedWarmup,
-  ]);
 
   useEffect(() => {
     if (configModalError) configAlert.current?.scrollIntoView({ block: "nearest" });
@@ -1998,14 +1520,19 @@ function App() {
                   onWarmupAll={() => void handleWarmupAll()}
                   autoLabel={headerAutoWarmupLabel}
                   autoEnabled={autoWarmupAllEnabled}
-                  autoDisabled={accounts.length === 0}
+                  autoDisabled={!warmupPolicy.state || warmupPolicy.saving || (!autoWarmupAllEnabled && accounts.length === 0)}
                   autoTitle={t("Warm up every account when a new limit window opens")}
-                  onToggleAuto={() => setAutoWarmupAllEnabled((prev) => !prev)}
-                  timerEnabled={timedWarmupEnabled}
-                  timerRunning={timedWarmupRunning}
-                  timerTimes={timedWarmupTimes}
-                  onTimerEnabledChange={setTimedWarmupEnabled}
-                  onTimerTimesChange={setTimedWarmupTimes}
+                  onToggleAuto={() => void warmupPolicy.save({ enabledAll: !autoWarmupAllEnabled })}
+                  timerEnabled={warmupPolicy.state?.timedEnabled ?? false}
+                  timerRunning={timedRunningIds.size > 0}
+                  timerTimes={warmupPolicy.state?.times ?? []}
+                  hostSchedule={warmupPolicy.state}
+                  timerError={warmupPolicy.timerError}
+                  timerDisabled={!warmupPolicy.state || warmupPolicy.saving}
+                  onTimerEnabledChange={enabled => void warmupPolicy.save({
+                    timedEnabled: enabled, expectedTimes: enabled ? warmupPolicy.state?.times : undefined,
+                  })}
+                  onTimerTimesChange={times => warmupPolicy.save({ times, expectedTimes: warmupPolicy.state?.times })}
                 />
               )}
               {!isAntigravity && <div className="min-[480px]:relative" ref={actionsMenuRef}>
@@ -2204,7 +1731,10 @@ function App() {
                 autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id),
                 autoWarmupRunningIds.has(account.id)
               )}
-              onToggleAutoWarmup={() => toggleAutoWarmupAccount(account.id)}
+              autoWarmupSaving={warmupPolicy.saving || !warmupPolicy.state}
+              onToggleAutoWarmup={account.auth_mode === "chat_g_p_t" ? () => void warmupPolicy.save({
+                account: { accountId: account.id, enabled: !autoWarmupAccountIds.has(account.id) },
+              }) : undefined}
             />
           )}
         />
