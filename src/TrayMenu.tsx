@@ -22,6 +22,7 @@ import { PROVIDER_ACCOUNTS_CHANGED_EVENT } from "./hooks/useProviderAccounts";
 import { readCarryChats } from "./lib/claudeChats";
 import { selectTrayTab } from "./lib/trayTitle";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
+import { switchNeedsLogin } from "./lib/switchRetry";
 import { readProviderMaskedIds } from "./lib/providerMasks";
 import { describeSides, findActive, isTerminalSwitch } from "./lib/providerSides";
 import {
@@ -531,7 +532,7 @@ function TrayMenu() {
         void invokeBackend("hide_tray_window");
       } catch (err) {
         const message = formatError(err);
-        if (message.startsWith(RUNNING_GUARD_PREFIX)) {
+        if (message.startsWith(RUNNING_GUARD_PREFIX) || (!provider && switchNeedsLogin(message))) {
           const { emit } = await import("@tauri-apps/api/event");
           await emit(SWITCH_ACCOUNT_BLOCKED_EVENT, {
             provider,
@@ -570,10 +571,10 @@ function TrayMenu() {
                 style={{ width: `${Math.min(remaining, 100)}%` }}
               />
             </span>
-            <span className="mt-0.5 flex justify-between text-[11px] text-gray-500 dark:text-gray-400">
+            <span className="mt-0.5 flex flex-wrap justify-between gap-x-1 text-[11px] text-gray-500 dark:text-gray-400">
               <span className={tone.text}>{t("{0}% left", remaining.toFixed(0))}</span>
               {reset && (
-                <span className="text-right">
+                <span className="ml-auto text-right">
                   {reset}
                   {exactReset && ` • ${exactReset}`}
                 </span>
@@ -730,6 +731,7 @@ function TrayMenu() {
           <button
             onClick={auto.onToggle}
             disabled={auto.isDisabled}
+            aria-pressed={auto.isOn}
             title={
               t("{0} auto warm-up{1}", auto.isOn ? t("Disable") : t("Enable"), activeTab === "antigravity" ? "" : t(" for all accounts"))
             }
@@ -739,7 +741,7 @@ function TrayMenu() {
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Auto:")} {auto.isOn ? t("on") : t("off")}
+            {t("Auto: {0}", auto.isOn ? t("on") : t("off"))}
           </button>
         )}
         <button
@@ -840,29 +842,28 @@ function TrayMenu() {
       )}
 
       {dockDisplayMode && (
-        <div className="flex items-center gap-1 border-t border-gray-100 px-1.5 py-1.5 dark:border-gray-800">
-          <span className="px-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
-            {t("Dock")}
-          </span>
+        <div role="group" aria-label={t("Dock Icon")} className="grid grid-cols-2 gap-1 border-t border-gray-100 px-2 py-1.5 dark:border-gray-800">
           <button
             onClick={() => void handleDockDisplayMode("show_in_dock")}
+            aria-pressed={dockDisplayMode === "show_in_dock"}
             className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
               dockDisplayMode === "show_in_dock"
                 ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Show")}
+            {t("Show in Dock")}
           </button>
           <button
             onClick={() => void handleDockDisplayMode("menu_bar_only")}
+            aria-pressed={dockDisplayMode === "menu_bar_only"}
             className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
               dockDisplayMode === "menu_bar_only"
                 ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
                 : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
             }`}
           >
-            {t("Menu Bar")}
+            {t("Menu Bar Only")}
           </button>
         </div>
       )}

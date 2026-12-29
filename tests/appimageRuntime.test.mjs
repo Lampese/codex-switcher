@@ -1,0 +1,30 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+test("AppImage uses the host graphics stack but retains WebKit and GTK resources", {skip: process.platform === "win32"}, t => {
+  const temp = mkdtempSync(join(tmpdir(), "switcher packaging "));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const root = join(temp, "Codex Switcher.AppDir");
+  const lib = join(root, "usr/lib");
+  const hooks = join(root, "apprun-hooks");
+  mkdirSync(lib, { recursive: true });
+  mkdirSync(hooks);
+  const hook = join(hooks, "linuxdeploy-plugin-gtk.sh");
+  writeFileSync(hook, 'export GDK_BACKEND=x11 # old override\nexport GTK_PATH="$APPDIR/usr/lib/gtk-3.0"\n');
+  writeFileSync(join(root, "AppRun"), "");
+  const keep = ["libgtk-3.so.0", "libwebkit2gtk-4.1.so.0", "libgdk-3.so.0"];
+  const omit = ["libgio-2.0.so", "libgio-2.0.so.0.7200.4", "libglib-2.0.so.0", "libwayland-client.so.0", "libgstapp-1.0.so.0", "libmount.so.1"];
+  for (const name of keep.concat(omit)) writeFileSync(join(lib, name), "");
+  const run = mode => spawnSync("bash", ["scripts/appimage-runtime.sh", mode, root], { encoding: "utf8" });
+  assert.equal(run("check").status, 1);
+  assert.equal(run("clean").status, 0);
+  assert.equal(run("check").status, 0);
+  assert.equal(run("clean").status, 0);
+  assert.equal(readFileSync(hook, "utf8"), 'export GTK_PATH="$APPDIR/usr/lib/gtk-3.0"\n');
+  for (const name of keep) assert.ok(existsSync(join(lib, name)), name);
+  for (const name of omit) assert.ok(!existsSync(join(lib, name)), name);
+});

@@ -518,7 +518,9 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                 if let Err(error) = switch_account_by_id(&account_id).await {
                     eprintln!("Failed to switch account from tray: {error}");
                     refresh_menu(&app);
-                    if is_codex_running_switch_block(&error) {
+                    if is_codex_running_switch_block(&error)
+                        || error.starts_with(crate::auth::SIGN_IN_EXPIRED)
+                    {
                         show_main_window(&app);
                         let _ = app.emit(
                             SWITCH_ACCOUNT_BLOCKED_EVENT,

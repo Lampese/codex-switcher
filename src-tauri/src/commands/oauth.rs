@@ -6,8 +6,8 @@ use tokio::sync::oneshot;
 
 use crate::auth::oauth_server::{start_oauth_login, wait_for_oauth_login, OAuthLoginResult};
 use crate::auth::{
-    acquire_auth_operation_lock, add_account, load_accounts, mutate_accounts_with_auth,
-    read_current_auth, switch_to_account,
+    acquire_auth_operation_lock, load_accounts, mutate_accounts_with_auth, read_current_auth,
+    switch_to_account,
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AuthData, AuthDotJson, OAuthLoginInfo,
@@ -84,7 +84,10 @@ fn ensure_live_auth_is_not_another_login(
 }
 
 /// Match both the user and workspace; workspace IDs alone can be shared by a team.
-fn validate_relogin_identity(old: &StoredAccount, new: &StoredAccount) -> Result<(), String> {
+pub(super) fn validate_relogin_identity(
+    old: &StoredAccount,
+    new: &StoredAccount,
+) -> Result<(), String> {
     let (
         AuthData::ChatGPT {
             id_token: old_token,
@@ -102,19 +105,25 @@ fn validate_relogin_identity(old: &StoredAccount, new: &StoredAccount) -> Result
     };
     let old_claims = parse_chatgpt_id_token_claims(old_token);
     let new_claims = parse_chatgpt_id_token_claims(new_token);
-    let old_workspace = old_claims.account_id.as_ref().or(old_id.as_ref());
-    let new_workspace = new_claims.account_id.as_ref().or(new_id.as_ref());
+    let workspace = |claim: Option<String>, stored: &Option<String>| match (claim, stored) {
+        (Some(id), Some(other)) if &id != other => None,
+        (claim, _) => claim
+            .or_else(|| stored.clone())
+            .filter(|id| !id.trim().is_empty()),
+    };
+    let old_workspace = workspace(old_claims.account_id, old_id);
+    let new_workspace = workspace(new_claims.account_id, new_id);
     let same_user = match (old_claims.subject.as_deref(), new_claims.subject.as_deref()) {
-        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
-        _ => match (old.email.as_deref(), new.email.as_deref()) {
-            (Some(a), Some(b)) if !a.trim().is_empty() && !b.trim().is_empty() => {
-                a.eq_ignore_ascii_case(b)
-            }
+        (Some(a), Some(b)) => !a.trim().is_empty() && a == b,
+        _ => match (
+            old_claims.email.as_ref().or(old.email.as_ref()),
+            new_claims.email.as_ref().or(new.email.as_ref()),
+        ) {
+            (Some(a), Some(b)) => !a.trim().is_empty() && a.eq_ignore_ascii_case(b),
             _ => false,
         },
     };
-    if !same_user || old_workspace.is_none_or(|id| id.is_empty()) || old_workspace != new_workspace
-    {
+    if !same_user || old_workspace.is_none() || old_workspace != new_workspace {
         return Err("Login does not match this account and workspace. Sign in with the original account and select the same workspace.".into());
     }
     Ok(())
@@ -129,6 +138,27 @@ fn save_relogin_with_check(
     new: StoredAccount,
     check_active: impl FnOnce() -> Result<(), String>,
 ) -> Result<StoredAccount, String> {
+    save_checked(id, new, None, check_active)
+}
+
+pub(super) fn replace_confirmed(
+    previous: &StoredAccount,
+    new: StoredAccount,
+) -> Result<StoredAccount, String> {
+    save_checked(
+        &previous.id,
+        new,
+        Some(previous),
+        ensure_active_relogin_safe,
+    )
+}
+
+fn save_checked(
+    id: &str,
+    new: StoredAccount,
+    expected: Option<&StoredAccount>,
+    check_active: impl FnOnce() -> Result<(), String>,
+) -> Result<StoredAccount, String> {
     let mut live_auth_updated = false;
     mutate_accounts_with_auth(|store| {
         let active = store.active_account_id.as_deref() == Some(id);
@@ -137,6 +167,10 @@ fn save_relogin_with_check(
             .iter_mut()
             .find(|a| a.id == id)
             .ok_or_else(|| anyhow::anyhow!("Account no longer exists"))?;
+        if let Some(expected) = expected {
+            anyhow::ensure!(account.name == expected.name && account.auth_data == expected.auth_data,
+                "The saved account changed. Add the account again.");
+        }
         validate_relogin_identity(account, &new).map_err(anyhow::Error::msg)?;
         let before = if active {
             check_active().map_err(anyhow::Error::msg)?;
@@ -171,14 +205,14 @@ fn save_relogin_with_check(
 
 /// Keep cancellation reachable while awaiting the browser and the auth lock.
 #[tauri::command]
-pub async fn complete_login() -> Result<AccountInfo, String> {
+pub async fn complete_login() -> Result<super::AccountAddition, String> {
     complete_login_queued(&tokio::sync::Mutex::new(())).await
 }
 
 /// Take `queue` only for saving, never while waiting for the browser.
 pub(crate) async fn complete_login_queued(
     queue: &tokio::sync::Mutex<()>,
-) -> Result<AccountInfo, String> {
+) -> Result<super::AccountAddition, String> {
     let (rx, cancelled, reauth_account_id) = {
         let mut pending = PENDING_OAUTH.lock().unwrap();
         let pending = pending.as_mut().ok_or("No pending OAuth login")?;
@@ -208,13 +242,13 @@ pub(crate) async fn complete_login_queued(
         let stored = if let Some(id) = reauth_account_id {
             save_relogin(&id, account)?
         } else {
-            add_account(account).map_err(|e| e.to_string())?
+            return super::replacement::add_or_confirm(account, false);
         };
         let store = load_accounts().map_err(|e| e.to_string())?;
-        Ok(AccountInfo::from_stored(
+        Ok(super::AccountAddition::Saved(AccountInfo::from_stored(
             &stored,
             store.active_account_id.as_deref(),
-        ))
+        )))
     }
     .await;
     let mut pending = PENDING_OAUTH.lock().unwrap();

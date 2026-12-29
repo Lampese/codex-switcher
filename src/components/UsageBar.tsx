@@ -60,10 +60,10 @@ function RateLimitBar({
   return (
     <div className="space-y-1">
       <div className="flex justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
-        <span className="shrink-0">{explicitLabel ?? (windowLabel ? t("{0} limit", windowLabel) : label)}</span>
-        <span className="text-right">
-          {t("{0}% left", remainingPercent.toFixed(0))}
-          {resetLabel && ` • ${resetLabel}`}
+        <span className="max-w-[45%] shrink-0 [overflow-wrap:anywhere]">{explicitLabel ?? (windowLabel ? t("{0} limit", windowLabel) : label)}</span>
+        <span className="text-right text-balance">
+          <span className="inline-block">{t("{0}% left", remainingPercent.toFixed(0))}</span>
+          {resetLabel && <> · <span className="inline-block">{resetLabel}</span></>}
           {resetLabel && exactResetLabel && <> <span className="inline-block">({exactResetLabel})</span></>}
         </span>
       </div>

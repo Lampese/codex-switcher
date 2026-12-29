@@ -25,9 +25,41 @@ pub fn without_appmenu_module(value: &OsStr) -> Option<OsString> {
     (filtered.len() != modules.len()).then(|| OsString::from_vec(filtered.join(&b':')))
 }
 
+// The AppRun binary prefixes these variables even when the default Tauri
+// build doesn't ship GStreamer plugins. An empty search path prevents GLib
+// from discovering host plugins. Preserve anything the caller actually set.
+pub fn host_plugin_path(
+    app_dir: &std::path::Path,
+    subdir: &str,
+    value: &OsStr,
+) -> Option<OsString> {
+    let bundled = app_dir.join("usr/lib").join(subdir);
+    let mut paths = std::env::split_paths(value);
+    if paths.next()? != bundled || bundled.exists() {
+        return None;
+    }
+    std::env::join_paths(paths).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovers_host_plugins_only_when_apprun_prefixed_a_missing_directory() {
+        let root = std::path::Path::new("/fixture/Codex Switcher.AppDir");
+        let adjusted = |s: &str| host_plugin_path(root, "gstreamer-1.0", OsStr::new(s));
+        assert_eq!(
+            adjusted("/fixture/Codex Switcher.AppDir/usr/lib/gstreamer-1.0:"),
+            Some(OsString::new())
+        );
+        assert_eq!(
+            adjusted("/fixture/Codex Switcher.AppDir/usr/lib/gstreamer-1.0:/my/plugins:/etc/extra"),
+            Some(OsString::from("/my/plugins:/etc/extra"))
+        );
+        assert_eq!(adjusted("/my/plugins"), None);
+        assert_eq!(adjusted(""), None);
+    }
 
     #[test]
     fn preserves_accessibility_modules_from_reported_environment() {
@@ -111,7 +143,9 @@ mod tests {
             without_appmenu_module(OsStr::from_bytes(
                 b"/opt/\xff/other.so:appmenu-gtk-module:atk-bridge"
             )),
-            Some(OsString::from_vec(b"/opt/\xff/other.so:atk-bridge".to_vec()))
+            Some(OsString::from_vec(
+                b"/opt/\xff/other.so:atk-bridge".to_vec()
+            ))
         );
         assert_eq!(
             without_appmenu_module(OsStr::from_bytes(b"/opt/\xff/other.so")),
