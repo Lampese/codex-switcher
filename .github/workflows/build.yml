@@ -111,7 +111,30 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm exec tauri build --ci --target ${{ matrix.target }} -- --locked
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux && -f scripts/appimage-runtime.sh ]]; then
+            pnpm tauri build --ci --target ${{ matrix.target }} -- --locked
+          else
+            pnpm exec tauri build --ci --target ${{ matrix.target }} -- --locked
+          fi
+      - name: Check the signed AppImage runtime
+        if: runner.os == 'Linux'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          # Historical tags use their original packaging pipeline.
+          [[ -f scripts/appimage-runtime.sh ]] || exit 0
+          shopt -s nullglob
+          image=("$PWD"/src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage)
+          test "${#image[@]}" = 1
+          work=$(mktemp -d)
+          (cd "$work" && "${image[0]}" --appimage-extract > /dev/null)
+          bash scripts/appimage-runtime.sh check "$work/squashfs-root"
+          # Tags without the CLI would launch a GUI on this headless runner.
+          if [[ -f src-tauri/src/cli.rs ]]; then
+            HOME="$work" CODEX_HOME="$work/.codex" timeout 30s "${image[0]}" --appimage-extract-and-run list
+          fi
       - name: Verify macOS bundle version
         if: runner.os == 'macOS'
         run: |
