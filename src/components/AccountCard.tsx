@@ -412,32 +412,32 @@ export function AccountCard({
         )}
       </div>
 
-      {/* Usage */}
-      <div className="mb-3">
-        <UsageBar
-          usage={account.usage}
-          loading={isRefreshing || account.usageLoading}
-          isProvider={!account.auth_mode}
-        />
-      </div>
-
-      {account.auth_mode === "chat_g_p_t" && needsRelogin(account.usage?.error) && (
+      {/* A rejected saved login gets one explanation and a direct action. */}
+      {account.auth_mode === "chat_g_p_t" && onRelogin && needsRelogin(account.usage?.error) ? (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
-          <span>{t("Your login needs renewing.")}</span>
+          <span role="status" className="min-w-0 flex-[1_1_12rem]">{t("Your session in Switcher expired. Other apps may still be signed in.")}</span>
           <button
             onClick={onRelogin}
             disabled={switching || switchDisabled}
             className="rounded-lg border border-amber-300 px-3 py-1.5 font-medium hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900/40 disabled:opacity-50"
           >
-            {t("Re-login")}
+            {t("Sign in again")}
           </button>
+        </div>
+      ) : (
+        <div className="mb-3">
+          <UsageBar
+            usage={account.usage}
+            loading={isRefreshing || account.usageLoading}
+            isProvider={!account.auth_mode}
+          />
         </div>
       )}
 
       {/* Last refresh time */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-3">
-        <div className="text-gray-400 dark:text-gray-500">
-          {t("Last updated:")} {formatLastRefresh(lastRefresh)}
+        <div className="text-gray-500 dark:text-gray-400">
+          {t("Last updated: {0}", formatLastRefresh(lastRefresh))}
         </div>
         {showSubscriptionStatus && (
           <div className={`text-right ${subscriptionStatus.className}`}>
@@ -447,11 +447,11 @@ export function AccountCard({
       </div>
 
       {/* Actions */}
-      <div className="flex flex-wrap gap-1.5 sm:gap-2 mt-3">
+      <div className="flex flex-wrap gap-1.5 sm:gap-2 mt-3 max-[380px]:[&>button]:px-2">
         {account.is_active ? (
           <button
             disabled
-            className="flex-1 px-2 sm:px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border border-gray-200 dark:border-gray-700 cursor-default"
+            className="flex-1 whitespace-nowrap px-2 sm:px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border border-gray-200 dark:border-gray-700 cursor-default"
           >
             {t("✓ Active")}
           </button>
@@ -497,8 +497,9 @@ export function AccountCard({
         {onToggleAutoWarmup && (
           <button
             onClick={onToggleAutoWarmup}
+            aria-pressed={autoWarmupEnabled}
             disabled={autoWarmupManagedByAll}
-            className={`px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+            className={`px-2 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
               autoWarmupEnabled
                 ? "bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-300"
                 : "bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
@@ -512,7 +513,7 @@ export function AccountCard({
             }
           >
             <span className="flex items-center gap-1">
-              <span>♻</span>
+              <span>{t("Auto")}</span>
               <span>{autoWarmupLabel ?? (autoWarmupEnabled ? t("on") : t("off"))}</span>
             </span>
           </button>

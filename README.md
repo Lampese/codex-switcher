@@ -98,6 +98,12 @@ pnpm tauri build
 
 The built application will be in `src-tauri/target/release/bundle/`.
 
+For Linux AppImages, use `pnpm tauri build` so the project's packaging script
+runs before signing. The AppImage uses the host's GLib, Wayland and GStreamer
+libraries with the bundled WebKit. GTK selects the session backend unless you
+set `GDK_BACKEND`. On minimal desktops, install the system GStreamer base plugins
+or use the native package to install dependencies.
+
 ### Run the Dashboard in a Browser
 
 Run `pnpm lan` and open [the local dashboard](http://127.0.0.1:3210).
@@ -157,6 +163,18 @@ its own loopback address. If the browser runs on another machine, also
 forward both ports over SSH with `-L 1455:127.0.0.1:1455 -L 1457:127.0.0.1:1457`.
 Keep the port numbers unchanged. The dashboard has its own separate bind
 address and token. Finish the login within five minutes or request a new link.
+
+### Import one or more Codex accounts
+
+Choose **Account → Add Account → Import File → Browse** on the desktop or
+the Web. Select one or more Codex `auth.json` files. With a single file you
+can supply a name. If that name is taken, Switcher offers **Replace login**
+only when both the ChatGPT user and workspace match. Confirmation expires
+after five minutes. The existing ID, name and visibility settings stay intact.
+
+A batch uses the names derived from the files. It skips duplicate names,
+continues past invalid files and reports which files failed. Importing a
+batch leaves the current Codex login unchanged.
 
 ### Portable encrypted backups
 
@@ -334,6 +352,22 @@ the account's email and limits from the output of `agy`.
 - **Close and open** – the header shows whether Antigravity is running and can close or
   open it, on macOS and Windows.
 
+## Command line
+
+Use the main executable without opening a window. On macOS the executable is
+`/Applications/Codex Switcher.app/Contents/MacOS/codex-switcher`.
+
+```sh
+codex-switcher list
+codex-switcher switch "Work account"
+```
+
+`list` marks the selected Codex account with `*`. Masked names appear as
+`[hidden]`. Use the full local account ID from the first column or an exact
+name to switch. The same running-process checks apply as in the desktop app.
+The command never prompts to close Codex. A failed switch exits with status 1
+and invalid command arguments with status 2.
+
 ## Safe Account Switching
 
 ChatGPT can replace an OAuth refresh token after using it. Once replaced, the
@@ -348,12 +382,23 @@ also avoids refreshing the active account while Codex or ChatGPT is running;
 close the running app before switching accounts.
 
 If an older Codex Switcher version already saved an invalid refresh token, use
-**Re-login** on that card to renew it in place, or remove and re-add it once. An
+**Sign in again** on that card to renew it in place, or remove and re-add it once. An
 invalidated token cannot be recovered locally.
 
-### Re-login after an authentication error
+### Sign in again after an authentication error
 
-ChatGPT account cards show **Re-login** for terminal refresh-token failures (`invalid_grant`, `refresh_token_reused`, `refresh_token_expired`, `refresh_token_invalidated`, or a missing refresh token); transient 401 and network errors ask you to retry first. Open **Re-login**, select **Start re-login**, and open the login link in your browser. Sign in with the original account and choose the same workspace. Switcher updates that saved account and refreshes usage while keeping its name, ID, and preferences. A different account or workspace is rejected.
+When a saved ChatGPT login expires, choose **Sign in again** on the account card,
+select **Generate Login Link** and open the link. Sign in as the original user in
+the same workspace. Your saved name, ID and preferences stay intact.
+
+If a manual switch failed because the login expired, Switcher offers the
+same sign-in flow and retries that switch once after successful renewal.
+It checks again for running Codex sessions and changes to the original
+login. A blocked retry leaves the renewed account saved for later use.
+Temporary failures such as a network error or rate limit do not start this
+flow. A missing refresh token or a terminal error such as `invalid_grant`,
+`refresh_token_reused`, `refresh_token_expired` or `refresh_token_invalidated`
+requires a fresh sign-in.
 
 For the active account, close Codex (including terminal sessions) or switch to another account first. If Codex is signed in to a different account than the active one in Switcher, re-login is refused so that login is not overwritten. Switcher checks this again before saving so a running Codex process cannot overwrite the renewed credentials. Inactive accounts can be renewed while Codex stays open. Cancelling before the login finishes leaves the saved credentials unchanged. API-key accounts do not use this OAuth flow.
 

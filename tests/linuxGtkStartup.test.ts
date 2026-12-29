@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const probeSource = `
+pub fn run_cli() -> Option<i32> { None }
 pub fn run() {
     for name in ["GTK_MODULES", "GTK3_MODULES", "GDK_BACKEND"] {
         match std::env::var_os(name) {

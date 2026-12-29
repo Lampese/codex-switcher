@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="{{language}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{title}} · Codex Switcher</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 1.25rem; min-height: 100vh; min-height: 100dvh;
+      display: grid; place-items: center;
+      font: 1rem/1.55 system-ui, sans-serif;
+      background: #f9fafb; color: #111827;
+    }
+    main {
+      width: min(100%, 25rem); padding: clamp(1.25rem, 6vw, 2rem);
+      border: 1px solid #e5e7eb; border-radius: 1rem;
+      background: white; box-shadow: 0 1px 3px #1118270a;
+    }
+    header { display: flex; align-items: center; gap: .6rem; font-size: .875rem; font-weight: 600; }
+    svg { color: #047857; width: 1.25rem; height: 1.25rem; }
+    .error svg { color: #b45309; }
+    h1 { font-size: 1.25rem; line-height: 1.35; margin: 1.25rem 0 .5rem; letter-spacing: -.02em; }
+    p { font-size: .9375rem; color: #4b5563; margin: 0; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #030712; color: #f9fafb; }
+      main { background: #111827; border-color: #374151; }
+      p { color: #d1d5db; }
+      svg { color: #34d399; }
+      .error svg { color: #fbbf24; }
+    }
+  </style>
+</head>
+<body>
+  <main class="{{status}}">
+    <header>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"/><path d="{{icon}}"/>
+      </svg>
+      Codex Switcher
+    </header>
+    <h1>{{title}}</h1>
+    <p>{{message}}</p>
+  </main>
+</body>
+</html>
