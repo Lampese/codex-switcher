@@ -364,7 +364,18 @@ invalidated token cannot be recovered locally.
 
 ### Re-login after an authentication error
 
-ChatGPT account cards show **Re-login** for terminal refresh-token failures (`invalid_grant`, `refresh_token_reused`, `refresh_token_expired`, `refresh_token_invalidated`, or a missing refresh token); transient 401 and network errors ask you to retry first. Open **Re-login**, select **Start re-login**, and open the login link in your browser. Sign in with the original account and choose the same workspace. Switcher updates that saved account and refreshes usage while keeping its name, ID, and preferences. A different account or workspace is rejected.
+When a saved ChatGPT login expires, choose **Re-login** on the account card,
+select **Start re-login** and open the link. Sign in as the original user in
+the same workspace. Your saved name, ID and preferences stay intact.
+
+If a manual switch failed because the login expired, Switcher offers the
+same sign-in flow and retries that switch once after successful renewal.
+It checks again for running Codex sessions and changes to the original
+login. A blocked retry leaves the renewed account saved for later use.
+Temporary failures such as a network error or rate limit do not start this
+flow. A missing refresh token or a terminal error such as `invalid_grant`,
+`refresh_token_reused`, `refresh_token_expired` or `refresh_token_invalidated`
+requires a fresh sign-in.
 
 For the active account, close Codex (including terminal sessions) or switch to another account first. If Codex is signed in to a different account than the active one in Switcher, re-login is refused so that login is not overwritten. Switcher checks this again before saving so a running Codex process cannot overwrite the renewed credentials. Inactive accounts can be renewed while Codex stays open. Cancelling before the login finishes leaves the saved credentials unchanged. API-key accounts do not use this OAuth flow.
 

@@ -158,25 +158,34 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn switch_account_if_current(
     account_id: String,
-    expected_active_id: String,
+    expected_active_id: Option<String>,
 ) -> Result<(), String> {
-    switch_account_checked(&account_id, Some(&expected_active_id)).await
+    switch_account_checked(
+        &account_id,
+        SwitchGuard::Current(expected_active_id.as_deref()),
+    )
+    .await
 }
 
 pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
-    switch_account_checked(account_id, None).await
+    switch_account_checked(account_id, SwitchGuard::Manual).await
 }
 
-async fn switch_account_checked(
-    account_id: &str,
-    expected_active_id: Option<&str>,
-) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum SwitchGuard<'a> {
+    Manual,
+    // A first switch can also be retried when both stored and live logins are absent.
+    Current(Option<&'a str>),
+}
+
+async fn switch_account_checked(account_id: &str, guard: SwitchGuard<'_>) -> Result<(), String> {
     let _auth_guard = acquire_auth_operation_lock()
         .await
         .map_err(|e| e.to_string())?;
     let store = load_accounts().map_err(|e| e.to_string())?;
     // Check under the same auth lock used by native tray switches.
-    if expected_active_id.is_some() && store.active_account_id.as_deref() != expected_active_id {
+    if matches!(guard, SwitchGuard::Current(expected) if store.active_account_id.as_deref() != expected)
+    {
         return Err("The active account changed; automatic switch cancelled".into());
     }
 
@@ -191,14 +200,16 @@ async fn switch_account_checked(
     // token refresh or last-used update is needed when it already matches.
     let already_active = store.active_account_id.as_deref() == Some(account_id);
     let live_auth = read_current_auth().map_err(|e| e.to_string())?;
-    if let Some(source_id) = expected_active_id {
-        let source = store
-            .accounts
-            .iter()
-            .find(|account| account.id == source_id);
-        let signed_in = source
-            .zip(live_auth.as_ref())
-            .is_some_and(|(source, live)| live_auth_matches_account(source, live));
+    if let SwitchGuard::Current(source) = guard {
+        let signed_in = match (source, live_auth.as_ref()) {
+            (None, None) => true,
+            (Some(id), Some(live)) => store
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .is_some_and(|account| live_auth_matches_account(account, live)),
+            _ => false,
+        };
         if !signed_in {
             return Err(
                 "Codex is signed in to a different account; automatic switch cancelled".into(),
@@ -237,6 +248,12 @@ async fn switch_account_checked(
     let account = ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
         .await
         .map_err(|e| e.to_string())?;
+
+    #[cfg(not(test))]
+    match guard {
+        SwitchGuard::Manual => ensure_codex_not_running()?,
+        SwitchGuard::Current(_) => super::process::ensure_no_codex_sessions()?,
+    }
 
     // The network request may have taken seconds. Do not activate a deleted
     // account, clobber a later login, or save an outdated copy of the list.
@@ -990,7 +1007,7 @@ mod active_account_repair_tests {
         // Missing auth, then a login made outside Switcher: never overwritten.
         assert!(get_live_active_account_info().await.unwrap().is_none());
         assert!(
-            switch_account_if_current(target.id.clone(), source.id.clone())
+            switch_account_if_current(target.id.clone(), Some(source.id.clone()))
                 .await
                 .is_err()
         );
@@ -999,7 +1016,7 @@ mod active_account_repair_tests {
         std::fs::write(&path, other).unwrap();
         assert!(get_live_active_account_info().await.unwrap().is_none());
         assert!(
-            switch_account_if_current(target.id.clone(), source.id.clone())
+            switch_account_if_current(target.id.clone(), Some(source.id.clone()))
                 .await
                 .is_err()
         );
@@ -1008,7 +1025,29 @@ mod active_account_repair_tests {
         std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-source"}"#).unwrap();
         let live = get_live_active_account_info().await.unwrap().unwrap();
         assert_eq!(live.id, source.id);
-        switch_account_if_current(target.id.clone(), source.id)
+        switch_account_if_current(target.id.clone(), Some(source.id))
+            .await
+            .unwrap();
+        assert_eq!(load_accounts().unwrap().active_account_id, Some(target.id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_switch_retry_does_not_replace_an_external_login() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let target = StoredAccount::new_api_key("Target".into(), "sk-target".into());
+        save_accounts(&AccountsStore {
+            accounts: vec![target.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        let path = get_codex_auth_file().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-external"}"#).unwrap();
+        assert!(switch_account_if_current(target.id.clone(), None)
+            .await
+            .is_err());
+        std::fs::remove_file(path).unwrap();
+        switch_account_if_current(target.id.clone(), None)
             .await
             .unwrap();
         assert_eq!(load_accounts().unwrap().active_account_id, Some(target.id));
@@ -1023,8 +1062,10 @@ mod active_account_repair_tests {
         };
         save_accounts(&store).unwrap();
         let guard = crate::auth::acquire_auth_operation_lock().await.unwrap();
-        let mut pending =
-            std::pin::pin!(switch_account_if_current("target".into(), "source".into()));
+        let mut pending = std::pin::pin!(switch_account_if_current(
+            "target".into(),
+            Some("source".into())
+        ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
                 .await

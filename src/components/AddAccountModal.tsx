@@ -15,7 +15,8 @@ interface AddAccountModalProps {
   reloginAccount?: AccountInfo | null;
   masked?: boolean;
   isOpen: boolean;
-  onClose: () => void;
+  retrySwitch?: boolean;
+  onClose: (savedId?: string) => void;
   onImportFiles: (sources: FileSource[], name: string) => Promise<Addition | ImportReport>;
   onFinishReplacement: (id: string, confirm: boolean) => Promise<void>;
   onStartOAuth: (name: string, reauthAccountId?: string) => Promise<{ auth_url: string }>;
@@ -29,6 +30,7 @@ export function AddAccountModal({
   isOpen,
   reloginAccount,
   masked = false,
+  retrySwitch = false,
   onClose,
   onImportFiles,
   onFinishReplacement,
@@ -83,7 +85,7 @@ export function AddAccountModal({
     resetForm();
     if ("confirmation_id" in result) setReplacement(result);
     else if ("added" in result) setReport(result);
-    else onClose();
+    else onClose(result.id);
   };
 
   const handleReplace = async () => {
@@ -229,6 +231,7 @@ export function AddAccountModal({
         <div className="p-5 space-y-4">
           {reloginAccount && (
             <div className="space-y-2 text-sm text-gray-600 dark:text-gray-300">
+              {retrySwitch && <p>{t("Your login expired. After you sign in, Switcher will try switching once if Codex is still closed.")}</p>}
               <p>{t("Sign in as")} {masked ? t("this card's account") : <strong>{reloginAccount.email ?? reloginAccount.name}</strong>} {t("and select the same workspace.")}</p>
               <p>{t("Your saved account name and settings will be kept.")}</p>
               {reloginAccount.is_active && <p>{t("Close Codex or switch to another account first so Codex cannot overwrite the renewed login.")}</p>}

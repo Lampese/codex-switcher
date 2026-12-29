@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { t } from "./i18n";
+import { switchNeedsLogin, retryRenewedSwitch, type PendingSwitch } from "./lib/switchRetry";
 import { useQuotaAutoSwitch } from "./hooks/useQuotaAutoSwitch";
 import { AUTO_SWITCH_STORAGE_KEY, readAutoSwitchEnabled, runAutomaticDesktopSwitch } from "./lib/quotaAutoSwitch";
 import { useAccounts } from "./hooks/useAccounts";
@@ -266,7 +267,8 @@ function App() {
   const [providerWarmingAll, setProviderWarmingAll] = useState(false);
   const [providerOpeningApp, setProviderOpeningApp] = useState(false);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
-  const [reloginAccount, setReloginAccount] = useState<AccountInfo | null>(null);
+  const [relogin, setRelogin] = useState<{ account: AccountInfo; retry?: PendingSwitch } | null>(null);
+  const reloginAccount = relogin?.account ?? null;
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
     "slim_export"
@@ -616,6 +618,15 @@ function App() {
     };
   }, []);
 
+  const offerSwitchLogin = useCallback((accountId: string, error: unknown, reopenToken?: string | null) => {
+    if (!switchNeedsLogin(error) || isAddModalOpen || relogin) return false;
+    const account = accountsRef.current.find(item => item.id === accountId);
+    if (account?.auth_mode !== "chat_g_p_t") return false;
+    const sourceId = accountsRef.current.find(item => item.is_active)?.id ?? null;
+    setRelogin({ account, retry: { accountId, sourceId, reopenToken } });
+    return true;
+  }, [isAddModalOpen, relogin]);
+
   const handleSwitch = async (accountId: string) => {
     if (autoSwitcher.switching.current || forceCloseInFlightRef.current) return;
     autoSwitcher.cancelCheck();
@@ -634,6 +645,7 @@ function App() {
 
       await switchAccount(accountId);
     } catch (err) {
+      if (offerSwitchLogin(accountId, err)) return;
       console.error("Failed to switch account:", err);
       const latestProcessInfo = await checkProcesses();
       if (latestProcessInfo && !latestProcessInfo.can_switch) {
@@ -776,8 +788,14 @@ function App() {
             return;
           }
           autoSwitcher.cancelCheck();
-          const latestProcessInfo = await checkProcesses();
           const accountId = event.payload?.accountId;
+          if (accountId && switchNeedsLogin(event.payload.error)) {
+            if (!offerSwitchLogin(accountId, event.payload.error)) {
+              showWarmupToast(t("Re-login on the account card before switching."), true);
+            }
+            return;
+          }
+          const latestProcessInfo = await checkProcesses();
 
           if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
             setPendingSwitchAccountId(accountId);
@@ -792,6 +810,7 @@ function App() {
               setPendingSwitchAccountId(null);
               showWarmupToast(t("Switched account from tray."));
             } catch (err) {
+              if (offerSwitchLogin(accountId, err)) return;
               console.error("Failed to retry tray account switch:", err);
               showWarmupToast(t("Switch failed: {0}", formatWarmupError(err)), true);
             } finally {
@@ -832,7 +851,7 @@ function App() {
       unlistenAutoWarmup?.();
       unlistenCloseBehavior?.();
     };
-  }, [checkProcesses, formatWarmupError, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
+  }, [checkProcesses, formatWarmupError, offerSwitchLogin, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
 
   const handleCloseBehaviorChoice = useCallback(
     async (mode: DockDisplayMode) => {
@@ -870,6 +889,7 @@ function App() {
     let preparedRecoveryCount = 0;
     let reopened = false;
     let closeStarted = false;
+    let reopenAfterLogin: string | null = null;
     setIsCompletingForceClose(true);
     try {
       if (accountId && autoResumeSessions && shouldReopen) {
@@ -894,6 +914,7 @@ function App() {
         return;
       }
 
+      reopenAfterLogin = result.reopenToken;
       await finishForceClose(
         { canSwitch: true, reopenToken: result.reopenToken },
         accountId ? async () => {
@@ -935,6 +956,7 @@ function App() {
       }
       // The target is cleared below, so an open dialog would only close Codex.
       setForceCloseConfirmOpen(false);
+      if (accountId && offerSwitchLogin(accountId, err, reopenAfterLogin)) return;
       console.error("Failed to close Codex and switch account:", err);
       showWarmupToast(closeStarted
         ? t("Switch failed after closing Codex: {0}", formatWarmupError(err))
@@ -945,6 +967,36 @@ function App() {
       setIsCompletingForceClose(false);
       forceCloseInFlightRef.current = false;
       void checkProcesses();
+    }
+  };
+
+  const finishAccountDialog = async (savedId?: string) => {
+    const retry = relogin?.retry;
+    setIsAddModalOpen(false);
+    setRelogin(null);
+    if (!retry || !savedId) return;
+    try {
+      setSwitchingId(retry.accountId);
+      const switched = await retryRenewedSwitch(retry, savedId, checkProcesses, switchAccount);
+      if (!switched) {
+        showWarmupToast(t("Login saved. Switch manually after checking that Codex is closed."), true);
+        return;
+      }
+      showWarmupToast(t("Login saved and account switched."));
+      if (retry.reopenToken) {
+        try {
+          await invokeBackend("reopen_closed_codex_desktop", {
+            ...desktopReopenArgs(retry.reopenToken), recoverGoals: false, expectedAccountId: savedId,
+          });
+        } catch (err) {
+          showWarmupToast(t("Account switched. Could not reopen Codex. {0}", formatWarmupError(err)), true);
+        }
+      }
+    } catch (err) {
+      showWarmupToast(t("Login saved. Switch failed: {0}", formatWarmupError(err)), true);
+    } finally {
+      setSwitchingId(null);
+      void loadAccounts().then(refreshUsage).catch(() => {});
     }
   };
 
@@ -2103,7 +2155,7 @@ function App() {
           renderCard={(account) => (
             <AccountCard
               account={account}
-              onRelogin={() => setReloginAccount(account)}
+              onRelogin={() => setRelogin({ account })}
               onSwitch={() => handleSwitch(account.id)}
               onWarmup={() => handleWarmupAccount(account.id, account.name)}
               onDelete={() => handleDelete(account.id)}
@@ -2278,11 +2330,12 @@ function App() {
         isOpen={isAddModalOpen || reloginAccount !== null}
         reloginAccount={accounts.find((account) => account.id === reloginAccount?.id) ?? reloginAccount}
         masked={accounts.find(account => account.id === reloginAccount?.id)?.is_masked ?? reloginAccount?.is_masked}
-        onClose={() => { setIsAddModalOpen(false); setReloginAccount(null); }}
+        retrySwitch={!!relogin?.retry}
+        onClose={finishAccountDialog}
         onImportFiles={importFromFiles}
         onFinishReplacement={finishReplacement}
         onStartOAuth={startOAuthLogin}
-        onCompleteOAuth={completeOAuthLogin}
+        onCompleteOAuth={() => completeOAuthLogin(!!relogin?.retry)}
         onCancelOAuth={cancelOAuthLogin}
       />
 
