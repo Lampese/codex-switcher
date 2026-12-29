@@ -40,7 +40,7 @@ const FULL_KDF_ITERATIONS: u32 = 210_000;
 const FULL_PRESET_PASSPHRASE: &str = "gT7kQ9mV2xN4pL8sR1dH6zW3cB5yF0uJ_aE7nK2tP9vM4rX1";
 
 const MAX_IMPORT_JSON_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_IMPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_IMPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const SLIM_IMPORT_CONCURRENCY: usize = 6;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

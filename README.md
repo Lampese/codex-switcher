@@ -99,19 +99,49 @@ The built application will be in `src-tauri/target/release/bundle/`.
 
 ### Run the Dashboard in a Browser
 
-You can also serve the built dashboard over HTTP instead of opening the Tauri shell.
+Run `pnpm lan` and open [the local dashboard](http://127.0.0.1:3210).
+By default, `codex-web` listens only on `127.0.0.1:3210`. Local clients
+can manage accounts and processes without signing in unless you set a token.
+Set one on shared machines.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `CODEX_SWITCHER_WEB_HOST` | Bind address, default `127.0.0.1` |
+| `CODEX_SWITCHER_WEB_PORT` | HTTP port, default `3210` |
+| `CODEX_SWITCHER_WEB_TOKEN` | Shared [Bearer token](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1), required for every non-loopback bind |
+
+For remote access, generate a long random token in a password manager
+(for example, 64 random hex digits). Set it on the server even when
+forwarding a loopback port. In Bash or Zsh, enter it at a hidden prompt
+to keep it out of shell history.
 
 ```bash
-# Build the frontend and start the web server on 0.0.0.0:3210
-pnpm lan
+(
+  printf 'Enter dashboard token '
+  read -rs CODEX_SWITCHER_WEB_TOKEN
+  echo
+  export CODEX_SWITCHER_WEB_TOKEN
+  pnpm lan
+)
 ```
 
-Optional environment variables:
+**Use an encrypted tunnel or a TLS-terminating proxy.** The server itself
+speaks plain HTTP. Keep its port off untrusted networks. For example,
+keep the default bind address and run
+`ssh -N -L 127.0.0.1:3210:127.0.0.1:3210 user@server` on your client.
+A reverse proxy must preserve the original `Host` (including any non-default
+port) and forward `Authorization` without logging it.
 
-- `CODEX_SWITCHER_WEB_HOST` to override the bind host
-- `CODEX_SWITCHER_WEB_PORT` to override the port
+Enter the token on the unlock screen. Switcher keeps it in page memory.
+Choose **Menu → Lock dashboard** or reload the tab to clear it. Restart
+the server with a new token to revoke the old one.
 
-The browser dashboard serves the same UI and backend actions through `/api/invoke/*`, which makes it usable over LAN, Tailscale, or a remote host tunnel when you expose the chosen port safely.
+API clients must send JSON with `Content-Type: application/json` to
+`POST /api/invoke/{command}`. When configured, send the token in
+`Authorization: Bearer <token>`, never in the URL. Use `GET /api/session` to
+check access. `GET /api/health` remains public and returns only a liveness
+check. Requests are limited to 2 MiB. The browser splits encrypted backups
+up to 8 MiB into smaller requests, with one active upload at a time.
 
 ## Recovering the Codex account list
 

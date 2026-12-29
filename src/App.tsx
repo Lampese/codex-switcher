@@ -8,6 +8,7 @@ import { useClaudeAutoWarmup } from "./hooks/useClaudeAutoWarmup";
 import { useProviderTimedWarmup } from "./hooks/useProviderTimedWarmup";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
+import { canLockWebSession, lockWebSession } from "./lib/webSession";
 import { AccountRecovery } from "./components/AccountRecovery";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
 import { SettingsModal } from "./components/SettingsModal";
@@ -232,6 +233,7 @@ function App() {
   const [pickedTab, setActiveProvider] = useState<ProviderTab | null>(null);
   const activeProvider = pickedTab ?? onlyAppTab ?? "codex";
   useEffect(() => {
+    if (!isTauriRuntime()) return;
     void invokeBackend<ProviderTab | null>("get_only_app_tab", { usesAntigravity: readsQuotaAlone() })
       .then(setOnlyAppTab)
       .catch(() => {});
@@ -1862,6 +1864,14 @@ function App() {
                         {themeMode === "dark" ? "☾ Dark" : "☀ Light"}
                       </span>
                     </button>
+                    {canLockWebSession() && (
+                      <button
+                        onClick={lockWebSession}
+                        className="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      >
+                        Lock dashboard
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

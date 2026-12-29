@@ -1,13 +1,28 @@
-use std::fs;
+mod access;
+#[cfg(test)]
+mod tests;
+mod upload;
+
+use std::net::ToSocketAddrs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
+use axum::{
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path as RoutePath, State},
+    http::{header, HeaderValue, StatusCode, Uri},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
-use tokio::runtime::Runtime;
+use tokio::{net::TcpListener, runtime::Runtime};
+
+use access::{WebAccess, MAX_REQUEST_BYTES};
+use upload::BackupUpload;
 
 use crate::commands::{
     add_account_from_auth_json_text, add_account_from_file, cancel_login, check_codex_processes,
@@ -70,91 +85,118 @@ struct UploadAuthJsonArgs {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UploadEncryptedArgs {
-    #[serde(alias = "contents_base64")]
-    contents_base64: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct FileImportArgs {
     path: String,
     name: String,
 }
 
-pub fn run_lan_server(host: &str, port: u16) -> anyhow::Result<()> {
-    let address = format!("{host}:{port}");
-    let server = Server::http(&address)
-        .map_err(|err| anyhow::anyhow!("Failed to bind HTTP server on {address}: {err}"))?;
-    let runtime = Runtime::new().context("Failed to start async runtime")?;
+pub fn run_lan_server(host: &str, port: u16, token: Option<String>) -> anyhow::Result<()> {
+    // Resolve once so the address that passes the access check is the one we bind.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let address = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .context("No address for Web host")?;
+    let access = WebAccess::new(address.ip(), token.as_deref())?;
+    drop(token);
     let dist_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("dist");
 
-    println!("Codex Switcher web server listening on http://{address}");
-    println!("Serving static files from {}", dist_dir.display());
-
-    serve(&server, &runtime, &dist_dir);
-    Ok(())
+    Runtime::new()
+        .context("Failed to start async runtime")?
+        .block_on(async {
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("Failed to bind HTTP server on {address}"))?;
+            println!(
+                "Codex Switcher web server listening on http://{}",
+                listener.local_addr()?
+            );
+            println!("Serving static files from {}", dist_dir.display());
+            if !address.ip().is_loopback() {
+                eprintln!("Remote access requires an encrypted tunnel or a TLS-terminating proxy. This listener uses plain HTTP.");
+            }
+            axum::serve(listener, router(dist_dir, access)).await?;
+            Ok(())
+        })
 }
 
 /// Keep Web command ordering independent of the shared storage locks.
 /// Only cancelling a login and waiting for its browser step skip the queue.
 pub(crate) static COMMAND_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(crate) fn serve(server: &Server, runtime: &Runtime, dist_dir: &Path) {
-    std::thread::scope(|scope| {
-        for request in server.incoming_requests() {
-            scope.spawn(move || {
-                if let Err(error) = handle_request(request, runtime, dist_dir) {
-                    eprintln!("[web] request failed: {error:#}");
-                }
-            });
-        }
-    });
+fn router(dist_dir: PathBuf, access: WebAccess) -> Router {
+    let protected = Router::new()
+        .route("/session", get(health))
+        .route("/invoke/{command}", post(invoke))
+        .with_state(BackupUpload::default())
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .layer(middleware::from_fn_with_state(access, access::guard));
+
+    let api = protected
+        .route("/health", get(health))
+        .fallback(|| async { api_error(StatusCode::NOT_FOUND, "Unknown API route") })
+        .layer(middleware::map_response(
+            |mut response: Response| async move {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            },
+        ));
+
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(get(serve_static).with_state(dist_dir))
 }
 
-fn handle_request(mut request: Request, runtime: &Runtime, dist_dir: &Path) -> anyhow::Result<()> {
-    let method = request.method().clone();
-    let url = request.url().to_string();
-
-    if method == Method::Get && url == "/api/health" {
-        respond_json(request, StatusCode(200), &json!({ "ok": true }))?;
-        return Ok(());
-    }
-
-    if method == Method::Post && url.starts_with("/api/invoke/") {
-        let command = url.trim_start_matches("/api/invoke/");
-        let payload = parse_request_json(&mut request)?;
-        let result = runtime.block_on(async {
-            let _queued = match command {
-                "cancel_login" | "complete_login" => None,
-                _ => Some(COMMAND_QUEUE.lock().await),
-            };
-            invoke_web_command(command, payload).await
-        });
-        match result {
-            Ok(value) => respond_json(request, StatusCode(200), &value)?,
-            Err(error) => respond_json(request, StatusCode(400), &json!({ "error": error }))?,
-        }
-        return Ok(());
-    }
-
-    if method == Method::Get {
-        serve_static(request, dist_dir, &url)?;
-        return Ok(());
-    }
-
-    respond_text(
-        request,
-        StatusCode(405),
-        "Method Not Allowed",
-        "text/plain; charset=utf-8",
-    )?;
-    Ok(())
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true }))
 }
 
-async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, String> {
+fn api_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+async fn invoke(
+    State(upload): State<BackupUpload>,
+    RoutePath(command): RoutePath<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    // Axum bounds the byte stream before deserializing, including chunked bodies.
+    let payload = match payload {
+        Ok(Json(payload)) => payload,
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request exceeds 2 MiB");
+        }
+        Err(error) => return api_error(error.status(), "Invalid JSON request"),
+    };
+    // A tab closing or locking must not interrupt an accepted command halfway
+    // through a credential refresh or leave a pending OAuth login without a receiver.
+    let result = tokio::spawn(async move {
+        let _queued = match command.as_str() {
+            "cancel_login" | "complete_login" => None,
+            _ => Some(COMMAND_QUEUE.lock().await),
+        };
+        invoke_web_command(&command, payload, &upload).await
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => api_error(StatusCode::BAD_REQUEST, &error),
+        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "Web command failed"),
+    }
+}
+
+async fn invoke_web_command(
+    command: &str,
+    payload: Value,
+    upload: &BackupUpload,
+) -> Result<Value, String> {
     match command {
         "list_accounts" => to_json(list_accounts().await?),
         "preview_account_recovery" => to_json(crate::commands::preview_account_recovery().await?),
@@ -220,13 +262,12 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
             let encoded = STANDARD.encode(export_accounts_full_encrypted_bytes().await?);
             to_json(encoded)
         }
-        "import_accounts_full_encrypted_bytes" => {
-            let args: UploadEncryptedArgs = parse_args(payload)?;
-            let bytes = STANDARD
-                .decode(args.contents_base64)
-                .map_err(|error| format!("Failed to decode uploaded backup: {error}"))?;
-            to_json(import_accounts_full_encrypted_bytes(bytes).await?)
-        }
+        "import_accounts_full_encrypted_bytes" => match upload.receive(parse_args(payload)?)? {
+            upload::Received::Pending(id) => Ok(json!({ "uploadId": id })),
+            upload::Received::Complete(bytes) => {
+                to_json(import_accounts_full_encrypted_bytes(bytes).await?)
+            }
+        },
         "get_masked_account_ids" => to_json(get_masked_account_ids().await?),
         "set_masked_account_ids" => {
             let args: MaskedIdsArgs = parse_args(payload)?;
@@ -248,20 +289,6 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
     }
 }
 
-fn parse_request_json(request: &mut Request) -> anyhow::Result<Value> {
-    let mut body = String::new();
-    request
-        .as_reader()
-        .read_to_string(&mut body)
-        .context("Failed to read request body")?;
-
-    if body.trim().is_empty() {
-        return Ok(json!({}));
-    }
-
-    serde_json::from_str(&body).context("Failed to parse request JSON")
-}
-
 fn parse_args<T>(value: Value) -> Result<T, String>
 where
     T: DeserializeOwned,
@@ -276,81 +303,38 @@ where
     serde_json::to_value(value).map_err(|error| format!("Failed to serialize response: {error}"))
 }
 
-fn serve_static(request: Request, dist_dir: &Path, url: &str) -> anyhow::Result<()> {
-    let requested = if url == "/" {
-        PathBuf::from("index.html")
-    } else {
-        sanitize_path(url)?
+async fn serve_static(State(dist_dir): State<PathBuf>, uri: Uri) -> Response {
+    let path = Path::new(uri.path().trim_start_matches('/'));
+    if path
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut candidate = dist_dir.join(path);
+    if path.extension().is_none()
+        && !tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+    {
+        candidate = dist_dir.join("index.html");
+    }
+    let Ok(data) = tokio::fs::read(&candidate).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let candidate = dist_dir.join(&requested);
-
-    if candidate.is_file() {
-        return serve_file(request, candidate);
-    }
-
-    if requested.extension().is_some() {
-        respond_text(
-            request,
-            StatusCode(404),
-            "Not Found",
-            "text/plain; charset=utf-8",
-        )?;
-        return Ok(());
-    }
-
-    serve_file(request, dist_dir.join("index.html"))
-}
-
-fn sanitize_path(url: &str) -> anyhow::Result<PathBuf> {
-    let path = url.split('?').next().unwrap_or("/");
-    let raw = path.trim_start_matches('/');
-    let candidate = Path::new(raw);
-
-    for component in candidate.components() {
-        match component {
-            Component::Normal(_) => {}
-            _ => anyhow::bail!("Invalid request path"),
-        }
-    }
-
-    Ok(candidate.to_path_buf())
-}
-
-fn serve_file(request: Request, path: PathBuf) -> anyhow::Result<()> {
-    let data = fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let mime = mime_type_for_path(&path);
-    let response = Response::from_data(data)
-        .with_header(header("Content-Type", mime)?)
-        .with_header(header("Cache-Control", "no-cache")?);
-    request.respond(response)?;
-    Ok(())
-}
-
-fn respond_json(request: Request, status: StatusCode, payload: &Value) -> anyhow::Result<()> {
-    let response = Response::from_string(serde_json::to_string(payload)?)
-        .with_status_code(status)
-        .with_header(header("Content-Type", "application/json; charset=utf-8")?);
-    request.respond(response)?;
-    Ok(())
-}
-
-fn respond_text(
-    request: Request,
-    status: StatusCode,
-    body: &str,
-    content_type: &str,
-) -> anyhow::Result<()> {
-    let response = Response::from_string(body.to_string())
-        .with_status_code(status)
-        .with_header(header("Content-Type", content_type)?);
-    request.respond(response)?;
-    Ok(())
-}
-
-fn header(name: &str, value: &str) -> anyhow::Result<Header> {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).map_err(|_| {
-        anyhow::anyhow!("Failed to create header {name}: invalid header value `{value}`")
-    })
+    (
+        [
+            (header::CONTENT_TYPE, mime_type_for_path(&candidate)),
+            (header::CACHE_CONTROL, "no-cache"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        data,
+    )
+        .into_response()
 }
 
 fn mime_type_for_path(path: &Path) -> &'static str {
@@ -373,4 +357,17 @@ fn mime_type_for_path(path: &Path) -> &'static str {
         "webp" => "image/webp",
         _ => "application/octet-stream",
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_server(token: Option<&str>) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let access = WebAccess::new(address.ip(), token).unwrap();
+    let app = router(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist"),
+        access,
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), task)
 }
