@@ -6,6 +6,7 @@ import { KEEP_MINIMIZED_STORAGE_KEY, readKeepMinimized, type DesktopReopenPrefer
 import type { CodexClosePreference } from "../lib/codexClosePreference";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import type { useDesktopReopen } from "../hooks/useDesktopReopen";
+import { Modal } from "./Modal";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
 import { readCarryChats, writeCarryChats } from "../lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
@@ -26,7 +27,7 @@ interface CloseChoices {
   reopen: ReturnType<typeof useDesktopReopen>;
 }
 
-const SELECT_CLASS_NAME = "w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
+const SELECT_CLASS_NAME = "h-10 w-full min-w-0 truncate rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
 
 function SectionHeading({ children }: { children: string }) {
   return (
@@ -210,13 +211,44 @@ export function SettingsModal({
     void changeDisplaySetting("set_tray_title", { title: { ...trayTitle, ...change } });
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-      <div role="dialog" aria-modal="true" aria-labelledby="settings-title" className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
-        <div className="p-5 border-b border-gray-100 dark:border-gray-800">
+    <Modal labelledBy="settings-title" onCancel={saving ? undefined : onClose}>
+      <div className="flex max-h-[min(90dvh,48rem)] flex-col">
+        <div className="shrink-0 px-5 py-3 border-b border-gray-100 dark:border-gray-800">
           <h2 id="settings-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">{t("Settings")}</h2>
         </div>
-        <div className="p-5 space-y-3 max-h-[65vh] overflow-y-auto">
+        <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain p-5 [overflow-wrap:anywhere]">
           <SectionHeading>{t("General Settings")}</SectionHeading>
+          <div className="grid gap-3 min-[500px]:grid-cols-2">
+            <div className="min-w-0 space-y-1.5">
+              <label htmlFor="ui-language" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Language")}</label>
+              <select
+                id="ui-language"
+                value={language}
+                className={SELECT_CLASS_NAME}
+                onChange={(event) => {
+                  const request = ++languageRequest.current;
+                  setLanguageError(false);
+                  void setLanguage(preference(event.target.value)).catch(() => {
+                    if (request === languageRequest.current) setLanguageError(true);
+                  });
+                }}
+              >
+                <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
+                {languages.map(([code, name]) => (
+                  <option key={code} value={code}>{languageOptionName(code, name)}</option>
+                ))}
+              </select>
+            </div>
+            <div className="min-w-0 space-y-1.5">
+              <label htmlFor="clock-format" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Time format")}</label>
+              <select id="clock-format" className={SELECT_CLASS_NAME} value={clockFormat} onChange={(event) => setClockFormat(event.target.value)}>
+                <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
+                <option value="h12">{t("12-hour (1:30 PM)")}</option>
+                <option value="h23">{t("24-hour (13:30)")}</option>
+              </select>
+            </div>
+          </div>
+          {languageError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{t("Could not save language.")}</p>}
           {desktop && (
             <>
               {displaySettings ? (
@@ -314,8 +346,8 @@ export function SettingsModal({
                 </>
               ) : !error && <p className="text-sm text-gray-500 dark:text-gray-400">{t("Loading display settings...")}</p>}
               {error && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{t("Could not update display settings:")} {error}</p>}
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-[1_1_12rem]">
                   <p className="text-sm font-medium text-gray-900 dark:text-gray-100">{t("App updates")}</p>
                   <p className="text-xs text-gray-500 dark:text-gray-400">
                     {appVersion ? `${t("Version")} v${appVersion}. ` : ""}{t("Checks automatically on launch and every 6 hours.")}
@@ -328,31 +360,6 @@ export function SettingsModal({
               </div>
             </>
           )}
-          <label htmlFor="ui-language" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Language")}</label>
-          <select
-            id="ui-language"
-            value={language}
-            className={SELECT_CLASS_NAME}
-            onChange={(event) => {
-              const request = ++languageRequest.current;
-              setLanguageError(false);
-              void setLanguage(preference(event.target.value)).catch(() => {
-                if (request === languageRequest.current) setLanguageError(true);
-              });
-            }}
-          >
-            <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
-            {languages.map(([code, name]) => (
-              <option key={code} value={code}>{languageOptionName(code, name)}</option>
-            ))}
-          </select>
-          <label htmlFor="clock-format" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Time format")}</label>
-          <select id="clock-format" className={SELECT_CLASS_NAME} value={clockFormat} onChange={(event) => setClockFormat(event.target.value)}>
-            <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
-            <option value="h12">{t("12-hour (1:30 PM)")}</option>
-            <option value="h23">{t("24-hour (13:30)")}</option>
-          </select>
-          {languageError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{t("Could not save language.")}</p>}
           {tab === "codex" && (
             <>
               <SectionHeading>{t("Codex Settings")}</SectionHeading>
@@ -432,10 +439,10 @@ export function SettingsModal({
             </p>
           )}
         </div>
-        <div className="flex justify-end p-5 border-t border-gray-100 dark:border-gray-800">
+        <div className="flex shrink-0 justify-end px-5 py-3 border-t border-gray-100 dark:border-gray-800">
           <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 disabled:opacity-50">{t("Done")}</button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

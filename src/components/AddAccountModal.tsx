@@ -299,7 +299,7 @@ export function AddAccountModal({
             ref={openButton}
             onClick={login ? openLink : activeTab === "oauth" ? handleOAuthLogin : handleImportFile}
             disabled={loading}
-            className="flex-[1.5] px-2 py-2.5 text-sm font-medium rounded-lg bg-gray-900 sm:flex-1 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
+            className="flex-[2] px-2 py-2.5 text-sm font-medium rounded-lg bg-gray-900 sm:flex-1 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
           >
             {login ? t("Open sign-in page") : loading
               ? t("Please wait...")

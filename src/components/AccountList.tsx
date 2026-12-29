@@ -185,7 +185,7 @@ export function AccountList<T extends ListedAccount>({
   if (error) {
     if (renderError) return <>{renderError(error)}</>;
     return (
-      <div className="text-center py-20">
+      <div className="text-center py-6 min-[720px]:py-16 [@media(max-height:36rem)]:py-2">
         <div className="text-red-600 dark:text-red-300 mb-2">{t("Failed to load")} {accountsLabel}</div>
         <p className="text-sm text-gray-500 dark:text-gray-400 break-words">{error}</p>
       </div>
@@ -194,14 +194,17 @@ export function AccountList<T extends ListedAccount>({
 
   if (accounts.length === 0) {
     return (
-      <div className="text-center py-20">
+      <div className="text-center py-6 min-[720px]:py-16 [@media(max-height:36rem)]:py-2">
         <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
-          <span className="text-3xl">👤</span>
+          <svg className="size-8 text-gray-500 dark:text-gray-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+            <circle cx="12" cy="8" r="4" />
+            <path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1" />
+          </svg>
         </div>
         <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
           {t("No accounts configured")}
         </h2>
-        <p className="text-gray-500 dark:text-gray-400 mb-6">{t(emptyHint)}</p>
+        <p className="mx-auto mb-5 max-w-sm text-balance text-sm text-gray-500 dark:text-gray-400">{t(emptyHint)}</p>
         <button
           onClick={onAdd}
           className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
@@ -284,7 +287,7 @@ export function AccountList<T extends ListedAccount>({
         <section>
           <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
             <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-              {activeAccount ? t("Other Accounts (") : t("Accounts (")}{
+              {activeAccount ? t("Other Accounts") : t("Accounts")} ({
                 normalizedQuery
                   ? `${visibleOtherAccounts.length}${t(" of ")}${otherAccounts.length}`
                   : otherAccounts.length
