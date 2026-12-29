@@ -38,6 +38,22 @@ use tauri::Emitter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Apply visibility before creating the webview to avoid flashing the main
+    // window at login. A hidden tray or unreadable settings always shows it.
+    let mut context = tauri::generate_context!();
+    #[cfg(desktop)]
+    if auth::load_app_settings().is_ok_and(|settings| commands::should_start_minimized(&settings)) {
+        if let Some(main) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+        {
+            main.visible = false;
+            main.focus = false;
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -47,6 +63,12 @@ pub fn run() {
             {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
+                if let Err(error) = app.handle().plugin(tauri_plugin_autostart::init(
+                    tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                    None,
+                )) {
+                    eprintln!("Launch at login unavailable: {error}");
+                }
                 if let Err(error) = language::initialize() {
                     eprintln!("Failed to initialize language: {error}");
                 }
@@ -81,6 +103,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_display_settings,
+            commands::set_start_minimized,
+            commands::set_launch_at_login,
             commands::set_tray_display_mode,
             commands::set_tray_title,
             commands::select_tray_tab,
@@ -164,7 +188,7 @@ pub fn run() {
             provider_kill_processes,
             provider_open_app,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|_app, _event| {
             #[cfg(target_os = "macos")]

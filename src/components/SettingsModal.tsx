@@ -15,7 +15,10 @@ import { hasTrayAppChoice, toggleTrayApp, type TrayTitle } from "../lib/trayTitl
 import type { DockDisplayMode, ProviderTab } from "../types";
 
 type TrayDisplayMode = "icon_and_session" | "active_usage_text" | "hidden";
+type DisplayUpdateError = "launch" | "minimized" | "display";
 interface DisplaySettings {
+  launch_at_login: boolean | null;
+  start_minimized: boolean;
   tray_display_mode: TrayDisplayMode;
   dock_display_mode: DockDisplayMode | null;
   tray_title: TrayTitle | null;
@@ -111,7 +114,7 @@ export function SettingsModal({
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [appVersion, setAppVersion] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<DisplayUpdateError | "read" | null>(null);
   const [keepMinimized, setKeepMinimized] = useState(readKeepMinimized);
   const [minimizedError, setMinimizedError] = useState(false);
   const [carryChats, setCarryChats] = useState(readCarryChats);
@@ -155,16 +158,20 @@ export function SettingsModal({
     onClose();
   };
 
-  const loadDisplaySettings = useCallback(async () => {
+  const loadDisplaySettings = useCallback(async (
+    check?: (settings: DisplaySettings) => DisplayUpdateError | null,
+  ) => {
     const currentRequest = ++requestId.current;
     try {
       const settings = await invokeBackend<DisplaySettings>("get_display_settings");
       if (currentRequest === requestId.current) {
         setDisplaySettings(settings);
-        setError(null);
+        setError(check?.(settings) ?? null);
       }
-    } catch (err) {
-      if (currentRequest === requestId.current) setError(String(err));
+    } catch {
+      if (currentRequest !== requestId.current) return;
+      setDisplaySettings(null);
+      setError("read");
     }
   }, []);
 
@@ -181,8 +188,8 @@ export function SettingsModal({
         unlisten = stop;
         void loadDisplaySettings();
       }
-    }).catch((err) => {
-      if (!disposed) setError(String(err));
+    }).catch(() => {
+      if (!disposed) void loadDisplaySettings();
     });
     return () => {
       disposed = true;
@@ -198,9 +205,17 @@ export function SettingsModal({
       await invokeBackend(command, args);
       // Changing tray visibility can also adjust the Dock mode, and vice versa.
       await loadDisplaySettings();
-    } catch (err) {
-      requestId.current += 1;
-      setError(String(err));
+    } catch {
+      // The OS may have applied the change even when verification failed.
+      await loadDisplaySettings((actual) => {
+        if (command === "set_launch_at_login") {
+          return actual.launch_at_login === args.enabled ? null : "launch";
+        }
+        if (command === "set_start_minimized") {
+          return actual.start_minimized === args.enabled ? null : "minimized";
+        }
+        return "display";
+      });
     } finally {
       setSaving(false);
     }
@@ -253,33 +268,84 @@ export function SettingsModal({
             <>
               {displaySettings ? (
                 <>
-                  <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Tray")}</label>
-                  <select
-                    id="tray-display-mode"
-                    value={displaySettings.tray_display_mode}
-                    disabled={saving}
-                    onChange={(event) => void changeDisplaySetting("set_tray_display_mode", { mode: event.target.value })}
-                    className={SELECT_CLASS_NAME}
-                  >
-                    <option value="icon_and_session">{t("Icon + Usage")}</option>
-                    <option value="active_usage_text">{t("Usage Only")}</option>
-                    <option value="hidden">{t("Hidden")}</option>
-                  </select>
-                  {trayTitle && (
-                    <>
-                      <label htmlFor="tray-limits" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Limits in the tray")}</label>
-                      <select
-                        id="tray-limits"
-                        value={trayTitle.limits}
+                  <div className="grid gap-x-3 gap-y-1 min-[500px]:grid-cols-2">
+                    <label className="flex min-h-8 items-center gap-2 text-sm text-gray-900 dark:text-gray-100">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 shrink-0 accent-orange-600"
+                        checked={displaySettings.launch_at_login === true}
+                        disabled={saving || displaySettings.launch_at_login === null}
+                        aria-describedby={displaySettings.launch_at_login === null || error === "launch" ? "launch-note" : undefined}
+                        onChange={event => void changeDisplaySetting("set_launch_at_login", { enabled: event.target.checked })}
+                      />
+                      {t("Launch at login")}
+                    </label>
+                    <label className="flex min-h-8 items-center gap-2 text-sm text-gray-900 dark:text-gray-100">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 shrink-0 accent-orange-600"
+                        checked={displaySettings.start_minimized}
                         disabled={saving}
-                        onChange={(event) => changeTrayTitle({ limits: event.target.value as TrayTitle["limits"] })}
+                        aria-describedby={error === "minimized" ? "minimized-note" : undefined}
+                        onChange={event => void changeDisplaySetting("set_start_minimized", { enabled: event.target.checked })}
+                      />
+                      {t("Start minimized to tray")}
+                    </label>
+                    {displaySettings.launch_at_login === null ? (
+                      <p id="launch-note" className="col-span-full text-xs text-amber-800 dark:text-amber-300">
+                        {t("Launch at login is unavailable on this system.")}
+                      </p>
+                    ) : error === "launch" && (
+                      <p id="launch-note" role="alert" className="col-span-full text-sm text-red-600 dark:text-red-300">
+                        {t("Could not change launch at login. Check your system settings.")}
+                      </p>
+                    )}
+                    {error === "minimized" && (
+                      <p id="minimized-note" role="alert" className="col-span-full text-sm text-red-600 dark:text-red-300">
+                        {t("Could not save the startup window preference. Try again.")}
+                      </p>
+                    )}
+                    {displaySettings.tray_display_mode === "hidden" && displaySettings.start_minimized && (
+                      <p role="status" className="col-span-full text-xs text-gray-600 dark:text-gray-400">
+                        {t("When the tray icon is hidden, Switcher opens the main window at startup.")}
+                      </p>
+                    )}
+                  </div>
+                  <div className={trayTitle ? "grid gap-3 min-[500px]:grid-cols-2" : ""}>
+                    <div className="min-w-0 space-y-1.5">
+                      <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Tray")}</label>
+                      <select
+                        id="tray-display-mode"
+                        value={displaySettings.tray_display_mode}
+                        disabled={saving}
+                        onChange={(event) => void changeDisplaySetting("set_tray_display_mode", { mode: event.target.value })}
                         className={SELECT_CLASS_NAME}
                       >
-                        <option value="auto">{t("Automatic")}</option>
-                        <option value="session">{t("5-hour")}</option>
-                        <option value="week">{t("Weekly")}</option>
-                        <option value="both">{t("5-hour and weekly")}</option>
+                        <option value="icon_and_session">{t("Icon + Usage")}</option>
+                        <option value="active_usage_text">{t("Usage Only")}</option>
+                        <option value="hidden">{t("Hidden")}</option>
                       </select>
+                    </div>
+                    {trayTitle && (
+                      <div className="min-w-0 space-y-1.5">
+                        <label htmlFor="tray-limits" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Limits in the tray")}</label>
+                        <select
+                          id="tray-limits"
+                          value={trayTitle.limits}
+                          disabled={saving}
+                          onChange={(event) => changeTrayTitle({ limits: event.target.value as TrayTitle["limits"] })}
+                          className={SELECT_CLASS_NAME}
+                        >
+                          <option value="auto">{t("Automatic")}</option>
+                          <option value="session">{t("5-hour")}</option>
+                          <option value="week">{t("Weekly")}</option>
+                          <option value="both">{t("5-hour and weekly")}</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  {trayTitle && (
+                    <>
                       {hasTrayAppChoice(trayTitle, displaySettings.tray_apps) && (
                         <>
                           <label htmlFor="tray-apps" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Apps in the tray")}</label>
@@ -345,7 +411,13 @@ export function SettingsModal({
                   )}
                 </>
               ) : !error && <p className="text-sm text-gray-500 dark:text-gray-400">{t("Loading display settings...")}</p>}
-              {error && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{t("Could not update display settings:")} {error}</p>}
+              {error === "read" && (
+                <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red-600 dark:text-red-300">
+                  {t("Could not load display settings.")}
+                  <button className="font-medium underline" onClick={() => void loadDisplaySettings()}>{t("Retry")}</button>
+                </div>
+              )}
+              {error === "display" && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{t("Could not save display settings. Try again.")}</p>}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0 flex-[1_1_12rem]">
                   <p className="text-sm font-medium text-gray-900 dark:text-gray-100">{t("App updates")}</p>

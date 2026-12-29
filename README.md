@@ -30,6 +30,7 @@
 - **Manual Reset Credits** – See available manual reset credits beside each account plan badge, with the closest expiry highlighted as it approaches
 - **Automatic Warm-Up** – Warm up one account or all accounts manually, after each 5-hour reset window, or at specific scheduled times of day
 - **System Tray Controls** – Use the tray popup to switch accounts, inspect quota and active-account stats, refresh usage, open the main window, or quit the app
+- **Startup** – In desktop settings, launch at login and start minimized to the tray are independent options. Both default to off. If the tray is hidden, startup still shows the main window.
 - **Tray Display Modes** – Show the usage next to the app icon, the usage alone, or no tray icon. On macOS and Linux, choose which apps (`GPT 88% · CLD 96% · AGY 70%`) and which limits it shows
 - **macOS Dock Control** – Keep Codex Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry

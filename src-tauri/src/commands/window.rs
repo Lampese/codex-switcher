@@ -101,6 +101,9 @@ pub fn quit_app(app: AppHandle) {
 
 #[derive(serde::Serialize)]
 pub struct DisplaySettings {
+    // Read the OS registration directly. A user can change it outside Switcher.
+    launch_at_login: Option<bool>,
+    start_minimized: bool,
     tray_display_mode: TrayDisplayMode,
     dock_display_mode: Option<DockDisplayMode>,
     /// `None` on Windows, which shows no text next to the icon.
@@ -125,9 +128,13 @@ fn tray_apps() -> Vec<TrayApp> {
 }
 
 #[tauri::command]
-pub fn get_display_settings() -> Result<DisplaySettings, String> {
+pub fn get_display_settings(app: AppHandle) -> Result<DisplaySettings, String> {
     let settings = load_app_settings().map_err(|error| error.to_string())?;
     Ok(DisplaySettings {
+        launch_at_login: app
+            .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+            .and_then(|manager| manager.is_enabled().ok()),
+        start_minimized: settings.start_minimized,
         tray_display_mode: settings.tray_display_mode,
         dock_display_mode: if cfg!(target_os = "macos") {
             Some(settings.dock_display_mode)
@@ -137,6 +144,36 @@ pub fn get_display_settings() -> Result<DisplaySettings, String> {
         tray_title: cfg!(not(target_os = "windows")).then_some(settings.tray_title),
         tray_apps: tray_apps(),
     })
+}
+
+pub(crate) fn should_start_minimized(settings: &crate::types::AppSettings) -> bool {
+    settings.start_minimized && settings.tray_display_mode != TrayDisplayMode::Hidden
+}
+
+#[tauri::command]
+pub fn set_start_minimized(enabled: bool) -> Result<(), String> {
+    mutate_app_settings(|settings| {
+        settings.start_minimized = enabled;
+        Ok(())
+    })
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn set_launch_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app
+        .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+        .ok_or("Launch at login is unavailable on this system")?;
+    if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(|err| err.to_string())?;
+    if manager.is_enabled().map_err(|err| err.to_string())? != enabled {
+        return Err("The system did not apply your launch at login preference".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -252,5 +289,27 @@ pub fn should_prompt_for_close_behavior() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use crate::auth::test_support::TestHome;
+
+    #[test]
+    fn start_minimized_is_opt_in_and_always_has_a_visible_tray() {
+        let _home = TestHome::new();
+        let legacy: crate::types::AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!should_start_minimized(&legacy));
+        set_start_minimized(true).unwrap();
+        let mut settings = load_app_settings().unwrap();
+        assert!(should_start_minimized(&settings));
+        settings.tray_display_mode = TrayDisplayMode::Hidden;
+        assert!(!should_start_minimized(&settings));
+        settings.tray_display_mode = TrayDisplayMode::IconAndSession;
+        assert!(should_start_minimized(&settings));
+        set_start_minimized(false).unwrap();
+        assert_eq!(legacy, load_app_settings().unwrap());
     }
 }
