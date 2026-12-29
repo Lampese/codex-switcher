@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g., v1.0.0)'
+        description: 'Existing version tag (e.g., v1.0.0)'
         required: true
         type: string
       release_note:
@@ -15,10 +15,45 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+
 jobs:
-  publish:
-    permissions:
-      contents: write
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve one existing version tag
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module -e 'import { parseReleaseTag } from "./scripts/verify-release-source.mjs"; parseReleaseTag(process.env.RELEASE_TAG)'
+          commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == push && "$commit" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]; then
+            echo "Pushed tag moved before this run"
+            exit 1
+          fi
+          git worktree add --detach source "$commit"
+          node scripts/verify-release-source.mjs "$RELEASE_TAG" source
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: source
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.commit }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,16 +74,19 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
-
+          node-version: 22
+      - name: Check the pinned source before installing or building
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach source "$SOURCE_SHA"
+          node scripts/verify-release-source.mjs "$RELEASE_TAG" source
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -66,52 +104,69 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Install frontend dependencies
-        run: pnpm install
-
-      - name: Determine tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.version }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Determine release note
-        id: release_note
-        shell: bash
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+      - name: Build signed installers
+        working-directory: source
         env:
-          INPUT_RELEASE_NOTE: ${{ inputs.release_note }}
-          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            note="$INPUT_RELEASE_NOTE"
-          else
-            remote_tag_ref="refs/release-tags/$RELEASE_TAG"
-            git fetch --force --no-tags origin "refs/tags/$RELEASE_TAG:$remote_tag_ref"
-            note="$(git for-each-ref --format='%(contents)' "$remote_tag_ref")"
-          fi
-          {
-            echo 'note<<RELEASE_NOTE_EOF'
-            echo "$note"
-            echo 'RELEASE_NOTE_EOF'
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm exec tauri build --ci --target ${{ matrix.target }} -- --locked
+      - name: Verify macOS bundle version
+        if: runner.os == 'macOS'
+        run: |
+          plist="source/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Codex Switcher.app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "${RELEASE_TAG#v}"
+      - name: Record source and installer hashes
+        run: node scripts/release-assets.mjs stage ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
         with:
-          tagName: ${{ steps.tag.outputs.tag }}
-          releaseName: ${{ steps.tag.outputs.tag }}
-          releaseBody: ${{ steps.release_note.outputs.note }}
-          generateReleaseNotes: true
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
-          updaterJsonKeepUniversal: true
-          retryAttempts: 3
-          args: --target ${{ matrix.target }}
+          name: ${{ matrix.target }}
+          path: staged/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Check all four builds and generate one updater manifest
+        env:
+          INPUT_RELEASE_NOTE: ${{ inputs.release_note }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach source "$SOURCE_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            printf '%s\n' "$INPUT_RELEASE_NOTE" > notes.txt
+          else
+            git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG" > notes.txt
+          fi
+          node scripts/release-assets.mjs assemble
+      - name: Publish the verified tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_SHA"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Replace the updater manifest last when repairing an existing release.
+            gh release upload "$RELEASE_TAG" release/*.{dmg,gz,AppImage,deb,rpm,exe,msi,sig} --clobber
+            gh release upload "$RELEASE_TAG" release/latest.json --clobber
+            gh release edit "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --target "$SOURCE_SHA" --notes-file notes.txt --draft=false
+          else
+            flags=()
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then flags+=(--latest=false); fi
+            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --target "$SOURCE_SHA" --notes-file notes.txt "${flags[@]}" release/*
+          fi
