@@ -6,10 +6,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 use crate::types::AppSettings;
 #[cfg(target_os = "macos")]
 pub(crate) use crate::types::DockDisplayMode;
-use crate::{
-    auth::{load_app_settings, save_app_settings},
-    types::TrayDisplayMode,
-};
+use crate::{auth::mutate_app_settings, types::TrayDisplayMode};
 
 #[cfg(target_os = "macos")]
 const DESKTOP_REOPEN_SETTINGS_ID: &str = "desktop-reopen-settings";
@@ -37,7 +34,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
 pub fn refresh<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let settings = load_app_settings().unwrap_or_default();
+        let settings = crate::auth::load_app_settings().unwrap_or_default();
         let menu = build_menu(app, &settings)?;
         app.set_menu(menu)?;
     }
@@ -66,15 +63,19 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
 }
 
 pub(crate) fn set_tray_display_mode(app: &AppHandle, mode: TrayDisplayMode) -> anyhow::Result<()> {
-    let mut settings = load_app_settings()?;
-    settings.tray_display_mode = mode;
     #[cfg(target_os = "macos")]
-    let dock_mode_changed = ensure_dock_entry_for_tray_mode(&mut settings);
-    save_app_settings(&settings)?;
-
+    let mut dock_change = None;
+    mutate_app_settings(|settings| {
+        settings.tray_display_mode = mode;
+        #[cfg(target_os = "macos")]
+        if ensure_dock_entry_for_tray_mode(settings) {
+            dock_change = Some(settings.dock_display_mode);
+        }
+        Ok(())
+    })?;
     #[cfg(target_os = "macos")]
-    if dock_mode_changed {
-        apply_dock_display_mode(app, settings.dock_display_mode);
+    if let Some(mode) = dock_change {
+        apply_dock_display_mode(app, mode);
     }
     let menu_result = refresh(app);
     crate::tray::refresh(app);
@@ -103,43 +104,31 @@ pub(crate) fn set_dock_display_mode<R: Runtime>(
     app: &AppHandle<R>,
     mode: DockDisplayMode,
 ) -> anyhow::Result<AppSettings> {
-    let mut settings = load_app_settings().unwrap_or_default();
-    if settings.dock_display_mode == mode {
-        let changed = ensure_menu_bar_entry_for_dock_mode(&mut settings);
-        if changed {
-            save_app_settings(&settings)?;
-        }
-        apply_dock_display_mode(app, mode);
-        if changed {
-            if let Err(error) = refresh(app) {
-                eprintln!("Failed to refresh app menu: {error}");
-            }
-            crate::tray::refresh(app);
-        }
-        return Ok(settings);
-    }
+    let (settings, changed) = mutate_app_settings(|settings| {
+        let dock_changed = settings.dock_display_mode != mode;
+        settings.dock_display_mode = mode;
+        let tray_changed = ensure_menu_bar_entry_for_dock_mode(settings);
+        Ok((settings.clone(), dock_changed || tray_changed))
+    })?;
 
-    settings.dock_display_mode = mode;
-    ensure_menu_bar_entry_for_dock_mode(&mut settings);
-    save_app_settings(&settings)?;
-    apply_dock_display_mode(app, mode);
+    apply_dock_display_mode(app, settings.dock_display_mode);
 
-    if let Err(error) = refresh(app) {
-        eprintln!("Failed to refresh app menu: {error}");
+    if changed {
+        if let Err(error) = refresh(app) {
+            eprintln!("Failed to refresh app menu: {error}");
+        }
+        crate::tray::refresh(app);
     }
-    crate::tray::refresh(app);
     Ok(settings)
 }
 
 #[cfg(target_os = "macos")]
 fn apply_saved_dock_display_mode<R: Runtime>(app: &AppHandle<R>) {
-    let mut settings = load_app_settings().unwrap_or_default();
-    let changed = ensure_menu_bar_entry_for_dock_mode(&mut settings);
-    if changed {
-        if let Err(error) = save_app_settings(&settings) {
-            eprintln!("Failed to save app settings: {error}");
-        }
-    }
+    let settings = mutate_app_settings(|settings| {
+        ensure_menu_bar_entry_for_dock_mode(settings);
+        Ok(settings.clone())
+    })
+    .unwrap_or_default();
     apply_dock_display_mode(app, settings.dock_display_mode);
 }
 

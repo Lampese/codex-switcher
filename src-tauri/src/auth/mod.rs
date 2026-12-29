@@ -1,6 +1,8 @@
 //! Authentication module
 
 pub mod oauth_server;
+mod persistence;
+pub mod recovery;
 pub mod storage;
 pub mod switcher;
 pub mod token_refresh;
@@ -8,11 +10,8 @@ pub mod token_refresh;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-// ponytail: refreshes are rare; one global lock keeps auth.json and accounts.json ordered.
-pub(crate) static AUTH_OPERATION_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
-
 pub use oauth_server::*;
+pub(crate) use persistence::acquire_auth_operation_lock;
 pub use storage::*;
 pub use switcher::*;
 pub use token_refresh::*;

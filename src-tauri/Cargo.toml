@@ -27,6 +27,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 dirs = "6"
 tiny_http = "0.12"
+tempfile = "3"
 webbrowser = "1"
 base64 = "0.22"
 sha2 = "0.10"
