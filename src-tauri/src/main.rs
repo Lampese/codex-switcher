@@ -5,6 +5,10 @@
 mod linux_gtk;
 
 fn main() {
+    if let Some(code) = codex_switcher_lib::run_cli() {
+        std::process::exit(code);
+    }
+
     #[cfg(target_os = "linux")]
     for variable in ["GTK_MODULES", "GTK3_MODULES"] {
         if let Some(filtered) = std::env::var_os(variable)

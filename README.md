@@ -267,6 +267,22 @@ the account's email and limits from the output of `agy`.
 - **Close and open** – the header shows whether Antigravity is running and can close or
   open it, on macOS and Windows.
 
+## Command line
+
+Use the main executable without opening a window. On macOS the executable is
+`/Applications/Codex Switcher.app/Contents/MacOS/codex-switcher`.
+
+```sh
+codex-switcher list
+codex-switcher switch "Work account"
+```
+
+`list` marks the selected Codex account with `*`. Masked names appear as
+`[hidden]`. Use the full local account ID from the first column or an exact
+name to switch. The same running-process checks apply as in the desktop app.
+The command never prompts to close Codex. A failed switch exits with status 1
+and invalid command arguments with status 2.
+
 ## Safe Account Switching
 
 ChatGPT can replace an OAuth refresh token after using it. Once replaced, the
