@@ -1,6 +1,7 @@
 //! Account storage module - manages reading and writing accounts.json
 
-use std::fs;
+use super::persistence::{lock_store, read_optional, stage, write_atomic};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -87,98 +88,106 @@ pub fn get_settings_file() -> Result<PathBuf> {
     Ok(get_config_dir()?.join("settings.json"))
 }
 
-/// Load the accounts store from disk
-pub fn load_accounts() -> Result<AccountsStore> {
+pub(super) fn accounts_backup_file() -> Result<PathBuf> {
+    Ok(get_config_dir()?.join("accounts.json.bak"))
+}
+
+pub(super) fn lock_accounts() -> Result<std::fs::File> {
+    lock_store("accounts.lock")
+}
+
+fn read_accounts() -> Result<(AccountsStore, Option<Vec<u8>>)> {
     let path = get_accounts_file()?;
+    let bytes = read_optional(&path)?;
+    let store = match &bytes {
+        None => AccountsStore::default(),
+        Some(bytes) => serde_json::from_slice(bytes)
+            .with_context(|| format!("Failed to parse accounts file: {}", path.display()))?,
+    };
+    Ok((store, bytes))
+}
 
-    if !path.exists() {
-        return Ok(AccountsStore::default());
-    }
-
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("Failed to read accounts file: {}", path.display()))?;
-
-    let store: AccountsStore = serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse accounts file: {}", path.display()))?;
-
-    Ok(store)
+pub fn load_accounts() -> Result<AccountsStore> {
+    Ok(read_accounts()?.0)
 }
 
 pub fn load_app_settings() -> Result<AppSettings> {
     let path = get_settings_file()?;
-
-    if !path.exists() {
+    let Some(bytes) = read_optional(&path)? else {
         return Ok(AppSettings::default());
-    }
-
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("Failed to read settings file: {}", path.display()))?;
-
-    let settings: AppSettings = serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse settings file: {}", path.display()))?;
-
-    Ok(settings)
+    };
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("Failed to parse settings file: {}", path.display()))
 }
 
-pub fn save_app_settings(settings: &AppSettings) -> Result<()> {
-    let path = get_settings_file()?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
+pub(crate) fn mutate_app_settings<T>(
+    mutate: impl FnOnce(&mut AppSettings) -> Result<T>,
+) -> Result<T> {
+    let _lock = lock_store("settings.lock")?;
+    let previous = load_app_settings()?;
+    let mut settings = previous.clone();
+    let result = mutate(&mut settings)?;
+    if settings != previous {
+        write_atomic(
+            &get_settings_file()?,
+            &serde_json::to_vec_pretty(&settings)?,
+        )?;
     }
-
-    let content = serde_json::to_string_pretty(settings).context("Failed to serialize settings")?;
-    fs::write(&path, content)
-        .with_context(|| format!("Failed to write settings file: {}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&path, perms)?;
-    }
-
-    Ok(())
+    Ok(result)
 }
 
-/// Save the accounts store to disk
-pub fn save_accounts(store: &AccountsStore) -> Result<()> {
+/// Keep the transaction synchronous and short. The backup is the previous
+/// readable snapshot, never the result of an unsuccessful or no-op mutation.
+pub(crate) fn mutate_accounts<T>(
+    mutate: impl FnOnce(&mut AccountsStore) -> Result<T>,
+) -> Result<T> {
+    mutate_accounts_with_auth(mutate, |_| Ok(()))
+}
+
+/// Finish all staging and backup work before a switch or re-login can change
+/// auth.json. If the live write fails, dropping the staged list keeps the old one.
+pub(crate) fn mutate_accounts_with_auth<T>(
+    mutate: impl FnOnce(&mut AccountsStore) -> Result<T>,
+    sync_auth: impl FnOnce(&T) -> Result<()>,
+) -> Result<T> {
+    let _lock = lock_accounts()?;
+    let (previous, bytes) = read_accounts()?;
+    let mut store = previous.clone();
+    let result = mutate(&mut store)?;
+    if store == previous {
+        sync_auth(&result)?;
+        return Ok(result);
+    }
     let path = get_accounts_file()?;
-
-    // Ensure the config directory exists
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
+    let staged = stage(&path, &serde_json::to_vec_pretty(&store)?)
+        .context("Could not stage account changes")?;
+    if let Some(bytes) = bytes {
+        if validate_imported_store(&previous).is_ok() {
+            write_atomic(&accounts_backup_file()?, &bytes)
+                .context("Could not save the previous account list")?;
+        }
     }
+    sync_auth(&result)?;
+    staged.publish()?;
+    Ok(result)
+}
 
-    let content =
-        serde_json::to_string_pretty(store).context("Failed to serialize accounts store")?;
-
-    fs::write(&path, content)
-        .with_context(|| format!("Failed to write accounts file: {}", path.display()))?;
-
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&path, perms)?;
-    }
-
-    Ok(())
+// Only fixtures may replace a whole snapshot. Production callers must edit
+// the latest state under the lock instead of publishing an earlier read.
+#[cfg(test)]
+pub(crate) fn save_accounts(store: &AccountsStore) -> Result<()> {
+    mutate_accounts(|latest| {
+        *latest = store.clone();
+        Ok(())
+    })
 }
 
 /// Add a new account to the store
 pub fn add_account(account: StoredAccount) -> Result<StoredAccount> {
-    let mut store = load_accounts()?;
-
-    let stored = add_account_to_store(&mut store, account)?;
-    save_accounts(&store)?;
-    Ok(stored)
+    mutate_accounts(|store| add_account_to_store(store, account))
 }
 
-fn add_account_to_store(
+pub(crate) fn add_account_to_store(
     store: &mut AccountsStore,
     account: StoredAccount,
 ) -> Result<StoredAccount> {
@@ -194,36 +203,21 @@ fn add_account_to_store(
 
 /// Remove an account by ID
 pub fn remove_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
+    mutate_accounts(|store| {
+        let initial_len = store.accounts.len();
+        store.accounts.retain(|a| a.id != account_id);
 
-    let initial_len = store.accounts.len();
-    store.accounts.retain(|a| a.id != account_id);
+        if store.accounts.len() == initial_len {
+            anyhow::bail!("Account not found: {account_id}");
+        }
 
-    if store.accounts.len() == initial_len {
-        anyhow::bail!("Account not found: {account_id}");
-    }
+        store.masked_account_ids.retain(|id| id != account_id);
+        if store.active_account_id.as_deref() == Some(account_id) {
+            store.active_account_id = store.accounts.first().map(|account| account.id.clone());
+        }
 
-    // If we removed the active account, clear it or set to first available
-    if store.active_account_id.as_deref() == Some(account_id) {
-        store.active_account_id = store.accounts.first().map(|a| a.id.clone());
-    }
-
-    save_accounts(&store)?;
-    Ok(())
-}
-
-/// Update the active account ID
-pub fn set_active_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
-
-    // Verify the account exists
-    if !store.accounts.iter().any(|a| a.id == account_id) {
-        anyhow::bail!("Account not found: {account_id}");
-    }
-
-    store.active_account_id = Some(account_id.to_string());
-    save_accounts(&store)?;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Get an account by ID
@@ -242,18 +236,6 @@ pub fn get_active_account() -> Result<Option<StoredAccount>> {
     Ok(store.accounts.into_iter().find(|a| a.id == *active_id))
 }
 
-/// Update an account's last_used_at timestamp
-pub fn touch_account(account_id: &str) -> Result<()> {
-    let mut store = load_accounts()?;
-
-    if let Some(account) = store.accounts.iter_mut().find(|a| a.id == account_id) {
-        account.last_used_at = Some(chrono::Utc::now());
-        save_accounts(&store)?;
-    }
-
-    Ok(())
-}
-
 /// Update an account's metadata (name, email, plan_type, subscription expiry)
 pub fn update_account_metadata(
     account_id: &str,
@@ -262,130 +244,93 @@ pub fn update_account_metadata(
     plan_type: Option<String>,
     subscription_expires_at: Option<Option<DateTime<Utc>>>,
 ) -> Result<StoredAccount> {
-    let mut store = load_accounts()?;
-
-    // Check for duplicate names first (if renaming)
-    if let Some(ref new_name) = name {
-        if store
-            .accounts
-            .iter()
-            .any(|a| a.id != account_id && a.name == *new_name)
-        {
-            anyhow::bail!("An account with name '{new_name}' already exists");
-        }
-    }
-
-    // Now find and update the account
-    let account = store
-        .accounts
-        .iter_mut()
-        .find(|a| a.id == account_id)
-        .context("Account not found")?;
-
-    let mut changed = false;
-
-    if let Some(new_name) = name {
-        if account.name != new_name {
-            account.name = new_name;
-            changed = true;
-        }
-    }
-
-    if let Some(new_email) = email {
-        if account.email.as_ref() != Some(&new_email) {
-            account.email = Some(new_email);
-            changed = true;
-        }
-    }
-
-    if let Some(new_plan_type) = plan_type {
-        if account.plan_type.as_ref() != Some(&new_plan_type) {
-            account.plan_type = Some(new_plan_type);
-            changed = true;
-        }
-    }
-
-    if let Some(subscription_expires_at) = subscription_expires_at {
-        if account.subscription_expires_at != subscription_expires_at {
-            account.subscription_expires_at = subscription_expires_at;
-            changed = true;
-        }
-    }
-
-    let updated = account.clone();
-    if changed {
-        save_accounts(&store)?;
-        println!("[Account] Saved updated metadata for: {}", updated.name);
-    }
-    Ok(updated)
-}
-
-/// Update ChatGPT OAuth tokens for an account and return the updated account.
-pub fn update_account_chatgpt_tokens(
-    account_id: &str,
-    id_token: String,
-    access_token: String,
-    refresh_token: String,
-    chatgpt_account_id: Option<String>,
-    email: Option<String>,
-    plan_type: Option<String>,
-    subscription_expires_at: Option<DateTime<Utc>>,
-) -> Result<StoredAccount> {
-    let mut store = load_accounts()?;
-
-    let account = store
-        .accounts
-        .iter_mut()
-        .find(|a| a.id == account_id)
-        .context("Account not found")?;
-
-    match &mut account.auth_data {
-        AuthData::ChatGPT {
-            id_token: stored_id_token,
-            access_token: stored_access_token,
-            refresh_token: stored_refresh_token,
-            account_id: stored_account_id,
-        } => {
-            *stored_id_token = id_token;
-            *stored_access_token = access_token;
-            *stored_refresh_token = refresh_token;
-            if let Some(new_account_id) = chatgpt_account_id {
-                *stored_account_id = Some(new_account_id);
+    mutate_accounts(|store| {
+        if let Some(ref new_name) = name {
+            if store
+                .accounts
+                .iter()
+                .any(|a| a.id != account_id && a.name == *new_name)
+            {
+                anyhow::bail!("An account with name '{new_name}' already exists");
             }
         }
-        AuthData::ApiKey { .. } => {
-            anyhow::bail!("Cannot update OAuth tokens for an API key account");
+
+        let account = store
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+            .context("Account not found")?;
+
+        if let Some(new_name) = name {
+            account.name = new_name;
         }
-    }
+        if let Some(new_email) = email {
+            account.email = Some(new_email);
+        }
+        if let Some(new_plan_type) = plan_type {
+            account.plan_type = Some(new_plan_type);
+        }
+        if let Some(subscription_expires_at) = subscription_expires_at {
+            account.subscription_expires_at = subscription_expires_at;
+        }
 
-    if let Some(new_email) = email {
-        account.email = Some(new_email);
-    }
-
-    if let Some(new_plan_type) = plan_type {
-        account.plan_type = Some(new_plan_type);
-    }
-
-    if let Some(subscription_expires_at) = subscription_expires_at {
-        account.subscription_expires_at = Some(subscription_expires_at);
-    }
-
-    let updated = account.clone();
-    save_accounts(&store)?;
-    Ok(updated)
+        Ok(account.clone())
+    })
 }
 
 /// Get the list of masked account IDs
 pub fn get_masked_account_ids() -> Result<Vec<String>> {
     let store = load_accounts()?;
-    Ok(store.masked_account_ids.clone())
+    Ok(store.masked_account_ids)
 }
 
 /// Set the list of masked account IDs
-pub fn set_masked_account_ids(ids: Vec<String>) -> Result<()> {
-    let mut store = load_accounts()?;
-    store.masked_account_ids = ids;
-    save_accounts(&store)?;
+pub fn set_masked_account_ids(ids: Vec<String>, masked: Option<bool>) -> Result<()> {
+    mutate_accounts(|store| {
+        if let Some(mask) = masked {
+            let selected: HashSet<_> = ids.into_iter().collect();
+            store.masked_account_ids.retain(|id| !selected.contains(id));
+            if mask {
+                store.masked_account_ids.extend(
+                    store
+                        .accounts
+                        .iter()
+                        .filter(|a| selected.contains(&a.id))
+                        .map(|a| a.id.clone()),
+                );
+            }
+        } else {
+            store.masked_account_ids = ids;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn validate_imported_store(store: &AccountsStore) -> anyhow::Result<()> {
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+
+    for account in &store.accounts {
+        if account.id.trim().is_empty() {
+            anyhow::bail!("Import contains an account with empty id");
+        }
+        if account.name.trim().is_empty() {
+            anyhow::bail!("Import contains an account with empty name");
+        }
+        if !ids.insert(account.id.clone()) {
+            anyhow::bail!("Import contains duplicate account id: {}", account.id);
+        }
+        if !names.insert(account.name.clone()) {
+            anyhow::bail!("Import contains duplicate account name: {}", account.name);
+        }
+    }
+
+    if let Some(active_id) = &store.active_account_id {
+        if !ids.contains(active_id) {
+            anyhow::bail!("Import references a missing active account: {active_id}");
+        }
+    }
+
     Ok(())
 }
 

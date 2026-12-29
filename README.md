@@ -30,6 +30,7 @@
 - **Manual Reset Credits** – See available manual reset credits beside each account plan badge, with the closest expiry highlighted as it approaches
 - **Automatic Warm-Up** – Warm up one account or all accounts manually, after each 5-hour reset window, or at specific scheduled times of day
 - **System Tray Controls** – Use the tray popup to switch accounts, inspect quota and active-account stats, refresh usage, open the main window, or quit the app
+- **Startup** – In desktop settings, launch at login and start minimized to the tray are independent options. Both default to off. If the tray is hidden, startup still shows the main window.
 - **Tray Display Modes** – Show the usage next to the app icon, the usage alone, or no tray icon. On macOS and Linux, choose which apps (`GPT 88% · CLD 96% · AGY 70%`) and which limits it shows
 - **macOS Dock Control** – Keep Codex Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
@@ -97,21 +98,124 @@ pnpm tauri build
 
 The built application will be in `src-tauri/target/release/bundle/`.
 
+For Linux AppImages, use `pnpm tauri build` so the project's packaging script
+runs before signing. The AppImage uses the host's GLib, Wayland and GStreamer
+libraries with the bundled WebKit. GTK selects the session backend unless you
+set `GDK_BACKEND`. On minimal desktops, install the system GStreamer base plugins
+or use the native package to install dependencies.
+
 ### Run the Dashboard in a Browser
 
-You can also serve the built dashboard over HTTP instead of opening the Tauri shell.
+Run `pnpm lan` and open [the local dashboard](http://127.0.0.1:3210).
+By default, `codex-web` listens only on `127.0.0.1:3210`. Local clients
+can manage accounts and processes without signing in unless you set a token.
+Set one on shared machines.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `CODEX_SWITCHER_WEB_HOST` | Bind address, default `127.0.0.1` |
+| `CODEX_SWITCHER_WEB_PORT` | HTTP port, default `3210` |
+| `CODEX_SWITCHER_WEB_TOKEN` | Shared [Bearer token](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1), required for every non-loopback bind |
+
+For remote access, generate a long random token in a password manager
+(for example, 64 random hex digits). Set it on the server even when
+forwarding a loopback port. In Bash or Zsh, enter it at a hidden prompt
+to keep it out of shell history.
 
 ```bash
-# Build the frontend and start the web server on 0.0.0.0:3210
-pnpm lan
+(
+  printf 'Enter dashboard token '
+  read -rs CODEX_SWITCHER_WEB_TOKEN
+  echo
+  export CODEX_SWITCHER_WEB_TOKEN
+  pnpm lan
+)
 ```
 
-Optional environment variables:
+**Use an encrypted tunnel or a TLS-terminating proxy.** The server itself
+speaks plain HTTP. Keep its port off untrusted networks. For example,
+keep the default bind address and run
+`ssh -N -L 127.0.0.1:3210:127.0.0.1:3210 user@server` on your client.
+A reverse proxy must preserve the original `Host` (including any non-default
+port) and forward `Authorization` without logging it.
 
-- `CODEX_SWITCHER_WEB_HOST` to override the bind host
-- `CODEX_SWITCHER_WEB_PORT` to override the port
+Enter the token on the unlock screen. Switcher keeps it in page memory.
+Choose **Menu → Lock dashboard** or reload the tab to clear it. Restart
+the server with a new token to revoke the old one.
 
-The browser dashboard serves the same UI and backend actions through `/api/invoke/*`, which makes it usable over LAN, Tailscale, or a remote host tunnel when you expose the chosen port safely.
+API clients must send JSON with `Content-Type: application/json` to
+`POST /api/invoke/{command}`. When configured, send the token in
+`Authorization: Bearer <token>`, never in the URL. Use `GET /api/session` to
+check access. `GET /api/health` remains public and returns only a liveness
+check. Requests are limited to 2 MiB. The browser splits encrypted backups
+up to 8 MiB into smaller requests, with one active upload at a time.
+
+### OAuth in Docker or over SSH
+
+The OAuth callback normally listens on `127.0.0.1`. Switcher tries 1455,
+then 1457. If both fail, check the two reported OS errors. On Windows,
+`netsh interface ipv4 show excludedportrange protocol=tcp` lists reserved
+ranges that can cause error 10013.
+
+In a container, set `CODEX_SWITCHER_OAUTH_HOST=0.0.0.0` and publish
+`-p 127.0.0.1:1455:1455 -p 127.0.0.1:1457:1457`. The browser returns to
+its own loopback address. If the browser runs on another machine, also
+forward both ports over SSH with `-L 1455:127.0.0.1:1455 -L 1457:127.0.0.1:1457`.
+Keep the port numbers unchanged. The dashboard has its own separate bind
+address and token. Finish the login within five minutes or request a new link.
+
+### Import one or more Codex accounts
+
+Choose **Account → Add Account → Import File → Browse** on the desktop or
+the Web. Select one or more Codex `auth.json` files. With a single file you
+can supply a name. If that name is taken, Switcher offers **Replace login**
+only when both the ChatGPT user and workspace match. Confirmation expires
+after five minutes. The existing ID, name and visibility settings stay intact.
+
+A batch uses the names derived from the files. It skips duplicate names,
+continues past invalid files and reports which files failed. Importing a
+batch leaves the current Codex login unchanged.
+
+### Portable encrypted backups
+
+Use **Account → Export Full Encrypted File** to create a v2 backup. Choose
+a unique passphrase, confirm it and store it separately. You need the same
+passphrase, including any leading or trailing spaces, to import the file on
+another device. Switcher does not save the passphrase. On the Web, the server
+performs encryption and decryption, so use an encrypted connection.
+
+**Import Full Encrypted File** also accepts older v1 files with the passphrase
+left blank. Re-export legacy backups as v2. Import skips duplicate names
+and IDs and keeps the current login. A wrong passphrase or damaged file
+leaves the account list untouched.
+
+## Recovering the Codex account list
+
+The desktop app and `codex-web` coordinate writes when they share the same
+home directory. Before replacing a changed account list, Switcher keeps the
+previous valid copy in `~/.codex-switcher/accounts.json.bak`. The first save
+has no previous version to keep.
+
+If Switcher cannot parse `accounts.json`, choose **Recover accounts** to
+review the source and number of accounts, then **Confirm restore**. Without
+a backup, Switcher can still offer a complete JSON object followed by stray
+bytes from an older write. It cannot reconstruct a truncated account. If
+neither source is usable, keep the original, close both Switcher clients,
+and restore a known good copy on the machine running Switcher.
+
+Recovery saves the damaged file as `accounts.json.corrupt-<id>` and leaves
+the current Codex login alone. You may need to sign in again. These local
+copies contain credentials and may include recently removed accounts. Keep
+them private and never attach them to an issue.
+
+## Interface language
+
+In Settings, choose English, Simplified Chinese, or follow the system language.
+New installations follow the system. Existing installations stay in English
+until you change the setting. The browser dashboard remembers its own choice.
+Changing language keeps the device’s date, number and time zone settings.
+**Time format** is independent of the interface language. Quota resets and
+credit expiry times can follow the system clock or use 12- or 24-hour time.
 
 ## Usage and Reset Credits
 
@@ -248,6 +352,22 @@ the account's email and limits from the output of `agy`.
 - **Close and open** – the header shows whether Antigravity is running and can close or
   open it, on macOS and Windows.
 
+## Command line
+
+Use the main executable without opening a window. On macOS the executable is
+`/Applications/Codex Switcher.app/Contents/MacOS/codex-switcher`.
+
+```sh
+codex-switcher list
+codex-switcher switch "Work account"
+```
+
+`list` marks the selected Codex account with `*`. Masked names appear as
+`[hidden]`. Use the full local account ID from the first column or an exact
+name to switch. The same running-process checks apply as in the desktop app.
+The command never prompts to close Codex. A failed switch exits with status 1
+and invalid command arguments with status 2.
+
 ## Safe Account Switching
 
 ChatGPT can replace an OAuth refresh token after using it. Once replaced, the
@@ -262,12 +382,23 @@ also avoids refreshing the active account while Codex or ChatGPT is running;
 close the running app before switching accounts.
 
 If an older Codex Switcher version already saved an invalid refresh token, use
-**Re-login** on that card to renew it in place, or remove and re-add it once. An
+**Sign in again** on that card to renew it in place, or remove and re-add it once. An
 invalidated token cannot be recovered locally.
 
-### Re-login after an authentication error
+### Sign in again after an authentication error
 
-ChatGPT account cards show **Re-login** for terminal refresh-token failures (`invalid_grant`, `refresh_token_reused`, `refresh_token_expired`, `refresh_token_invalidated`, or a missing refresh token); transient 401 and network errors ask you to retry first. Open **Re-login**, select **Start re-login**, and open the login link in your browser. Sign in with the original account and choose the same workspace. Switcher updates that saved account and refreshes usage while keeping its name, ID, and preferences. A different account or workspace is rejected.
+When a saved ChatGPT login expires, choose **Sign in again** on the account card,
+select **Generate Login Link** and open the link. Sign in as the original user in
+the same workspace. Your saved name, ID and preferences stay intact.
+
+If a manual switch failed because the login expired, Switcher offers the
+same sign-in flow and retries that switch once after successful renewal.
+It checks again for running Codex sessions and changes to the original
+login. A blocked retry leaves the renewed account saved for later use.
+Temporary failures such as a network error or rate limit do not start this
+flow. A missing refresh token or a terminal error such as `invalid_grant`,
+`refresh_token_reused`, `refresh_token_expired` or `refresh_token_invalidated`
+requires a fresh sign-in.
 
 For the active account, close Codex (including terminal sessions) or switch to another account first. If Codex is signed in to a different account than the active one in Switcher, re-login is refused so that login is not overwritten. Switcher checks this again before saving so a running Codex process cannot overwrite the renewed credentials. Inactive accounts can be renewed while Codex stays open. Cancelling before the login finishes leaves the saved credentials unchanged. API-key accounts do not use this OAuth flow.
 

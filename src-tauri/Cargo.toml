@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2.10", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-autostart = "~2.5.1"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2.6"
 tauri-plugin-process = "2"
@@ -28,9 +29,12 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 dirs = "6"
 tiny_http = "0.12"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tempfile = "3"
 webbrowser = "1"
 base64 = "0.22"
 sha2 = "0.10"
+subtle = "2"
 rand = "0.9"
 thiserror = "2"
 anyhow = "1"
@@ -60,6 +64,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { t } from "../i18n";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 
@@ -51,72 +52,76 @@ export function CloseAppDialog({
       <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md max-h-[calc(100dvh-2rem)] flex flex-col mx-4 shadow-xl">
         <div className="p-5 border-b border-gray-100 dark:border-gray-800">
           <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-            Close running {appName} processes?
+            {t("Close running")} {appName} {t("processes?")}
           </h2>
         </div>
         <div className="p-5 space-y-3 overflow-y-auto">
           <p className="text-sm text-gray-600 dark:text-gray-300">
-            This will {close.forceClose ? "force close" : "gracefully close"} {processCount} {appName} process
-            {processCount === 1 ? "" : "es"}
-            {blocksSwitching && ` that currently ${processCount === 1 ? "blocks" : "block"} account switching`}.
+            {processCount === 1
+              ? t("This will {0} {1} {2} process", close.forceClose ? t("force close") : t("gracefully close"), processCount, appName)
+              : t("This will {0} {1} {2} processes", close.forceClose ? t("force close") : t("gracefully close"), processCount, appName)}
+            {blocksSwitching
+              ? processCount === 1
+                ? t(" that currently blocks account switching.")
+                : t(" that currently block account switching.")
+              : t(".")}
             {closeNote && ` ${closeNote}`}
           </p>
           <div className="space-y-2 rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800">
             {close.preference !== "ask" ? (
               <p className="text-sm text-gray-500 dark:text-gray-400">
-                {appName} will {close.forceClose ? "be force closed" : "close gracefully"}. You can change this in Settings.
+                {appName} {t("will")} {close.forceClose ? t("be force closed") : t("close gracefully")}{t(". You can change this in Settings.")}
               </p>
             ) : (
               <>
                 <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
                   <input type="checkbox" checked={close.forceClose} onChange={(event) => close.setForceClose(event.target.checked)} disabled={busy} className="h-4 w-4 accent-red-600" />
-                  Force close {appName}
+                  {t("Force close")} {appName}
                 </label>
                 <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
                   <input type="checkbox" checked={close.remember} onChange={(event) => close.setRemember(event.target.checked)} disabled={busy} className="h-4 w-4 accent-orange-600" />
-                  Remember this selection
+                  {t("Remember this selection")}
                 </label>
                 <p className="text-xs text-gray-500 dark:text-gray-400">
                   {close.forceClose
-                    ? `Stops ${appName} immediately. Unsaved work may be lost.`
-                    : `Asks ${appName} to quit normally so it can finish cleanup.`}
+                    ? t("Stops {0} immediately. Unsaved work may be lost.", appName)
+                    : t("Asks {0} to quit normally so it can finish cleanup.", appName)}
                 </p>
               </>
             )}
           </div>
           {pendingName && (
             <p className="text-sm text-gray-600 dark:text-gray-300">
-              After closing {appName}, Codex Switcher will switch to{" "}
+              {t("After closing {0}, Codex Switcher will switch to", appName)}{" "}
               <span className="font-medium text-gray-900 dark:text-gray-100">
                 {pendingName}
-              </span>
-              .
+              </span>{t(".")}
             </p>
           )}
           {reopen && <div className="space-y-2 rounded-lg bg-gray-50 dark:bg-gray-800 p-3">
             {reopen.checking ? (
-              <p className="text-sm text-gray-500 dark:text-gray-400">Checking for a desktop app to reopen...</p>
+              <p className="text-sm text-gray-500 dark:text-gray-400">{t("Checking for a desktop app to reopen...")}</p>
             ) : reopen.available && reopen.preference !== "ask" ? (
               <p className="text-sm text-gray-500 dark:text-gray-400">
                 {reopen.preference === "always"
-                  ? `${desktopName} will reopen automatically.`
-                  : `${desktopName} will stay closed.`}{" "}
-                You can change this in Settings.
+                  ? t("{0} will reopen automatically.", desktopName)
+                  : t("{0} will stay closed.", desktopName)}{" "}
+                {t("You can change this in Settings.")}
               </p>
             ) : reopen.available ? (
               <>
                 <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
                   <input type="checkbox" checked={reopen.reopen} onChange={(event) => reopen.setReopen(event.target.checked)} disabled={busy} className="h-4 w-4 accent-orange-600" />
-                  Reopen {desktopName} after close
+                  {t("Reopen")} {desktopName} {t("after close")}
                 </label>
                 <label className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
                   <input type="checkbox" checked={reopen.remember} onChange={(event) => reopen.setRemember(event.target.checked)} disabled={busy} className="h-4 w-4 accent-orange-600" />
-                  Remember this selection
+                  {t("Remember this selection")}
                 </label>
-                <p className="text-xs text-gray-500 dark:text-gray-400">You can change this later in Settings.{reopenNote && ` ${reopenNote}`}</p>
+                <p className="text-xs text-gray-500 dark:text-gray-400">{t("You can change this later in Settings.")}{reopenNote && ` ${reopenNote}`}</p>
               </>
             ) : (
-              <p className="text-sm text-gray-500 dark:text-gray-400">No supported desktop app could be identified for reopening. {appName} will only be closed.</p>
+              <p className="text-sm text-gray-500 dark:text-gray-400">{t("No supported desktop app could be identified for reopening.")} {appName} {t("will only be closed.")}</p>
             )}
           </div>}
           {children}
@@ -127,7 +132,7 @@ export function CloseAppDialog({
             <p role="alert" className="text-sm text-red-600 dark:text-red-300">{error}</p>
           )}
           {close.forceClose && (
-            <p className="text-sm text-red-600 dark:text-red-300">Unsaved {appName} work may be lost.</p>
+            <p className="text-sm text-red-600 dark:text-red-300">{t("Unsaved")} {appName} {t("work may be lost.")}</p>
           )}
         </div>
         <div className="flex shrink-0 justify-end gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
@@ -136,7 +141,7 @@ export function CloseAppDialog({
             disabled={busy}
             className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors disabled:opacity-50"
           >
-            Cancel
+            {t("Cancel")}
           </button>
           <button
             onClick={onConfirm}
@@ -144,10 +149,10 @@ export function CloseAppDialog({
             className={`px-4 py-2.5 text-sm font-medium rounded-lg text-white transition-colors disabled:opacity-50 ${close.forceClose ? "bg-red-600 hover:bg-red-700" : "bg-orange-600 hover:bg-orange-700"}`}
           >
             {isClosing
-              ? (close.forceClose ? "Force closing..." : "Closing...")
+              ? (close.forceClose ? t("Force closing...") : t("Closing..."))
               : isSwitch
-                ? "Close and switch account"
-                : `Close ${appName}`}
+                ? t("Close and switch account")
+                : t("Close {0}", appName)}
           </button>
         </div>
       </div>

@@ -1,4 +1,5 @@
 import { Fragment, useMemo, type ReactNode } from "react";
+import { t } from "../i18n";
 import type { UsageInfo } from "../types";
 
 export type AccountSort =
@@ -22,6 +23,7 @@ interface AccountListProps<T extends ListedAccount> {
   activeAccount: T | undefined;
   loading: boolean;
   error: string | null;
+  renderError?: (message: string) => ReactNode;
   /** Provider named in the texts, left out for Codex. */
   label?: string;
   emptyHint: string;
@@ -147,6 +149,7 @@ export function AccountList<T extends ListedAccount>({
   activeAccount,
   loading,
   error,
+  renderError,
   label,
   emptyHint,
   onAdd,
@@ -168,41 +171,45 @@ export function AccountList<T extends ListedAccount>({
   );
   const isActiveVisible =
     activeAccount !== undefined && matchesSearch(activeAccount, normalizedQuery);
-  const accountsLabel = label ? `${label} accounts` : "accounts";
+  const accountsLabel = label ? `${label} ${t("accounts")}` : t("accounts");
 
   if (loading && accounts.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20">
         <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4"></div>
-        <p className="text-gray-500 dark:text-gray-400">Loading {accountsLabel}...</p>
+        <p className="text-gray-500 dark:text-gray-400">{t("Loading")} {accountsLabel}...</p>
       </div>
     );
   }
 
   if (error) {
+    if (renderError) return <>{renderError(error)}</>;
     return (
-      <div className="text-center py-20">
-        <div className="text-red-600 dark:text-red-300 mb-2">Failed to load {accountsLabel}</div>
-        <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
+      <div className="text-center py-6 min-[720px]:py-16 [@media(max-height:36rem)]:py-2">
+        <div className="text-red-600 dark:text-red-300 mb-2">{t("Failed to load")} {accountsLabel}</div>
+        <p className="text-sm text-gray-500 dark:text-gray-400 break-words">{error}</p>
       </div>
     );
   }
 
   if (accounts.length === 0) {
     return (
-      <div className="text-center py-20">
+      <div className="text-center py-6 min-[720px]:py-16 [@media(max-height:36rem)]:py-2">
         <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
-          <span className="text-3xl">👤</span>
+          <svg className="size-8 text-gray-500 dark:text-gray-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+            <circle cx="12" cy="8" r="4" />
+            <path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1" />
+          </svg>
         </div>
         <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
-          No {accountsLabel} yet
+          {t("No accounts configured")}
         </h2>
-        <p className="text-gray-500 dark:text-gray-400 mb-6">{emptyHint}</p>
+        <p className="mx-auto mb-5 max-w-sm text-balance text-sm text-gray-500 dark:text-gray-400">{t(emptyHint)}</p>
         <button
           onClick={onAdd}
           className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
         >
-          Add Account
+          {t("Add Account")}
         </button>
       </div>
     );
@@ -213,10 +220,10 @@ export function AccountList<T extends ListedAccount>({
       {normalizedQuery && !isActiveVisible && visibleOtherAccounts.length === 0 && (
         <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
           <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
-            No matching accounts
+            {t("No matching accounts")}
           </h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            Try a different account name or email address.
+            {t("Try a different account name or email address.")}
           </p>
         </div>
       )}
@@ -240,8 +247,8 @@ export function AccountList<T extends ListedAccount>({
             type="search"
             value={searchQuery}
             onChange={(event) => onSearchChange(event.target.value)}
-            placeholder="Search accounts by name or email"
-            aria-label="Search accounts"
+            placeholder={t("Search accounts by name or email")}
+            aria-label={t("Search accounts")}
             autoFocus
             className="w-full rounded-xl border border-gray-300 bg-white py-2.5 pl-10 pr-10 text-sm text-gray-900 shadow-sm transition-colors placeholder:text-gray-400 focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-200 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:border-gray-600 dark:focus:ring-gray-800"
           />
@@ -249,7 +256,7 @@ export function AccountList<T extends ListedAccount>({
             <button
               type="button"
               onClick={() => onSearchChange("")}
-              aria-label="Clear account search"
+              aria-label={t("Clear account search")}
               className="absolute inset-y-0 right-2 flex items-center px-2 text-gray-400 transition-colors hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-200"
             >
               <svg
@@ -270,7 +277,7 @@ export function AccountList<T extends ListedAccount>({
       {isActiveVisible && (
         <section>
           <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
-            Active Account
+            {t("Active Account")}
           </h2>
           {renderCard(activeAccount)}
         </section>
@@ -278,42 +285,42 @@ export function AccountList<T extends ListedAccount>({
 
       {visibleOtherAccounts.length > 0 && (
         <section>
-          <div className="flex items-center justify-between gap-3 mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
             <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-              Other Accounts ({
+              {activeAccount ? t("Other Accounts") : t("Accounts")} ({
                 normalizedQuery
-                  ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
+                  ? `${visibleOtherAccounts.length}${t(" of ")}${otherAccounts.length}`
                   : otherAccounts.length
               })
             </h2>
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 max-w-full items-center gap-2">
               <label htmlFor="other-accounts-sort" className="text-xs text-gray-500 dark:text-gray-400">
-                Sort
+                {t("Sort")}
               </label>
-              <div className="relative">
+              <div className="relative min-w-0">
                 <select
                   id="other-accounts-sort"
                   value={shownSort}
                   onChange={(e) =>
                     onSortChange(e.target.value as AccountSort)
                   }
-                  className="appearance-none font-sans text-xs sm:text-sm font-medium pl-3 pr-9 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
+                  className="max-w-full appearance-none truncate font-sans text-xs sm:text-sm font-medium pl-3 pr-9 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
                 >
-                  <option value="deadline_asc">Reset: earliest to latest</option>
-                  <option value="deadline_desc">Reset: latest to earliest</option>
+                  <option value="deadline_asc">{t("Reset: earliest to latest")}</option>
+                  <option value="deadline_desc">{t("Reset: latest to earliest")}</option>
                   <option value="remaining_desc">
-                    % remaining: highest to lowest
+                    {t("% remaining: highest to lowest")}
                   </option>
                   <option value="remaining_asc">
-                    % remaining: lowest to highest
+                    {t("% remaining: lowest to highest")}
                   </option>
                   {hasExpiry && (
                     <>
                       <option value="subscription_asc">
-                        Expiry: earliest to latest
+                        {t("Expiry: earliest to latest")}
                       </option>
                       <option value="subscription_desc">
-                        Expiry: latest to earliest
+                        {t("Expiry: latest to earliest")}
                       </option>
                     </>
                   )}

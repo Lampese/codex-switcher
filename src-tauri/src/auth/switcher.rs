@@ -36,30 +36,9 @@ pub fn get_codex_auth_file() -> Result<PathBuf> {
 
 /// Switch to a specific account by writing its credentials to ~/.codex/auth.json
 pub fn switch_to_account(account: &StoredAccount) -> Result<()> {
-    let codex_home = get_codex_home()?;
-
-    // Ensure the codex home directory exists
-    fs::create_dir_all(&codex_home)
-        .with_context(|| format!("Failed to create codex home: {}", codex_home.display()))?;
-
     let auth_json = create_auth_json(account)?;
-
-    let auth_path = codex_home.join("auth.json");
-    let content =
-        serde_json::to_string_pretty(&auth_json).context("Failed to serialize auth.json")?;
-
-    fs::write(&auth_path, content)
-        .with_context(|| format!("Failed to write auth.json: {}", auth_path.display()))?;
-
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&auth_path, perms)?;
-    }
-
-    Ok(())
+    let content = serde_json::to_vec_pretty(&auth_json).context("Failed to serialize auth.json")?;
+    super::persistence::write_atomic(&get_codex_auth_file()?, &content)
 }
 
 /// Create an AuthDotJson structure from a StoredAccount
@@ -103,7 +82,7 @@ pub fn import_from_auth_json_contents(
     account_name: String,
 ) -> Result<StoredAccount> {
     let auth: AuthDotJson =
-        serde_json::from_str(&content).context("Failed to parse auth.json contents")?;
+        serde_json::from_str(content).context("Failed to parse auth.json contents")?;
     let account_name = account_name.trim().to_string();
 
     // Determine auth mode and create account
@@ -112,6 +91,12 @@ pub fn import_from_auth_json_contents(
     } else if let Some(tokens) = auth.tokens {
         let claims = parse_chatgpt_id_token_claims(&tokens.id_token);
 
+        if let (Some(claim), Some(stored)) = (&claims.account_id, &tokens.account_id) {
+            anyhow::ensure!(
+                claim == stored,
+                "Workspace in auth.json does not match the login"
+            );
+        }
         Ok(StoredAccount::new_chatgpt(
             account_name,
             claims.email,
@@ -131,17 +116,53 @@ pub fn import_from_auth_json_contents(
 pub fn read_current_auth() -> Result<Option<AuthDotJson>> {
     let path = get_codex_auth_file()?;
 
-    if !path.exists() {
+    let Some(content) = super::persistence::read_optional(&path)? else {
         return Ok(None);
-    }
+    };
 
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("Failed to read auth.json: {}", path.display()))?;
-
-    let auth: AuthDotJson = serde_json::from_str(&content)
+    let auth: AuthDotJson = serde_json::from_slice(&content)
         .with_context(|| format!("Failed to parse auth.json: {}", path.display()))?;
 
     Ok(Some(auth))
+}
+
+/// A checked active account is a no-op only when the live auth really belongs
+/// to it. A workspace ID alone does not identify a ChatGPT user, so require
+/// matching emails when available (or exactly the same ID token otherwise).
+pub(crate) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
+    match &account.auth_data {
+        AuthData::ApiKey { key } => {
+            live.tokens.is_none() && live.openai_api_key.as_deref() == Some(key.as_str())
+        }
+        AuthData::ChatGPT {
+            id_token,
+            account_id,
+            ..
+        } => {
+            let Some(tokens) = live.tokens.as_ref() else {
+                return false;
+            };
+            if live.openai_api_key.is_some() {
+                return false;
+            }
+            let stored = parse_chatgpt_id_token_claims(id_token);
+            let current = parse_chatgpt_id_token_claims(&tokens.id_token);
+            let stored_id = stored.account_id.as_ref().or(account_id.as_ref());
+            let current_id = current.account_id.as_ref().or(tokens.account_id.as_ref());
+            if stored_id.is_none() || stored_id != current_id {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (&stored.subject, &current.subject) {
+                if !a.is_empty() && !b.is_empty() && a != b {
+                    return false;
+                }
+            }
+            match (stored.email.as_ref(), current.email.as_ref()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => id_token == &tokens.id_token,
+            }
+        }
+    }
 }
 
 /// Check if there is an active Codex login

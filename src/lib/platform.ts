@@ -1,4 +1,7 @@
+import { t } from "../i18n/index.ts";
+import { importFileName } from "./accountImport.ts";
 import type { ImportAccountsSummary } from "../types";
+import { requestWebCommand } from "./webSession.ts";
 
 export type FileSource = string | File;
 
@@ -15,12 +18,7 @@ export async function invokeBackend<T>(
     return invoke<T>(command, args);
   }
 
-  const response = await fetch(`/api/invoke/${command}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(args ?? {}),
-  });
-
+  const response = await requestWebCommand(command, args);
   const payload = await readJsonResponse(response);
   if (!response.ok) {
     const message =
@@ -43,20 +41,16 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-export async function pickAuthJsonFile(): Promise<FileSource | null> {
+export async function pickAuthJsonFiles(): Promise<FileSource[]> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({
-      multiple: false,
+    return await open({
+      multiple: true,
       filters: [{ name: "JSON", extensions: ["json"] }],
-      title: "Select auth.json file",
-    });
-
-    if (!selected || Array.isArray(selected)) return null;
-    return selected;
+      title: t("Select one or more auth.json files"),
+    }) ?? [];
   }
-
-  return pickBrowserFile(".json,application/json");
+  return pickBrowserFiles(".json,application/json", true);
 }
 
 export async function pickCredentialFile(): Promise<FileSource | null> {
@@ -64,7 +58,7 @@ export async function pickCredentialFile(): Promise<FileSource | null> {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
       multiple: false,
-      title: "Select credentials file",
+      title: t("Select credentials file"),
     });
 
     if (!selected || Array.isArray(selected)) return null;
@@ -74,21 +68,21 @@ export async function pickCredentialFile(): Promise<FileSource | null> {
   return pickBrowserFile("*");
 }
 
-export async function exportFullBackupFile(): Promise<boolean> {
+export async function exportFullBackupFile(passphrase: string): Promise<boolean> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
-      title: "Export Full Encrypted Account Config",
+      title: t("Export Full Encrypted Account Config"),
       defaultPath: "codex-switcher-full.cswf",
-      filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+      filters: [{ name: t("Codex Switcher Full Backup"), extensions: ["cswf"] }],
     });
 
     if (!selected) return false;
-    await invokeBackend("export_accounts_full_encrypted_file", { path: selected });
+    await invokeBackend("export_accounts_full_encrypted_file", { path: selected, passphrase });
     return true;
   }
 
-  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes");
+  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes", { passphrase });
   downloadBase64File(
     contentsBase64,
     "codex-switcher-full.cswf",
@@ -97,36 +91,55 @@ export async function exportFullBackupFile(): Promise<boolean> {
   return true;
 }
 
-export async function importFullBackupFile(): Promise<ImportAccountsSummary | null> {
+export async function pickFullBackupFile(): Promise<FileSource | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
       multiple: false,
-      title: "Import Full Encrypted Account Config",
-      filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+      title: t("Import Full Encrypted Account Config"),
+      filters: [{ name: t("Codex Switcher Full Backup"), extensions: ["cswf"] }],
     });
 
-    if (!selected || Array.isArray(selected)) return null;
-    return invokeBackend<ImportAccountsSummary>("import_accounts_full_encrypted_file", {
-      path: selected,
-    });
+    return Array.isArray(selected) ? null : selected;
+  }
+  return pickBrowserFile(".cswf,application/octet-stream");
+}
+
+export function importFullBackupFile(source: FileSource, passphrase: string): Promise<ImportAccountsSummary> {
+  return typeof source === "string"
+    ? invokeBackend("import_accounts_full_encrypted_file", { path: source, passphrase })
+    : uploadWebBackup(source, passphrase);
+}
+
+// Each 1 MiB slice stays below the 2 MiB request cap after Base64 and JSON encoding.
+export async function uploadWebBackup(file: Blob, passphrase?: string): Promise<ImportAccountsSummary> {
+  const chunkSize = 1024 * 1024;
+  const command = "import_accounts_full_encrypted_bytes";
+  if (file.size > 8 * chunkSize) throw new Error("Encrypted file exceeds 8 MiB");
+  if (file.size <= chunkSize) {
+    return invokeBackend(command, { contentsBase64: await fileToBase64(file), passphrase });
   }
 
-  const selected = await pickBrowserFile(".cswf,application/octet-stream");
-  if (!selected) return null;
-
-  const contentsBase64 = await fileToBase64(selected);
-  return invokeBackend<ImportAccountsSummary>("import_accounts_full_encrypted_bytes", {
-    contentsBase64,
-  });
+  let uploadId: string | undefined;
+  for (let offset = 0; offset < file.size; offset += chunkSize) {
+    const args = {
+      contentsBase64: await fileToBase64(file.slice(offset, offset + chunkSize)),
+      chunk: { uploadId, offset, total: file.size },
+    };
+    if (offset + chunkSize >= file.size) return invokeBackend(command, { ...args, passphrase });
+    const pending = await invokeBackend<{ uploadId: string }>(command, args);
+    if (!pending.uploadId) throw new Error("Backup upload interrupted");
+    uploadId = pending.uploadId;
+  }
+  throw new Error("Backup upload interrupted");
 }
 
 export function describeFileSource(source: FileSource | null): string {
-  if (!source) return "No file selected";
-  return typeof source === "string" ? source : source.name;
+  if (!source) return t("No file selected");
+  return importFileName(source);
 }
 
-async function fileToBase64(file: File): Promise<string> {
+async function fileToBase64(file: Blob): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
 
@@ -135,7 +148,7 @@ async function fileToBase64(file: File): Promise<string> {
     binary += String.fromCharCode(...chunk);
   }
 
-  return window.btoa(binary);
+  return btoa(binary);
 }
 
 function downloadBase64File(
@@ -163,34 +176,29 @@ function downloadBase64File(
 }
 
 async function pickBrowserFile(accept: string): Promise<File | null> {
+  return (await pickBrowserFiles(accept, false))[0] ?? null;
+}
+
+async function pickBrowserFiles(accept: string, multiple: boolean): Promise<File[]> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
     input.accept = accept;
+    input.multiple = multiple;
     input.style.display = "none";
     let settled = false;
 
-    const finish = (file: File | null) => {
+    const finish = () => {
       if (settled) return;
       settled = true;
       window.removeEventListener("focus", handleWindowFocus);
       input.remove();
-      resolve(file);
+      resolve(Array.from(input.files ?? []));
     };
 
-    const handleWindowFocus = () => {
-      window.setTimeout(() => {
-        finish(input.files?.[0] ?? null);
-      }, 0);
-    };
-
-    input.addEventListener(
-      "change",
-      () => {
-        finish(input.files?.[0] ?? null);
-      },
-      { once: true }
-    );
+    const handleWindowFocus = () => window.setTimeout(finish, 0);
+    input.addEventListener("change", finish, { once: true });
+    input.addEventListener("cancel", finish, { once: true });
 
     document.body.appendChild(input);
     window.addEventListener("focus", handleWindowFocus, { once: true });

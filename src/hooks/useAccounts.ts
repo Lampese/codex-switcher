@@ -6,6 +6,7 @@ import type {
   WarmupSummary,
   ImportAccountsSummary,
 } from "../types";
+import { importAuthFiles, type Addition } from "../lib/accountImport";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
 
 export function useAccounts() {
@@ -281,13 +282,10 @@ export function useAccounts() {
   }, []);
 
   const switchAccount = useCallback(
-    async (accountId: string, expectedActiveId?: string) => {
-      try {
-        await invokeBackend(expectedActiveId ? "switch_account_if_current" : "switch_account", { accountId, ...(expectedActiveId ? { expectedActiveId } : {}) });
-        await loadAccounts(true); // Preserve usage data
-      } catch (err) {
-        throw err;
-      }
+    async (accountId: string, expectedActiveId?: string | null) => {
+      if (expectedActiveId === undefined) await invokeBackend("switch_account", { accountId });
+      else await invokeBackend("switch_account_if_current", { accountId, expectedActiveId });
+      await loadAccounts(true);
     },
     [loadAccounts]
   );
@@ -318,26 +316,25 @@ export function useAccounts() {
     [loadAccounts]
   );
 
-  const importFromFile = useCallback(
-    async (source: FileSource, name: string) => {
-      try {
-        if (typeof source === "string") {
-          await invokeBackend<AccountInfo>("add_account_from_file", { path: source, name });
-        } else {
-          const contents = await source.text();
-          await invokeBackend<AccountInfo>("add_account_from_auth_json_text", {
-            name,
-            contents,
-          });
-        }
-        const accountList = await loadAccounts();
-        await refreshUsage(accountList);
-      } catch (err) {
-        throw err;
-      }
+  const refreshAfterAddition = useCallback(() => {
+    void loadAccounts().then(refreshUsage).catch(() => {});
+  }, [loadAccounts, refreshUsage]);
+
+  const importFromFiles = useCallback(
+    async (sources: FileSource[], name: string) => {
+      const result = await importAuthFiles(sources, name, invokeBackend);
+      if ("id" in result || ("added" in result && result.added)) refreshAfterAddition();
+      return result;
     },
-    [loadAccounts, refreshUsage]
+    [refreshAfterAddition]
   );
+
+  const finishReplacement = useCallback(async (confirmationId: string, confirm: boolean) => {
+    const saved = await invokeBackend<AccountInfo | null>("finish_account_replacement", {
+      confirmationId, confirm,
+    });
+    if (saved) refreshAfterAddition();
+  }, [refreshAfterAddition]);
 
   const startOAuthLogin = useCallback(async (accountName: string, reauthAccountId?: string) => {
     try {
@@ -354,16 +351,11 @@ export function useAccounts() {
     }
   }, []);
 
-  const completeOAuthLogin = useCallback(async () => {
-    try {
-      const account = await invokeBackend<AccountInfo>("complete_login");
-      // The login is saved: let the dialog close instead of still offering Cancel.
-      void loadAccounts().then(refreshUsage).catch(() => {});
-      return account;
-    } catch (err) {
-      throw err;
-    }
-  }, [loadAccounts, refreshUsage]);
+  const completeOAuthLogin = useCallback(async (deferRefresh = false) => {
+    const result = await invokeBackend<Addition>("complete_login");
+    if ("id" in result && !deferRefresh) refreshAfterAddition();
+    return result;
+  }, [refreshAfterAddition]);
 
   const exportAccountsSlimText = useCallback(async () => {
     try {
@@ -389,34 +381,6 @@ export function useAccounts() {
     [loadAccounts, refreshUsage]
   );
 
-  const exportAccountsFullEncryptedFile = useCallback(
-    async (path: string) => {
-      try {
-        await invokeBackend("export_accounts_full_encrypted_file", { path });
-      } catch (err) {
-        throw err;
-      }
-    },
-    []
-  );
-
-  const importAccountsFullEncryptedFile = useCallback(
-    async (path: string) => {
-      try {
-        const summary = await invokeBackend<ImportAccountsSummary>(
-          "import_accounts_full_encrypted_file",
-          { path }
-        );
-        const accountList = await loadAccounts();
-        await refreshUsage(accountList);
-        return summary;
-      } catch (err) {
-        throw err;
-      }
-    },
-    [loadAccounts, refreshUsage]
-  );
-
   const cancelOAuthLogin = useCallback(async () => {
     const cancel = oauthOrderRef.current
       .then(() => invokeBackend("cancel_login"))
@@ -425,22 +389,10 @@ export function useAccounts() {
     await cancel;
   }, []);
 
-  const loadMaskedAccountIds = useCallback(async () => {
-    try {
-      return await invokeBackend<string[]>("get_masked_account_ids");
-    } catch (err) {
-      console.error("Failed to load masked account IDs:", err);
-      return [];
-    }
-  }, []);
-
-  const saveMaskedAccountIds = useCallback(async (ids: string[]) => {
-    try {
-      await invokeBackend("set_masked_account_ids", { ids });
-    } catch (err) {
-      console.error("Failed to save masked account IDs:", err);
-    }
-  }, []);
+  const saveAccountMask = useCallback(async (ids: string[], masked: boolean) => {
+    await invokeBackend("set_masked_account_ids", { ids, masked });
+    await loadAccounts(true);
+  }, [loadAccounts]);
 
   useEffect(() => {
     loadAccounts().then((accountList) => {
@@ -493,15 +445,13 @@ export function useAccounts() {
     switchAccount,
     deleteAccount,
     renameAccount,
-    importFromFile,
+    importFromFiles,
+    finishReplacement,
     exportAccountsSlimText,
     importAccountsSlimText,
-    exportAccountsFullEncryptedFile,
-    importAccountsFullEncryptedFile,
     startOAuthLogin,
     completeOAuthLogin,
     cancelOAuthLogin,
-    loadMaskedAccountIds,
-    saveMaskedAccountIds,
+    saveAccountMask,
   };
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// The main storage structure for all accounts
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountsStore {
     /// Schema version for future migrations
     pub version: u32,
@@ -82,9 +82,22 @@ fn default_close_behavior_prompt_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "zh-CN")]
+    SimplifiedChinese,
+    #[default]
+    #[serde(rename = "en", other)]
+    English,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub start_minimized: bool,
+    pub ui_language_preference: UiLanguage,
     pub tray_display_mode: TrayDisplayMode,
     pub tray_title: TrayTitle,
     pub dock_display_mode: DockDisplayMode,
@@ -95,6 +108,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            start_minimized: false,
+            ui_language_preference: UiLanguage::English,
             tray_display_mode: TrayDisplayMode::default(),
             tray_title: TrayTitle::default(),
             dock_display_mode: DockDisplayMode::default(),
@@ -115,7 +130,7 @@ impl Default for AccountsStore {
 }
 
 /// A stored account with all its metadata and credentials
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredAccount {
     /// Unique identifier (UUID)
     pub id: String,
@@ -288,7 +303,7 @@ pub enum AuthMode {
 }
 
 /// Authentication data (credentials)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthData {
     /// API key authentication
@@ -361,7 +376,7 @@ pub fn parse_chatgpt_id_token_claims(id_token: &str) -> ChatGptIdTokenClaims {
 // ============================================================================
 
 /// The official Codex auth.json format
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthDotJson {
     /// OpenAI API key (for API key auth mode)
     #[serde(rename = "OPENAI_API_KEY", skip_serializing_if = "Option::is_none")]
@@ -375,7 +390,7 @@ pub struct AuthDotJson {
 }
 
 /// Token data stored in auth.json
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenData {
     /// JWT ID token
     pub id_token: String,
@@ -402,6 +417,9 @@ pub struct AccountInfo {
     pub subscription_expires_at: Option<DateTime<Utc>>,
     pub auth_mode: AuthMode,
     pub is_active: bool,
+    /// Included on list snapshots, alongside the account it describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_masked: Option<bool>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -418,6 +436,7 @@ impl AccountInfo {
             subscription_expires_at: None,
             auth_mode: account.auth_mode,
             is_active: active_id == Some(&account.id),
+            is_masked: None,
             created_at: account.created_at,
             last_used_at: account.last_used_at,
         }

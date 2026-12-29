@@ -6,10 +6,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 use crate::types::AppSettings;
 #[cfg(target_os = "macos")]
 pub(crate) use crate::types::DockDisplayMode;
-use crate::{
-    auth::{load_app_settings, save_app_settings},
-    types::TrayDisplayMode,
-};
+use crate::{auth::mutate_app_settings, types::TrayDisplayMode};
 
 #[cfg(target_os = "macos")]
 const DESKTOP_REOPEN_SETTINGS_ID: &str = "desktop-reopen-settings";
@@ -34,13 +31,16 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub fn refresh_labels<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let settings = crate::auth::load_app_settings().unwrap_or_default();
+    app.set_menu(build_menu(app, &settings)?)?;
+    Ok(())
+}
+
 pub fn refresh<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
-    {
-        let settings = load_app_settings().unwrap_or_default();
-        let menu = build_menu(app, &settings)?;
-        app.set_menu(menu)?;
-    }
+    refresh_labels(app)?;
     if let Err(error) = app.emit("app-settings-changed", ()) {
         eprintln!("Failed to notify settings changes: {error}");
     }
@@ -66,15 +66,19 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
 }
 
 pub(crate) fn set_tray_display_mode(app: &AppHandle, mode: TrayDisplayMode) -> anyhow::Result<()> {
-    let mut settings = load_app_settings()?;
-    settings.tray_display_mode = mode;
     #[cfg(target_os = "macos")]
-    let dock_mode_changed = ensure_dock_entry_for_tray_mode(&mut settings);
-    save_app_settings(&settings)?;
-
+    let mut dock_change = None;
+    mutate_app_settings(|settings| {
+        settings.tray_display_mode = mode;
+        #[cfg(target_os = "macos")]
+        if ensure_dock_entry_for_tray_mode(settings) {
+            dock_change = Some(settings.dock_display_mode);
+        }
+        Ok(())
+    })?;
     #[cfg(target_os = "macos")]
-    if dock_mode_changed {
-        apply_dock_display_mode(app, settings.dock_display_mode);
+    if let Some(mode) = dock_change {
+        apply_dock_display_mode(app, mode);
     }
     let menu_result = refresh(app);
     crate::tray::refresh(app);
@@ -103,43 +107,31 @@ pub(crate) fn set_dock_display_mode<R: Runtime>(
     app: &AppHandle<R>,
     mode: DockDisplayMode,
 ) -> anyhow::Result<AppSettings> {
-    let mut settings = load_app_settings().unwrap_or_default();
-    if settings.dock_display_mode == mode {
-        let changed = ensure_menu_bar_entry_for_dock_mode(&mut settings);
-        if changed {
-            save_app_settings(&settings)?;
-        }
-        apply_dock_display_mode(app, mode);
-        if changed {
-            if let Err(error) = refresh(app) {
-                eprintln!("Failed to refresh app menu: {error}");
-            }
-            crate::tray::refresh(app);
-        }
-        return Ok(settings);
-    }
+    let (settings, changed) = mutate_app_settings(|settings| {
+        let dock_changed = settings.dock_display_mode != mode;
+        settings.dock_display_mode = mode;
+        let tray_changed = ensure_menu_bar_entry_for_dock_mode(settings);
+        Ok((settings.clone(), dock_changed || tray_changed))
+    })?;
 
-    settings.dock_display_mode = mode;
-    ensure_menu_bar_entry_for_dock_mode(&mut settings);
-    save_app_settings(&settings)?;
-    apply_dock_display_mode(app, mode);
+    apply_dock_display_mode(app, settings.dock_display_mode);
 
-    if let Err(error) = refresh(app) {
-        eprintln!("Failed to refresh app menu: {error}");
+    if changed {
+        if let Err(error) = refresh(app) {
+            eprintln!("Failed to refresh app menu: {error}");
+        }
+        crate::tray::refresh(app);
     }
-    crate::tray::refresh(app);
     Ok(settings)
 }
 
 #[cfg(target_os = "macos")]
 fn apply_saved_dock_display_mode<R: Runtime>(app: &AppHandle<R>) {
-    let mut settings = load_app_settings().unwrap_or_default();
-    let changed = ensure_menu_bar_entry_for_dock_mode(&mut settings);
-    if changed {
-        if let Err(error) = save_app_settings(&settings) {
-            eprintln!("Failed to save app settings: {error}");
-        }
-    }
+    let settings = mutate_app_settings(|settings| {
+        ensure_menu_bar_entry_for_dock_mode(settings);
+        Ok(settings.clone())
+    })
+    .unwrap_or_default();
     apply_dock_display_mode(app, settings.dock_display_mode);
 }
 
@@ -194,13 +186,13 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
     #[cfg(target_os = "macos")]
     let dock_settings = Submenu::with_items(
         app,
-        "Dock Icon",
+        crate::language::label("Dock Icon", "程序坞图标"),
         true,
         &[
             &CheckMenuItem::with_id(
                 app,
                 DOCK_SHOW_IN_DOCK_ID,
-                "Show in Dock",
+                crate::language::label("Show in Dock", "在程序坞显示"),
                 true,
                 settings.dock_display_mode == DockDisplayMode::ShowInDock,
                 None::<&str>,
@@ -208,7 +200,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
             &CheckMenuItem::with_id(
                 app,
                 DOCK_MENU_BAR_ONLY_ID,
-                "Menu Bar Only",
+                crate::language::label("Menu Bar Only", "仅菜单栏"),
                 true,
                 settings.dock_display_mode == DockDisplayMode::MenuBarOnly,
                 None::<&str>,
@@ -219,7 +211,10 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
     let desktop_reopen_settings = MenuItem::with_id(
         app,
         DESKTOP_REOPEN_SETTINGS_ID,
-        "Reopen Codex after force close...",
+        crate::language::label(
+            "Reopen Codex after force close...",
+            "强制关闭后重新打开 Codex…",
+        ),
         cfg!(any(target_os = "macos", windows)),
         None::<&str>,
     )?;
@@ -227,17 +222,22 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
     #[cfg(target_os = "macos")]
     let settings_menu = Submenu::with_items(
         app,
-        "Settings",
+        crate::language::label("Settings", "设置"),
         true,
         &[&dock_settings, &desktop_reopen_settings],
     )?;
 
     #[cfg(not(target_os = "macos"))]
-    let settings_menu = Submenu::with_items(app, "Settings", true, &[&desktop_reopen_settings])?;
+    let settings_menu = Submenu::with_items(
+        app,
+        crate::language::label("Settings", "设置"),
+        true,
+        &[&desktop_reopen_settings],
+    )?;
 
     let window_menu = Submenu::with_items(
         app,
-        "Window",
+        crate::language::label("Window", "窗口"),
         true,
         &[
             &PredefinedMenuItem::minimize(app, None)?,
@@ -248,7 +248,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
         ],
     )?;
 
-    let help_menu = Submenu::with_items(app, "Help", true, &[])?;
+    let help_menu = Submenu::with_items(app, crate::language::label("Help", "帮助"), true, &[])?;
 
     Menu::with_items(
         app,
@@ -280,7 +280,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
             )))]
             &Submenu::with_items(
                 app,
-                "File",
+                crate::language::label("File", "文件"),
                 true,
                 &[
                     &PredefinedMenuItem::close_window(app, None)?,
@@ -290,7 +290,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
             )?,
             &Submenu::with_items(
                 app,
-                "Edit",
+                crate::language::label("Edit", "编辑"),
                 true,
                 &[
                     &PredefinedMenuItem::undo(app, None)?,
@@ -305,7 +305,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
             #[cfg(target_os = "macos")]
             &Submenu::with_items(
                 app,
-                "View",
+                crate::language::label("View", "视图"),
                 true,
                 &[&PredefinedMenuItem::fullscreen(app, None)?],
             )?,

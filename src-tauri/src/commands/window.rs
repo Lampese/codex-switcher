@@ -8,7 +8,7 @@ use std::{
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::{
-    auth::{load_app_settings, save_app_settings},
+    auth::{load_app_settings, mutate_app_settings},
     types::{DockDisplayMode, TrayApp, TrayDisplayMode, TrayTitle, UsageInfo},
 };
 
@@ -101,6 +101,9 @@ pub fn quit_app(app: AppHandle) {
 
 #[derive(serde::Serialize)]
 pub struct DisplaySettings {
+    // Read the OS registration directly. A user can change it outside Switcher.
+    launch_at_login: Option<bool>,
+    start_minimized: bool,
     tray_display_mode: TrayDisplayMode,
     dock_display_mode: Option<DockDisplayMode>,
     /// `None` on Windows, which shows no text next to the icon.
@@ -125,9 +128,13 @@ fn tray_apps() -> Vec<TrayApp> {
 }
 
 #[tauri::command]
-pub fn get_display_settings() -> Result<DisplaySettings, String> {
+pub fn get_display_settings(app: AppHandle) -> Result<DisplaySettings, String> {
     let settings = load_app_settings().map_err(|error| error.to_string())?;
     Ok(DisplaySettings {
+        launch_at_login: app
+            .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+            .and_then(|manager| manager.is_enabled().ok()),
+        start_minimized: settings.start_minimized,
         tray_display_mode: settings.tray_display_mode,
         dock_display_mode: if cfg!(target_os = "macos") {
             Some(settings.dock_display_mode)
@@ -139,11 +146,43 @@ pub fn get_display_settings() -> Result<DisplaySettings, String> {
     })
 }
 
+pub(crate) fn should_start_minimized(settings: &crate::types::AppSettings) -> bool {
+    settings.start_minimized && settings.tray_display_mode != TrayDisplayMode::Hidden
+}
+
+#[tauri::command]
+pub fn set_start_minimized(enabled: bool) -> Result<(), String> {
+    mutate_app_settings(|settings| {
+        settings.start_minimized = enabled;
+        Ok(())
+    })
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn set_launch_at_login(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app
+        .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+        .ok_or("Launch at login is unavailable on this system")?;
+    if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(|err| err.to_string())?;
+    if manager.is_enabled().map_err(|err| err.to_string())? != enabled {
+        return Err("The system did not apply your launch at login preference".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn set_tray_title(app: AppHandle, title: TrayTitle) -> Result<(), String> {
-    let mut settings = load_app_settings().map_err(|error| error.to_string())?;
-    settings.tray_title = title;
-    save_app_settings(&settings).map_err(|error| error.to_string())?;
+    mutate_app_settings(|settings| {
+        settings.tray_title = title;
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
     #[cfg(desktop)]
     crate::tray::refresh(&app);
     #[cfg(not(desktop))]
@@ -215,11 +254,14 @@ pub fn complete_close_behavior(
 ) -> Result<Option<DockDisplayMode>, String> {
     #[cfg(target_os = "macos")]
     {
-        let mut settings = crate::app_menu::set_dock_display_mode(&app, mode)
+        let settings = crate::app_menu::set_dock_display_mode(&app, mode)
             .map_err(|error| error.to_string())?;
         if dont_ask_again {
-            settings.close_behavior_prompt_enabled = false;
-            save_app_settings(&settings).map_err(|error| error.to_string())?;
+            mutate_app_settings(|settings| {
+                settings.close_behavior_prompt_enabled = false;
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
         }
         hide_main_window(&app);
         Ok(Some(settings.dock_display_mode))
@@ -247,5 +289,27 @@ pub fn should_prompt_for_close_behavior() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use crate::auth::test_support::TestHome;
+
+    #[test]
+    fn start_minimized_is_opt_in_and_always_has_a_visible_tray() {
+        let _home = TestHome::new();
+        let legacy: crate::types::AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!should_start_minimized(&legacy));
+        set_start_minimized(true).unwrap();
+        let mut settings = load_app_settings().unwrap();
+        assert!(should_start_minimized(&settings));
+        settings.tray_display_mode = TrayDisplayMode::Hidden;
+        assert!(!should_start_minimized(&settings));
+        settings.tray_display_mode = TrayDisplayMode::IconAndSession;
+        assert!(should_start_minimized(&settings));
+        set_start_minimized(false).unwrap();
+        assert_eq!(legacy, load_app_settings().unwrap());
     }
 }

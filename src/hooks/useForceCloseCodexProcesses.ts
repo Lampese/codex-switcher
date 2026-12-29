@@ -1,4 +1,5 @@
 import { useCallback, useState } from "react";
+import { t } from "../i18n";
 import type { CodexProcessInfo } from "../types";
 import { invokeBackend } from "../lib/platform";
 
@@ -42,25 +43,26 @@ export function useForceCloseCodexProcesses({
       const closedCount = Math.max(0, processCount - remainingCount);
 
       if (!latestProcessInfo) {
-        showToast("Could not verify that Codex closed. Account switching and reopening were skipped.", true);
+        showToast(t("Could not verify that Codex closed. Account switching and reopening were skipped."), true);
       } else if (result.targeted_count === 0) {
-        showToast("No running Codex processes found.");
+        showToast(t("No running Codex processes found."));
       } else if (remainingCount === 0) {
-        showToast(
-          `${forceClose ? "Force closed" : "Closed"} ${processCount} Codex session${
-            processCount === 1 ? "" : "s"
-          }.`
-        );
+        const action = forceClose ? t("Force closed") : t("Closed");
+        showToast(processCount === 1
+          ? t("{0} {1} Codex session.", action, processCount)
+          : t("{0} {1} Codex sessions.", action, processCount));
       } else if (closedCount > 0) {
+        const action = forceClose ? t("Force closed") : t("Closed");
         showToast(
-          `${forceClose ? "Force closed" : "Closed"} ${closedCount}/${processCount} Codex sessions. ${remainingCount} still running.`,
+          t("{0} {1}/{2} Codex sessions. {3} still running.", action, closedCount, processCount, remainingCount),
           true
         );
       } else {
+        const action = forceClose ? t("force close") : t("gracefully close");
         showToast(
-          `Could not ${forceClose ? "force close" : "gracefully close"} ${remainingCount} Codex session${
-            remainingCount === 1 ? "" : "s"
-          }.`,
+          remainingCount === 1
+            ? t("Could not {0} {1} Codex session.", action, remainingCount)
+            : t("Could not {0} {1} Codex sessions.", action, remainingCount),
           true
         );
       }
@@ -69,7 +71,7 @@ export function useForceCloseCodexProcesses({
     } catch (err) {
       console.error("Failed to close Codex processes:", err);
       if (requireAllDesktops) throw err;
-      showToast(`Close failed: ${formatError(err)}`, true);
+      showToast(t("Close failed: {0}", formatError(err)), true);
       return null;
     } finally {
       setConfirmOpen(false);

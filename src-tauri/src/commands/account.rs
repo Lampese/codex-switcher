@@ -1,16 +1,15 @@
 //! Account management Tauri commands
 
 use crate::auth::{
-    add_account, create_chatgpt_account_from_refresh_token, ensure_chatgpt_tokens_fresh_locked,
-    get_active_account, import_from_auth_json, import_from_auth_json_contents, load_accounts,
-    read_current_auth, remove_account, save_accounts, set_active_account, switch_to_account,
-    sync_active_account_tokens, touch_account, AUTH_OPERATION_LOCK,
+    acquire_auth_operation_lock, create_chatgpt_account_from_refresh_token,
+    ensure_chatgpt_tokens_fresh_locked, get_active_account, import_from_auth_json,
+    import_from_auth_json_contents, live_auth_matches_account, load_accounts, mutate_accounts,
+    mutate_accounts_with_auth, read_current_auth, remove_account, switch_to_account,
+    sync_active_account_tokens, validate_imported_store,
 };
-use crate::types::{
-    parse_chatgpt_id_token_claims, AccountInfo, AccountsStore, AuthData, AuthDotJson,
-    ImportAccountsSummary, StoredAccount,
-};
+use crate::types::{AccountInfo, AccountsStore, AuthData, ImportAccountsSummary, StoredAccount};
 
+#[cfg(not(test))]
 use super::process::ensure_codex_not_running;
 
 use anyhow::Context;
@@ -34,14 +33,14 @@ const SLIM_AUTH_API_KEY: u8 = 0;
 const SLIM_AUTH_CHATGPT: u8 = 1;
 
 const FULL_FILE_MAGIC: &[u8; 4] = b"CSWF";
-const FULL_FILE_VERSION: u8 = 1;
+const FULL_FILE_VERSION: u8 = 2;
 const FULL_SALT_LEN: usize = 16;
 const FULL_NONCE_LEN: usize = 24;
 const FULL_KDF_ITERATIONS: u32 = 210_000;
-const FULL_PRESET_PASSPHRASE: &str = "gT7kQ9mV2xN4pL8sR1dH6zW3cB5yF0uJ_aE7nK2tP9vM4rX1";
+const LEGACY_V1_PASSPHRASE: &str = "gT7kQ9mV2xN4pL8sR1dH6zW3cB5yF0uJ_aE7nK2tP9vM4rX1";
 
 const MAX_IMPORT_JSON_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_IMPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_IMPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const SLIM_IMPORT_CONCURRENCY: usize = 6;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -72,17 +71,33 @@ pub async fn list_accounts() -> Result<Vec<AccountInfo>, String> {
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
 
+    let masked: HashSet<_> = store.masked_account_ids.iter().collect();
     let accounts: Vec<AccountInfo> = store
         .accounts
         .iter()
         .map(|a| {
             let mut info = AccountInfo::from_stored(a, active_id);
+            info.is_masked = Some(masked.contains(&a.id));
             super::usage::apply_cached_account_metadata(&mut info);
             info
         })
         .collect();
 
     Ok(accounts)
+}
+
+#[tauri::command]
+pub async fn preview_account_recovery(
+) -> Result<Option<crate::auth::recovery::RecoveryPreview>, String> {
+    crate::auth::recovery::preview_recovery().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn restore_account_list(revision: String) -> Result<(), String> {
+    let _auth_guard = acquire_auth_operation_lock()
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::auth::recovery::restore_confirmed(&revision).map_err(|e| e.to_string())
 }
 
 /// Get the currently active account
@@ -116,31 +131,22 @@ pub async fn get_live_active_account_info() -> Result<Option<AccountInfo>, Strin
 
 /// Add an account from an auth.json file
 #[tauri::command]
-pub async fn add_account_from_file(path: String, name: String) -> Result<AccountInfo, String> {
-    // Import from the file
+pub async fn add_account_from_file(
+    path: String,
+    name: String,
+    skip_duplicate: Option<bool>,
+) -> Result<super::AccountAddition, String> {
     let account = import_from_auth_json(&path, name).map_err(|e| e.to_string())?;
-
-    // Add to storage
-    let stored = add_account(account).map_err(|e| e.to_string())?;
-
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let active_id = store.active_account_id.as_deref();
-
-    Ok(AccountInfo::from_stored(&stored, active_id))
+    super::replacement::add_or_confirm(account, skip_duplicate.unwrap_or(false))
 }
 
-/// Add an account from uploaded auth.json contents.
 pub async fn add_account_from_auth_json_text(
     name: String,
     contents: String,
-) -> Result<AccountInfo, String> {
+    skip_duplicate: Option<bool>,
+) -> Result<super::AccountAddition, String> {
     let account = import_from_auth_json_contents(&contents, name).map_err(|e| e.to_string())?;
-    let stored = add_account(account).map_err(|e| e.to_string())?;
-
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let active_id = store.active_account_id.as_deref();
-
-    Ok(AccountInfo::from_stored(&stored, active_id))
+    super::replacement::add_or_confirm(account, skip_duplicate.unwrap_or(false))
 }
 
 /// Switch to a different account
@@ -149,60 +155,37 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
     switch_account_by_id(&account_id).await
 }
 
-/// A checked active account is a no-op only when the live auth really belongs
-/// to it. A workspace ID alone does not identify a ChatGPT user, so require
-/// matching emails when available (or exactly the same ID token otherwise).
-pub(super) fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> bool {
-    match &account.auth_data {
-        AuthData::ApiKey { key } => {
-            live.tokens.is_none() && live.openai_api_key.as_deref() == Some(key.as_str())
-        }
-        AuthData::ChatGPT {
-            id_token,
-            account_id,
-            ..
-        } => {
-            let Some(tokens) = live.tokens.as_ref() else {
-                return false;
-            };
-            if live.openai_api_key.is_some() {
-                return false;
-            }
-            let stored = parse_chatgpt_id_token_claims(id_token);
-            let current = parse_chatgpt_id_token_claims(&tokens.id_token);
-            let stored_id = stored.account_id.as_ref().or(account_id.as_ref());
-            let current_id = current.account_id.as_ref().or(tokens.account_id.as_ref());
-            if stored_id.is_none() || stored_id != current_id {
-                return false;
-            }
-            match (stored.email.as_ref(), current.email.as_ref()) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                _ => id_token == &tokens.id_token,
-            }
-        }
-    }
-}
-
 #[tauri::command]
 pub async fn switch_account_if_current(
     account_id: String,
-    expected_active_id: String,
+    expected_active_id: Option<String>,
 ) -> Result<(), String> {
-    switch_account_checked(&account_id, Some(&expected_active_id)).await
+    switch_account_checked(
+        &account_id,
+        SwitchGuard::Current(expected_active_id.as_deref()),
+    )
+    .await
 }
 
 pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
-    switch_account_checked(account_id, None).await
+    switch_account_checked(account_id, SwitchGuard::Manual).await
 }
 
-async fn switch_account_checked(
-    account_id: &str,
-    expected_active_id: Option<&str>,
-) -> Result<(), String> {
-    let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
-    let mut store = load_accounts().map_err(|e| e.to_string())?;
+#[derive(Clone, Copy)]
+enum SwitchGuard<'a> {
+    Manual,
+    // A first switch can also be retried when both stored and live logins are absent.
+    Current(Option<&'a str>),
+}
+
+async fn switch_account_checked(account_id: &str, guard: SwitchGuard<'_>) -> Result<(), String> {
+    let _auth_guard = acquire_auth_operation_lock()
+        .await
+        .map_err(|e| e.to_string())?;
+    let store = load_accounts().map_err(|e| e.to_string())?;
     // Check under the same auth lock used by native tray switches.
-    if expected_active_id.is_some() && store.active_account_id.as_deref() != expected_active_id {
+    if matches!(guard, SwitchGuard::Current(expected) if store.active_account_id.as_deref() != expected)
+    {
         return Err("The active account changed; automatic switch cancelled".into());
     }
 
@@ -217,14 +200,16 @@ async fn switch_account_checked(
     // token refresh or last-used update is needed when it already matches.
     let already_active = store.active_account_id.as_deref() == Some(account_id);
     let live_auth = read_current_auth().map_err(|e| e.to_string())?;
-    if let Some(source_id) = expected_active_id {
-        let source = store
-            .accounts
-            .iter()
-            .find(|account| account.id == source_id);
-        let signed_in = source
-            .zip(live_auth.as_ref())
-            .is_some_and(|(source, live)| live_auth_matches_account(source, live));
+    if let SwitchGuard::Current(source) = guard {
+        let signed_in = match (source, live_auth.as_ref()) {
+            (None, None) => true,
+            (Some(id), Some(live)) => store
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .is_some_and(|account| live_auth_matches_account(account, live)),
+            _ => false,
+        };
         if !signed_in {
             return Err(
                 "Codex is signed in to a different account; automatic switch cancelled".into(),
@@ -233,34 +218,30 @@ async fn switch_account_checked(
         #[cfg(not(test))]
         super::process::ensure_no_codex_sessions()?;
     }
-    if already_active {
-        if let Some(auth) = live_auth.as_ref() {
-            if live_auth_matches_account(&store.accounts[target_index], auth) {
-                // Codex may have rotated tokens for the same authenticated user.
-                if sync_active_account_tokens(&mut store, auth) {
-                    save_accounts(&store).map_err(|e| e.to_string())?;
-                }
-                return Ok(());
-            }
-        }
+    let matching_live = live_auth.as_ref().filter(|auth| {
+        store
+            .active_account_id
+            .as_ref()
+            .and_then(|id| store.accounts.iter().find(|account| &account.id == id))
+            .is_some_and(|account| live_auth_matches_account(account, auth))
+    });
+    #[cfg(not(test))]
+    if !already_active || matching_live.is_none() {
+        ensure_codex_not_running()?;
     }
 
-    // Tests must never inspect or terminate a developer's real Codex process.
-    #[cfg(not(test))]
-    ensure_codex_not_running()?;
-
-    // ChatGPT rotates single-use refresh tokens. Preserve the latest token
-    // before replacing auth.json, otherwise switching back restores a stale one.
-    // Never import a different user's tokens solely because of a shared team
-    // workspace ID. A mismatched active account must take the repair path.
-    if let Some(auth) = live_auth.as_ref() {
-        let can_sync = store
-            .active_account_id
-            .as_deref()
-            .and_then(|id| store.accounts.iter().find(|account| account.id == id))
-            .is_some_and(|account| live_auth_matches_account(account, auth));
-        if can_sync && sync_active_account_tokens(&mut store, auth) {
-            save_accounts(&store).map_err(|e| e.to_string())?;
+    if let Some(auth) = matching_live {
+        mutate_accounts(|latest| {
+            anyhow::ensure!(
+                latest.active_account_id == store.active_account_id,
+                "Active account changed"
+            );
+            sync_active_account_tokens(latest, auth);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        if already_active {
+            return Ok(());
         }
     }
 
@@ -268,16 +249,42 @@ async fn switch_account_checked(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Write to ~/.codex/auth.json
-    switch_to_account(&account).map_err(|e| e.to_string())?;
-
-    // A repeated switch repairs auth.json without changing the active ID.
-    if !already_active {
-        set_active_account(account_id).map_err(|e| e.to_string())?;
+    #[cfg(not(test))]
+    match guard {
+        SwitchGuard::Manual => ensure_codex_not_running()?,
+        SwitchGuard::Current(_) => super::process::ensure_no_codex_sessions()?,
     }
 
-    // Update last_used_at
-    touch_account(account_id).map_err(|e| e.to_string())?;
+    // The network request may have taken seconds. Do not activate a deleted
+    // account, clobber a later login, or save an outdated copy of the list.
+    mutate_accounts_with_auth(
+        |latest| {
+            anyhow::ensure!(
+                latest.active_account_id == store.active_account_id,
+                "Active account changed"
+            );
+            let target = latest
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == account_id)
+                .context("Account no longer exists")?;
+            anyhow::ensure!(
+                target.auth_data == account.auth_data,
+                "Credentials changed during switch"
+            );
+            target.last_used_at = Some(chrono::Utc::now());
+            latest.active_account_id = Some(account_id.to_owned());
+            Ok(())
+        },
+        |_| {
+            anyhow::ensure!(
+                read_current_auth()? == live_auth,
+                "Codex login changed during switch"
+            );
+            switch_to_account(&account)
+        },
+    )
+    .map_err(|e| e.to_string())?;
 
     // Restart only positively identified IDE app-server helpers after switching.
     // Never terminate an interactive Codex CLI process, on either platform.
@@ -344,8 +351,7 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
         })?;
     validate_imported_store(&imported).map_err(|e| format!("{e:#}"))?;
 
-    let (merged, summary) = merge_accounts_store(current, imported);
-    save_accounts(&merged).map_err(|e| e.to_string())?;
+    let summary = merge_accounts_store(imported).map_err(|e| e.to_string())?;
     Ok(ImportAccountsSummary {
         total_in_payload,
         imported_count: summary.imported_count,
@@ -353,54 +359,50 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
     })
 }
 
-/// Export full account config as an encrypted file.
+/// Desktop and Web use the same backup format. Keep the expensive key
+/// derivation off the runtime, and never hold the storage lock while doing it.
 #[tauri::command]
-pub async fn export_accounts_full_encrypted_file(path: String) -> Result<(), String> {
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let encrypted =
-        encode_full_encrypted_store(&store, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
-    write_encrypted_file(&path, &encrypted).map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn export_accounts_full_encrypted_file(
+    path: String,
+    passphrase: String,
+) -> Result<(), String> {
+    let encrypted = export_accounts_full_encrypted_bytes(passphrase).await?;
+    crate::auth::write_atomic(std::path::Path::new(&path), &encrypted).map_err(|e| e.to_string())
 }
 
-/// Export full account config as encrypted bytes for browser clients.
-pub async fn export_accounts_full_encrypted_bytes() -> Result<Vec<u8>, String> {
+pub async fn export_accounts_full_encrypted_bytes(passphrase: String) -> Result<Vec<u8>, String> {
     let store = load_accounts().map_err(|e| e.to_string())?;
-    encode_full_encrypted_store(&store, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || encode_full_encrypted_store(&store, &passphrase))
+        .await
+        .map_err(|_| "Backup export interrupted")?
+        .map_err(|e| e.to_string())
 }
 
-/// Import full account config from an encrypted file, skipping existing accounts.
 #[tauri::command]
 pub async fn import_accounts_full_encrypted_file(
     path: String,
+    passphrase: Option<String>,
 ) -> Result<ImportAccountsSummary, String> {
     let encrypted = read_encrypted_file(&path).map_err(|e| e.to_string())?;
-    let imported = decode_full_encrypted_store(&encrypted, FULL_PRESET_PASSPHRASE)
-        .map_err(|e| e.to_string())?;
-    validate_imported_store(&imported).map_err(|e| e.to_string())?;
-
-    let current = load_accounts().map_err(|e| e.to_string())?;
-    let (merged, summary) = merge_accounts_store(current, imported);
-    save_accounts(&merged).map_err(|e| e.to_string())?;
-    Ok(summary)
+    import_accounts_full_encrypted_bytes(encrypted, passphrase).await
 }
 
-/// Import full account config from encrypted bytes uploaded through the browser UI.
 pub async fn import_accounts_full_encrypted_bytes(
     bytes: Vec<u8>,
+    passphrase: Option<String>,
 ) -> Result<ImportAccountsSummary, String> {
-    let imported =
-        decode_full_encrypted_store(&bytes, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
+    let imported = tokio::task::spawn_blocking(move || {
+        decode_full_encrypted_store(&bytes, passphrase.as_deref())
+    })
+    .await
+    .map_err(|_| "Backup import interrupted")?
+    .map_err(|e| e.to_string())?;
     validate_imported_store(&imported).map_err(|e| e.to_string())?;
-
-    let current = load_accounts().map_err(|e| e.to_string())?;
-    let (merged, summary) = merge_accounts_store(current, imported);
-    save_accounts(&merged).map_err(|e| e.to_string())?;
-    Ok(summary)
+    merge_accounts_store(imported).map_err(|e| e.to_string())
 }
 
 /// Find positively identified Antigravity codex assistant processes on Unix.
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 fn find_antigravity_processes() -> anyhow::Result<Vec<u32>> {
     let mut pids = Vec::new();
 
@@ -638,7 +640,15 @@ async fn restore_slim_accounts(
 }
 
 fn encode_full_encrypted_store(store: &AccountsStore, passphrase: &str) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        !passphrase.trim().is_empty(),
+        "A backup passphrase is required"
+    );
     let json = serde_json::to_vec(store).context("Failed to serialize account store")?;
+    anyhow::ensure!(
+        json.len() as u64 <= MAX_IMPORT_JSON_BYTES,
+        "Account data exceeds the backup restore limit"
+    );
     let compressed = compress_bytes(&json).context("Failed to compress account store")?;
 
     let mut salt = [0u8; FULL_SALT_LEN];
@@ -665,7 +675,7 @@ fn encode_full_encrypted_store(store: &AccountsStore, passphrase: &str) -> anyho
 
 fn decode_full_encrypted_store(
     file_bytes: &[u8],
-    passphrase: &str,
+    passphrase: Option<&str>,
 ) -> anyhow::Result<AccountsStore> {
     if file_bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
         anyhow::bail!("Encrypted file is too large");
@@ -680,10 +690,13 @@ fn decode_full_encrypted_store(
         anyhow::bail!("Encrypted file header is invalid");
     }
 
-    let version = file_bytes[4];
-    if version != FULL_FILE_VERSION {
-        anyhow::bail!("Unsupported encrypted file version: {version}");
-    }
+    let passphrase = match file_bytes[4] {
+        1 => LEGACY_V1_PASSPHRASE,
+        FULL_FILE_VERSION => passphrase
+            .filter(|value| !value.trim().is_empty())
+            .context("A passphrase is required for this backup")?,
+        version => anyhow::bail!("Unsupported encrypted file version: {version}"),
+    };
 
     let salt_start = 5;
     let nonce_start = salt_start + FULL_SALT_LEN;
@@ -735,106 +748,51 @@ fn decompress_bytes_with_limit(input: &[u8], max_bytes: u64) -> anyhow::Result<V
     Ok(decompressed)
 }
 
-fn write_encrypted_file(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    fs::write(path, bytes).with_context(|| format!("Failed to write file: {path}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to set file permissions: {path}"))?;
-    }
-
-    Ok(())
-}
-
 fn read_encrypted_file(path: &str) -> anyhow::Result<Vec<u8>> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("Failed to read file metadata: {path}"))?;
-    if metadata.len() > MAX_IMPORT_FILE_BYTES {
-        anyhow::bail!("Encrypted file is too large");
-    }
-
-    fs::read(path).with_context(|| format!("Failed to read file: {path}"))
+    let file = fs::File::open(path).context("Failed to open backup file")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMPORT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
-fn validate_imported_store(store: &AccountsStore) -> anyhow::Result<()> {
-    let mut ids = HashSet::new();
-    let mut names = HashSet::new();
+fn merge_accounts_store(imported: AccountsStore) -> anyhow::Result<ImportAccountsSummary> {
+    mutate_accounts(|current| {
+        let imported_version = imported.version;
+        // Import cannot select a different account or implicitly sign in.
+        current.active_account_id = current
+            .active_account_id
+            .take()
+            .filter(|id| current.accounts.iter().any(|a| &a.id == id));
+        let masked: HashSet<_> = imported.masked_account_ids.into_iter().collect();
+        let total_in_payload = imported.accounts.len();
+        let mut imported_count = 0usize;
+        let mut existing_ids: HashSet<String> =
+            current.accounts.iter().map(|a| a.id.clone()).collect();
+        let mut existing_names: HashSet<String> =
+            current.accounts.iter().map(|a| a.name.clone()).collect();
 
-    for account in &store.accounts {
-        if account.id.trim().is_empty() {
-            anyhow::bail!("Import contains an account with empty id");
-        }
-        if account.name.trim().is_empty() {
-            anyhow::bail!("Import contains an account with empty name");
-        }
-        if !ids.insert(account.id.clone()) {
-            anyhow::bail!("Import contains duplicate account id: {}", account.id);
-        }
-        if !names.insert(account.name.clone()) {
-            anyhow::bail!("Import contains duplicate account name: {}", account.name);
-        }
-    }
-
-    if let Some(active_id) = &store.active_account_id {
-        if !ids.contains(active_id) {
-            anyhow::bail!("Import references a missing active account: {active_id}");
-        }
-    }
-
-    Ok(())
-}
-
-fn merge_accounts_store(
-    mut current: AccountsStore,
-    imported: AccountsStore,
-) -> (AccountsStore, ImportAccountsSummary) {
-    let imported_version = imported.version;
-    let imported_active_id = imported.active_account_id;
-    let total_in_payload = imported.accounts.len();
-    let mut imported_count = 0usize;
-    let mut existing_ids: HashSet<String> = current.accounts.iter().map(|a| a.id.clone()).collect();
-    let mut existing_names: HashSet<String> =
-        current.accounts.iter().map(|a| a.name.clone()).collect();
-
-    for account in imported.accounts {
-        if existing_ids.contains(&account.id) || existing_names.contains(&account.name) {
-            continue;
-        }
-        existing_ids.insert(account.id.clone());
-        existing_names.insert(account.name.clone());
-        current.accounts.push(account);
-        imported_count += 1;
-    }
-
-    current.version = current.version.max(imported_version).max(1);
-
-    let current_active_is_valid = current
-        .active_account_id
-        .as_ref()
-        .is_some_and(|id| current.accounts.iter().any(|a| &a.id == id));
-
-    if !current_active_is_valid {
-        if let Some(imported_active) = imported_active_id {
-            if current.accounts.iter().any(|a| a.id == imported_active) {
-                current.active_account_id = Some(imported_active);
-            } else {
-                current.active_account_id = current.accounts.first().map(|a| a.id.clone());
+        for account in imported.accounts {
+            if existing_ids.contains(&account.id) || existing_names.contains(&account.name) {
+                continue;
             }
-        } else {
-            current.active_account_id = current.accounts.first().map(|a| a.id.clone());
+            existing_ids.insert(account.id.clone());
+            existing_names.insert(account.name.clone());
+            if masked.contains(&account.id) && !current.masked_account_ids.contains(&account.id) {
+                current.masked_account_ids.push(account.id.clone());
+            }
+            current.accounts.push(account);
+            imported_count += 1;
         }
-    }
 
-    (
-        current,
-        ImportAccountsSummary {
+        current.version = current.version.max(imported_version).max(1);
+
+        Ok(ImportAccountsSummary {
             total_in_payload,
             imported_count,
             skipped_count: total_in_payload.saturating_sub(imported_count),
-        },
-    )
+        })
+    })
 }
 
 /// Get the list of masked account IDs
@@ -843,17 +801,17 @@ pub async fn get_masked_account_ids() -> Result<Vec<String>, String> {
     crate::auth::storage::get_masked_account_ids().map_err(|e| e.to_string())
 }
 
-/// Set the list of masked account IDs
+/// Change only the selected rows. Older API clients send a complete list with no flag.
 #[tauri::command]
-pub async fn set_masked_account_ids(ids: Vec<String>) -> Result<(), String> {
-    crate::auth::storage::set_masked_account_ids(ids).map_err(|e| e.to_string())
+pub async fn set_masked_account_ids(ids: Vec<String>, masked: Option<bool>) -> Result<(), String> {
+    crate::auth::storage::set_masked_account_ids(ids, masked).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod active_account_repair_tests {
     use super::{
         get_live_active_account_info, live_auth_matches_account, switch_account_by_id,
-        switch_account_if_current, AUTH_OPERATION_LOCK,
+        switch_account_if_current,
     };
     use crate::auth::{get_codex_auth_file, load_accounts, read_current_auth, save_accounts};
     use crate::types::{AccountsStore, StoredAccount};
@@ -879,6 +837,30 @@ mod active_account_repair_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), unchanged);
         let stored = load_accounts().unwrap();
         assert_eq!(stored.accounts[0].last_used_at, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_backup_cannot_partially_switch_the_live_login() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let old = StoredAccount::new_api_key("Old".into(), "old".into());
+        let new = StoredAccount::new_api_key("New".into(), "new".into());
+        let store = AccountsStore {
+            active_account_id: Some(old.id.clone()),
+            accounts: vec![old.clone(), new.clone()],
+            ..Default::default()
+        };
+        save_accounts(&store).unwrap();
+        crate::auth::switch_to_account(&old).unwrap();
+        let live = read_current_auth().unwrap();
+        // A directory where the backup should go fails even under privileged CI.
+        let backup = crate::auth::get_config_dir()
+            .unwrap()
+            .join("accounts.json.bak");
+        std::fs::create_dir(&backup).unwrap();
+        let err = switch_account_by_id(&new.id).await.unwrap_err();
+        assert!(err.contains("previous account list"));
+        assert_eq!(read_current_auth().unwrap(), live);
+        assert_eq!(load_accounts().unwrap(), store);
     }
 
     #[test]
@@ -1025,7 +1007,7 @@ mod active_account_repair_tests {
         // Missing auth, then a login made outside Switcher: never overwritten.
         assert!(get_live_active_account_info().await.unwrap().is_none());
         assert!(
-            switch_account_if_current(target.id.clone(), source.id.clone())
+            switch_account_if_current(target.id.clone(), Some(source.id.clone()))
                 .await
                 .is_err()
         );
@@ -1034,7 +1016,7 @@ mod active_account_repair_tests {
         std::fs::write(&path, other).unwrap();
         assert!(get_live_active_account_info().await.unwrap().is_none());
         assert!(
-            switch_account_if_current(target.id.clone(), source.id.clone())
+            switch_account_if_current(target.id.clone(), Some(source.id.clone()))
                 .await
                 .is_err()
         );
@@ -1043,7 +1025,29 @@ mod active_account_repair_tests {
         std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-source"}"#).unwrap();
         let live = get_live_active_account_info().await.unwrap().unwrap();
         assert_eq!(live.id, source.id);
-        switch_account_if_current(target.id.clone(), source.id)
+        switch_account_if_current(target.id.clone(), Some(source.id))
+            .await
+            .unwrap();
+        assert_eq!(load_accounts().unwrap().active_account_id, Some(target.id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_switch_retry_does_not_replace_an_external_login() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let target = StoredAccount::new_api_key("Target".into(), "sk-target".into());
+        save_accounts(&AccountsStore {
+            accounts: vec![target.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        let path = get_codex_auth_file().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"OPENAI_API_KEY":"sk-external"}"#).unwrap();
+        assert!(switch_account_if_current(target.id.clone(), None)
+            .await
+            .is_err());
+        std::fs::remove_file(path).unwrap();
+        switch_account_if_current(target.id.clone(), None)
             .await
             .unwrap();
         assert_eq!(load_accounts().unwrap().active_account_id, Some(target.id));
@@ -1057,9 +1061,11 @@ mod active_account_repair_tests {
             ..Default::default()
         };
         save_accounts(&store).unwrap();
-        let guard = AUTH_OPERATION_LOCK.lock().await;
-        let mut pending =
-            std::pin::pin!(switch_account_if_current("target".into(), "source".into()));
+        let guard = crate::auth::acquire_auth_operation_lock().await.unwrap();
+        let mut pending = std::pin::pin!(switch_account_if_current(
+            "target".into(),
+            Some("source".into())
+        ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
                 .await
@@ -1077,5 +1083,121 @@ mod active_account_repair_tests {
             Some("manual-choice")
         );
         assert!(read_current_auth().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod full_backup_tests {
+    use super::*;
+    use crate::auth::add_account;
+    use crate::auth::{
+        get_accounts_file, get_config_dir, set_masked_account_ids, test_support::TestHome,
+    };
+    use base64::engine::general_purpose::STANDARD;
+
+    #[tokio::test]
+    async fn imports_previous_web_binary_v1_without_changing_the_login() {
+        let _home = TestHome::new();
+        let bytes = STANDARD
+            .decode(include_str!("../../tests/fixtures/full-v1.b64").trim())
+            .unwrap();
+        let summary = import_accounts_full_encrypted_bytes(bytes, None)
+            .await
+            .unwrap();
+        assert_eq!(summary.imported_count, 1);
+        let store = load_accounts().unwrap();
+        assert!(store.active_account_id.is_none());
+        assert_eq!(store.accounts[0].name, "Legacy fixture");
+    }
+
+    #[tokio::test]
+    async fn mask_patches_preserve_other_rows_and_list_snapshots_include_visibility() {
+        let _home = TestHome::new();
+        let add = |name: &str| {
+            add_account(StoredAccount::new_api_key(name.into(), "test".into()))
+                .unwrap()
+                .id
+        };
+        let a = add("one");
+        let b = add("two");
+        super::set_masked_account_ids(vec![a.clone()], None)
+            .await
+            .unwrap();
+        super::set_masked_account_ids(vec![b.clone()], Some(true))
+            .await
+            .unwrap();
+        super::set_masked_account_ids(vec![b.clone()], Some(true))
+            .await
+            .unwrap();
+        let rows = super::list_accounts().await.unwrap();
+        assert!(rows.iter().all(|row| row.is_masked == Some(true)));
+        super::set_masked_account_ids(vec![a], Some(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            super::get_masked_account_ids().await.unwrap(),
+            std::slice::from_ref(&b)
+        );
+        remove_account(&b).unwrap();
+        assert!(super::get_masked_account_ids().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_backup_v2_round_trip_and_atomic_rejections() {
+        let _home = TestHome::new();
+        let account =
+            add_account(StoredAccount::new_api_key("saved".into(), "fixture".into())).unwrap();
+        set_masked_account_ids(vec![account.id.clone()], None).unwrap();
+        let pass = " unique test phrase 🔑 ";
+        let path = get_config_dir().unwrap().join("export.cswf");
+        let dest = path.to_str().unwrap().to_owned();
+        assert!(
+            export_accounts_full_encrypted_file(dest.clone(), "  ".into())
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        export_accounts_full_encrypted_file(dest.clone(), pass.into())
+            .await
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let other = export_accounts_full_encrypted_bytes(pass.into())
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..5], b"CSWF\x02");
+        assert_ne!(&bytes[5..21], &other[5..21]);
+        assert_ne!(&bytes[21..45], &other[21..45]);
+        remove_account(&account.id).unwrap();
+        let current =
+            add_account(StoredAccount::new_api_key("current".into(), "local".into())).unwrap();
+        mutate_accounts(|store| {
+            store.active_account_id = Some(current.id.clone());
+            Ok(())
+        })
+        .unwrap();
+        let before = fs::read(get_accounts_file().unwrap()).unwrap();
+        for wrong in [None, Some(" ".into()), Some(pass.trim().into())] {
+            let err = import_accounts_full_encrypted_file(dest.clone(), wrong)
+                .await
+                .unwrap_err();
+            assert!(!err.contains(pass.trim()));
+        }
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(import_accounts_full_encrypted_bytes(bad, Some(pass.into()))
+            .await
+            .is_err());
+        assert_eq!(fs::read(get_accounts_file().unwrap()).unwrap(), before);
+        let imported = import_accounts_full_encrypted_bytes(bytes, Some(pass.into()))
+            .await
+            .unwrap();
+        assert_eq!(imported.imported_count, 1);
+        let store = load_accounts().unwrap();
+        assert_eq!(store.active_account_id, Some(current.id));
+        assert!(store.masked_account_ids.contains(&account.id));
+        for entry in fs::read_dir(get_config_dir().unwrap()).unwrap() {
+            let data = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&data).contains(pass.trim()));
+        }
     }
 }
