@@ -224,6 +224,10 @@ async fn invoke_web_command(
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(fetch_usage(&args.account_id).await?)
         }
+        "get_account_reset_credits" => {
+            let args: AccountIdArgs = parse_args(payload)?;
+            to_json(crate::commands::get_account_reset_credits(args.account_id).await?)
+        }
         "get_account_usage_stats" => {
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(get_account_usage_stats(args.account_id).await?)

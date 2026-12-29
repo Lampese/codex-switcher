@@ -1,5 +1,6 @@
 //! Host-owned warm-ups. The desktop app and codex-web share policy and
 //! completion history even when every webview or browser tab is closed.
+mod redemption;
 mod scheduler;
 pub(crate) use scheduler::manual_warmup;
 pub use scheduler::{observe_usage, run_scheduler};
@@ -126,6 +127,11 @@ pub struct AutoWarmupState {
     pub times: Vec<String>,
     // Account -> HH:MM -> date in the host time zone.
     pub timed_successes: HashMap<String, HashMap<String, String>>,
+    // Local account ID -> identity at explicit opt-in. Never inherited from enabled_all.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    redeem_accounts: HashMap<String, String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    redemption_attempts: HashMap<String, redemption::Attempt>,
 }
 
 impl AutoWarmupState {
@@ -287,6 +293,8 @@ pub struct WarmupPolicy {
     timed_enabled: bool,
     times: Vec<String>,
     last_success: HashMap<String, i64>,
+    redeem_account_ids: Vec<String>,
+    last_redemptions: HashMap<String, redemption::Report>,
     host_time: String,
     time_zone: String,
 }
@@ -301,6 +309,8 @@ impl From<&AutoWarmupState> for WarmupPolicy {
             account_ids: state.account_ids.clone(),
             timed_enabled: state.timed_enabled,
             times: state.times.clone(),
+            redeem_account_ids: state.redeem_accounts.keys().cloned().collect(),
+            last_redemptions: redemption::recent_reports(state, now.timestamp_millis()),
             last_success: state
                 .ledger
                 .iter()
@@ -324,6 +334,7 @@ pub struct AccountToggle {
 pub struct PolicyPatch {
     enabled_all: Option<bool>,
     account: Option<AccountToggle>,
+    redeem: Option<AccountToggle>,
     timed_enabled: Option<bool>,
     times: Option<Vec<String>>,
 }
@@ -357,6 +368,11 @@ fn set_toggle(list: &mut Vec<String>, toggle: AccountToggle) {
 
 pub fn set_policy(patch: PolicyPatch) -> Result<WarmupPolicy> {
     let times = patch.times.map(normalized_times).transpose()?;
+    let grant = patch.redeem.as_ref().filter(|toggle| toggle.enabled)
+        .map(|toggle| {
+            let account = crate::auth::get_account(&toggle.account_id)?.context("Select a saved ChatGPT account")?;
+            redemption::identity(&account).context("Sign in to confirm your ChatGPT user and workspace before enabling automatic resets")
+        }).transpose()?;
     if let Some(toggle) = &patch.account {
         if toggle.enabled {
             anyhow::ensure!(
@@ -375,6 +391,13 @@ pub fn set_policy(patch: PolicyPatch) -> Result<WarmupPolicy> {
         if let Some(account) = patch.account {
             set_toggle(&mut state.account_ids, account);
         }
+        if let Some(toggle) = patch.redeem {
+            if let Some(identity) = grant {
+                state.redeem_accounts.insert(toggle.account_id, identity);
+            } else {
+                state.redeem_accounts.remove(&toggle.account_id);
+            }
+        }
         if let Some(enabled) = patch.timed_enabled {
             state.timed_enabled = enabled;
         }
@@ -389,6 +412,7 @@ pub(crate) fn forget(account_id: &str) -> Result<()> {
     update_state(|state| {
         state.account_ids.retain(|id| id != account_id);
         state.ledger.remove(account_id);
+        state.redeem_accounts.remove(account_id);
         state.timed_successes.remove(account_id);
     })
 }

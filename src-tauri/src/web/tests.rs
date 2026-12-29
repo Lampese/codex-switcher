@@ -55,6 +55,7 @@ async fn bearer_is_checked_before_json_or_command_dispatch() {
         "cancel_login",
         "get_warmup_state",
         "set_warmup_policy",
+        "get_account_reset_credits",
         "complete_login",
         "restore_account_list",
         "kill_codex_processes",
@@ -288,7 +289,8 @@ async fn policy_changes_can_stop_background_work_while_web_commands_are_busy() {
             .bearer_auth("policy-token")
     };
     let _slow_command = COMMAND_QUEUE.lock().await;
-    let patch = json!({"patch":{"times":["5:01"], "timedEnabled":false}});
+    let patch = json!({"patch":{"times":["5:01"], "timedEnabled":false,
+        "redeem":{"accountId":"removed","enabled":false}}});
     let saved = command("set_warmup_policy")
         .json(&patch)
         .send()
@@ -304,9 +306,10 @@ async fn policy_changes_can_stop_background_work_while_web_commands_are_busy() {
         .await
         .unwrap();
     assert_eq!(view["times"], json!(["05:01"]));
+    assert_eq!(view["redeemAccountIds"], json!([]));
     assert_eq!(view["timedEnabled"], false);
     let forged = command("set_warmup_policy")
-        .json(&json!({"patch":{"ledger":{}}}))
+        .json(&json!({"patch":{"redemptionAttempts":{}}}))
         .send()
         .await
         .unwrap();

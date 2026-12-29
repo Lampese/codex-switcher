@@ -55,7 +55,7 @@ export function getResetCreditsDisplayCount(
 let resetCreditsQueue: Promise<void> = Promise.resolve();
 
 export function queueResetCreditsCheck<T>(request: () => Promise<T>): Promise<T> {
-  // The backend GET has a 20s timeout. Never retry OAuth error strings that
+  // The backend bounds the GET duration. Never retry OAuth error strings that
   // are not emitted by upstream, and let a failed check release the queue.
   const next = resetCreditsQueue.then(request);
   resetCreditsQueue = next.then(

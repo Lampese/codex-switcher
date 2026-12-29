@@ -184,6 +184,7 @@ function App() {
   } | null>(null);
   const warmupPolicy = useWarmupPolicy();
   const autoWarmupAllEnabled = warmupPolicy.state?.enabledAll ?? false;
+  const redeemAccountIds = new Set(warmupPolicy.state?.redeemAccountIds);
   const autoWarmupAccountIds = new Set(warmupPolicy.state?.accountIds);
   const [autoWarmupRunningIds, setAutoWarmupRunningIds] = useState(new Set<string>());
   const [timedRunningIds, setTimedRunningIds] = useState(new Set<string>());
@@ -1650,6 +1651,12 @@ function App() {
                 autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id),
                 autoWarmupRunningIds.has(account.id)
               )}
+              automaticReset={account.auth_mode === "chat_g_p_t" && warmupPolicy.state ? {
+                enabled: redeemAccountIds.has(account.id),
+                saving: warmupPolicy.saving,
+                last: warmupPolicy.state.lastRedemptions[account.id],
+                setEnabled: enabled => void warmupPolicy.save({ redeem: { accountId: account.id, enabled } }),
+              } : undefined}
               autoWarmupSaving={warmupPolicy.saving || !warmupPolicy.state}
               onToggleAutoWarmup={account.auth_mode === "chat_g_p_t" ? () => void warmupPolicy.save({
                 account: { accountId: account.id, enabled: !autoWarmupAccountIds.has(account.id) },

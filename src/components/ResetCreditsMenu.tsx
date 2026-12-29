@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import type { RedemptionReport } from "../hooks/useWarmupPolicy";
 import { t } from "../i18n";
 import type { AccountResetCredits } from "../types";
 import { formatResetCreditDateTime, getAvailableResetCredits, getResetCreditsDisplayCount } from "../lib/resetCredits";
@@ -47,10 +48,29 @@ function formatExpiryDetail(expiresAt: string | null): string {
   return t("Expires {0}", expiry);
 }
 
+export interface AutomaticReset {
+  enabled: boolean;
+  saving: boolean;
+  last?: RedemptionReport;
+  setEnabled: (enabled: boolean) => void;
+}
+
+function resultLabel(result: RedemptionReport) {
+  switch (result.outcome) {
+    case "reset": return t("Limits reset");
+    case "nothing_to_reset": return t("Nothing to reset");
+    case "already_redeemed": return t("Already redeemed");
+    case "no_credit": return t("Credit unavailable");
+    default: return t("Reset unconfirmed. Check your account before trying manually.");
+  }
+}
+
 export function ResetCreditsMenu({
+  automatic,
   compact,
   resetCredits,
 }: {
+  automatic?: AutomaticReset;
   compact: boolean;
   resetCredits: AccountResetCredits | null;
 }) {
@@ -94,11 +114,8 @@ export function ResetCreditsMenu({
     };
   }, [isOpen]);
 
-  useEffect(() => {
-    setIsOpen(false);
-  }, [resetCredits]);
-
-  if (count === 0) return null;
+  if (!automatic && !count) return null;
+  const setting = automatic?.enabled ? t("Auto-reset on") : t("Auto-reset off");
 
   return (
     <div ref={wrapperRef} className="relative min-w-0 max-w-full">
@@ -110,24 +127,33 @@ export function ResetCreditsMenu({
         aria-haspopup="dialog"
         onClick={() => setIsOpen((open) => !open)}
         className={
-          compact
+          count === 0
+            ? `flex items-center gap-1 rounded-md px-1.5 py-1 text-xs hover:underline ${automatic?.enabled
+                ? "text-emerald-700 dark:text-emerald-300"
+                : "text-gray-500 dark:text-gray-400"}`
+            : compact
             ? `flex min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] leading-none transition-colors hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-sky-400/60 ${tone.container} ${tone.text}`
             : `flex max-w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-xs transition-colors hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-sky-400/60 ${tone.container}`
         }
-        title={t("{0} · {1} · Click for expiry details", countLabel, nextExpiryLabel)}
+        title={count ? t("{0} · {1} · Click for expiry details", countLabel, nextExpiryLabel) : t("Automatic reset settings")}
       >
-        <span
-          className={
-            compact
-              ? "shrink-0 whitespace-nowrap font-semibold"
-              : `whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium ${tone.badge}`
-          }
-        >
-          {countLabel}
-        </span>
-        <span className={`truncate ${compact ? "" : tone.text}`}>
-          · {nextExpiryLabel}
-        </span>
+        {count > 0 ? (
+          <>
+            <span
+              className={
+                compact
+                  ? "shrink-0 whitespace-nowrap font-semibold"
+                  : `whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium ${tone.badge}`
+              }
+            >
+              {countLabel}
+            </span>
+            <span className={`truncate ${compact ? "" : tone.text}`}>
+              · {nextExpiryLabel}
+            </span>
+            {automatic?.enabled && <span className="shrink-0">{setting}</span>}
+          </>
+        ) : setting}
         <svg
           className={`h-3 w-3 shrink-0 transition-transform ${isOpen ? "rotate-180" : ""}`}
           viewBox="0 0 12 12"
@@ -151,34 +177,62 @@ export function ResetCreditsMenu({
           aria-label={t("Reset credit expiry details")}
           className="absolute right-0 top-full z-30 mt-2 w-80 max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-gray-200 bg-white text-left shadow-xl dark:border-gray-700 dark:bg-gray-900"
         >
-          <div className="flex items-center justify-between border-b border-gray-100 px-3 py-2.5 dark:border-gray-800">
-            <span className="text-xs font-semibold text-gray-900 dark:text-gray-100">
-              {t("Available resets")}
-            </span>
-            <span className="text-[11px] text-gray-500 dark:text-gray-400">
-              {count}
-            </span>
-          </div>
-          <div className="max-h-64 overflow-y-auto py-1">
-            {availableCredits.map((credit, index) => (
-              <div
-                key={credit.id}
-                className="flex items-start gap-2.5 px-3 py-2.5 text-xs"
-              >
-                <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-semibold ${tone.badge}`}>
-                  {index + 1}
+          {automatic && (
+            <div className="border-b border-gray-100 p-3 text-xs dark:border-gray-800">
+              <label className="flex cursor-pointer items-start gap-2 text-gray-900 dark:text-gray-100">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-600"
+                  checked={automatic.enabled}
+                  disabled={automatic.saving}
+                  onChange={event => automatic.setEnabled(event.target.checked)}
+                />
+                <span>
+                  <span className="font-medium">{t("Use resets in the last minute before expiry")}</span>
+                  <span className="mt-1 block leading-relaxed text-gray-500 dark:text-gray-400">
+                    {t("This spends a reset credit on this account even if quota remains. Keep the desktop app or Web server running.")}
+                  </span>
                 </span>
-                <div className="min-w-0">
-                  <div className="truncate font-medium text-gray-800 dark:text-gray-200">
-                    {credit.title?.trim() || t("Reset {0}", index + 1)}
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">
-                    {formatExpiryDetail(credit.expires_at)}
+              </label>
+              {automatic.last && (
+                <p role="status" className="mt-2 text-gray-600 dark:text-gray-300">
+                  {formatResetCreditDateTime(new Date(automatic.last.at).toISOString())} · {resultLabel(automatic.last)}
+                </p>
+              )}
+            </div>
+          )}
+          {resetCredits && (
+            <div className="flex items-center justify-between border-b border-gray-100 px-3 py-2.5 dark:border-gray-800">
+              <span className="text-xs font-semibold text-gray-900 dark:text-gray-100">
+                {t("Available resets")}
+              </span>
+              <span className="text-[11px] text-gray-500 dark:text-gray-400">
+                {count}
+              </span>
+            </div>
+          )}
+          {availableCredits.length > 0 && (
+            <div className="max-h-64 overflow-y-auto py-1">
+              {availableCredits.map((credit, index) => (
+                <div
+                  key={credit.id}
+                  className="flex items-start gap-2.5 px-3 py-2.5 text-xs"
+                >
+                  <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-semibold ${tone.badge}`}>
+                    {index + 1}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-gray-800 dark:text-gray-200">
+                      {credit.title?.trim() || t("Reset {0}", index + 1)}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">
+                      {formatExpiryDetail(credit.expires_at)}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
           {unknownDetails > 0 && (
             <div className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
               {unknownDetails} {unknownDetails === 1 ? t("reset has") : t("resets have")} {t("no individual expiry details from OpenAI.")}

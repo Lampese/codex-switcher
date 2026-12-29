@@ -200,7 +200,7 @@ credit expiry times can follow the system clock or use 12- or 24-hour time.
 
 ## Usage and Reset Credits
 
-Codex Switcher shows two kinds of account usage information:
+Codex Switcher displays usage and reset information for each account.
 
 - **Rate limits** – the account card shows the current 5-hour and weekly limit
   windows, remaining percentage, reset timing, credit balance, and subscription
@@ -214,6 +214,22 @@ Codex Switcher shows two kinds of account usage information:
   compact badge next to the plan badge. It includes the available count and the
   closest expiry date, hides zero-count results, and turns amber within 10 days
   or red within 3 days of expiry.
+
+### Optional automatic resets
+
+Open the reset badge (or **Auto-reset off**) on a saved ChatGPT account.
+**Use resets in the last minute before expiry** is off by default for every
+account. Enabling it authorizes Switcher to spend that account's eligible
+manual reset credits even if you have quota left. It does not activate when
+you run out of quota. Switch it off in the same menu at any time.
+
+Keep the desktop app or Web server running with an accurate clock. Switcher
+rechecks each known expiration during its final minute. It skips credits
+without a confirmed ID, eligible status or expiration. The menu shows the
+last result for 24 hours. A timeout after submission leaves the result
+unconfirmed. Switcher will not submit the same credit again. Check your
+account before taking further action. If you change users or workspaces,
+review the setting and opt in again.
 
 The tray popup also includes compact active-account stats for today and
 the last 7 days, while keeping the normal rate-limit refresh flow separate.

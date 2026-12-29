@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { t } from "../i18n";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
+
+export interface RedemptionReport {
+  at: number;
+  outcome: "reset" | "nothing_to_reset" | "no_credit" | "already_redeemed" | null;
+}
 
 export interface WarmupPolicy {
   enabledAll: boolean;
   accountIds: string[];
+  redeemAccountIds: string[];
+  lastRedemptions: Record<string, RedemptionReport>;
   timedEnabled: boolean;
   times: string[];
   lastSuccess: Record<string, number>;
@@ -14,6 +22,7 @@ export interface WarmupPolicy {
 interface PolicyPatch {
   enabledAll?: boolean;
   account?: { accountId: string; enabled: boolean };
+  redeem?: { accountId: string; enabled: boolean };
   timedEnabled?: boolean;
   times?: string[];
 }
@@ -37,7 +46,7 @@ export function useWarmupPolicy() {
         setError(null);
       }
     } catch (err) {
-      if (request === revision.current) setError(String(err));
+      if (request === revision.current) setError(t(String(err)));
     }
   }, []);
 
@@ -53,7 +62,7 @@ export function useWarmupPolicy() {
         void import("@tauri-apps/api/event").then(({ emit }) => emit(CHANGED)).catch(() => {});
       }
     } catch (err) {
-      setError(String(err));
+      setError(t(String(err)));
     } finally {
       writing.current = false;
       setSaving(false);

@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import type { AccountResetCredits, AccountWithUsage } from "../types";
 import { invokeBackend } from "../lib/platform";
 import { AccountUsageStats } from "./AccountUsageStats";
-import { ResetCreditsMenu } from "./ResetCreditsMenu";
+import { ResetCreditsMenu, type AutomaticReset } from "./ResetCreditsMenu";
 import { getResetCreditsDisplayCount, queueResetCreditsCheck } from "../lib/resetCredits";
 import { needsRelogin } from "../lib/usageError";
 import { MaskIcon } from "./MaskIcon";
@@ -37,6 +37,7 @@ interface AccountCardProps {
   warmingUp?: boolean;
   masked?: boolean;
   onToggleMask?: () => void;
+  automaticReset?: AutomaticReset;
   autoWarmupSaving?: boolean;
   autoWarmupEnabled?: boolean;
   autoWarmupManagedByAll?: boolean;
@@ -131,6 +132,7 @@ export function AccountCard({
   warmingUp,
   masked = false,
   onToggleMask,
+  automaticReset,
   autoWarmupSaving = false,
   autoWarmupEnabled = false,
   autoWarmupManagedByAll = false,
@@ -247,7 +249,14 @@ export function AccountCard({
   const subscriptionStatus = getSubscriptionStatus(account.subscription_expires_at);
   const resetCredits = codexResetCredits ?? account.usage?.reset_credits ?? null;
   const compactResetCredits = !account.is_active;
-  const hasResetCredits = getResetCreditsDisplayCount(resetCredits) > 0;
+  const showResetMenu = getResetCreditsDisplayCount(resetCredits) > 0 || !!automaticReset;
+  const lastReset = automaticReset?.last;
+  const previousReset = useRef(lastReset?.at);
+  useEffect(() => {
+    if (lastReset?.outcome !== "reset" || previousReset.current === lastReset.at) return;
+    previousReset.current = lastReset.at;
+    void onRefresh().catch(() => {});
+  }, [lastReset?.at, lastReset?.outcome, onRefresh]);
 
   const loadResetCredits = useCallback(async () => {
     const requestId = ++resetRequestSeq.current;
@@ -294,7 +303,7 @@ export function AccountCard({
       resetRequestSeq.current += 1;
       window.clearInterval(timer);
     };
-  }, [loadResetCredits]);
+  }, [loadResetCredits, lastReset?.at, lastReset?.outcome]);
 
   useEffect(() => {
     if (!resetCreditsError || resetCreditsFailures < 1 || resetCreditsFailures > 3) return;
@@ -380,9 +389,9 @@ export function AccountCard({
             </span>
           </div>
 
-          {hasResetCredits && !compactResetCredits && (
+          {showResetMenu && !compactResetCredits && (
             <div className="flex basis-full justify-end md:basis-auto">
-              <ResetCreditsMenu compact={false} resetCredits={resetCredits} />
+              <ResetCreditsMenu compact={false} resetCredits={resetCredits} automatic={automaticReset} />
             </div>
           )}
         </div>
@@ -393,9 +402,10 @@ export function AccountCard({
           </p>
         )}
         {details && <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{details}</p>}
-        {hasResetCredits && compactResetCredits && (
+        {showResetMenu && compactResetCredits && (
           <div className="mt-1 flex min-w-0 justify-end">
             <ResetCreditsMenu
+              automatic={automaticReset}
               compact={compactResetCredits}
               resetCredits={resetCredits}
             />
