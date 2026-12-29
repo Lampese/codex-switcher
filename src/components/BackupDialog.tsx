@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useState, type FormEvent } from "react";
 import type { FileSource } from "../lib/platform";
 
@@ -20,8 +21,8 @@ export function BackupDialog({ action, onSubmit, onClose }: Props) {
     const form = event.currentTarget;
     const fields = new FormData(form);
     const passphrase = String(fields.get("passphrase"));
-    if (exporting && !passphrase.trim()) return setError("A backup passphrase is required.");
-    if (exporting && passphrase !== fields.get("confirm")) return setError("Passphrases do not match.");
+    if (exporting && !passphrase.trim()) return setError(t("A backup passphrase is required."));
+    if (exporting && passphrase !== fields.get("confirm")) return setError(t("Passphrases do not match."));
     form.reset();
     setBusy(true);
     setError("");
@@ -29,7 +30,7 @@ export function BackupDialog({ action, onSubmit, onClose }: Props) {
       await onSubmit(passphrase);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(t(err instanceof Error ? err.message : String(err)));
       setBusy(false);
     }
   }
@@ -42,23 +43,23 @@ export function BackupDialog({ action, onSubmit, onClose }: Props) {
         onKeyDown={(event) => { if (!busy && event.key === "Escape") onClose(); }}
         onSubmit={submit} method="post">
         <h2 className="text-lg font-semibold" id="backup-title">
-          {exporting ? "Encrypt full backup" : "Open encrypted backup"}
+          {exporting ? t("Encrypt full backup") : t("Open encrypted backup")}
         </h2>
         <p className="text-gray-600 dark:text-gray-400">
-          {exporting ? "Save this passphrase somewhere safe. You’ll need it to restore the backup."
-            : "Enter the passphrase used for export. Leave it blank for legacy v1 backups."}
+          {exporting ? t("Save this passphrase somewhere safe. You’ll need it to restore the backup.")
+            : t("Enter the passphrase used for export. Leave it blank for legacy v1 backups.")}
         </p>
-        <label className="block">Backup passphrase
+        <label className="block">{t("Backup passphrase")}
           <input type="password" autoComplete="off" name="passphrase" autoFocus required={exporting} disabled={busy} className={input}/>
         </label>
-        {exporting && <label className="block">Confirm passphrase
+        {exporting && <label className="block">{t("Confirm passphrase")}
           <input type="password" autoComplete="off" name="confirm" required disabled={busy} className={input}/>
         </label>}
         {error && <p role="alert" className="break-words text-red-600 dark:text-red-400">{error}</p>}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={onClose} disabled={busy} className="rounded-lg px-4 py-2 hover:bg-gray-100 dark:hover:bg-gray-800">Cancel</button>
+          <button type="button" onClick={onClose} disabled={busy} className="rounded-lg px-4 py-2 hover:bg-gray-100 dark:hover:bg-gray-800">{t("Cancel")}</button>
           <button type="submit" disabled={busy} className="rounded-lg bg-gray-900 px-4 py-2 text-white disabled:opacity-50 dark:bg-gray-100 dark:text-gray-900">
-            {busy ? "Working…" : exporting ? "Export" : "Import"}
+            {busy ? t("Working…") : exporting ? t("Export") : t("Import")}
           </button>
         </div>
       </form>

@@ -1,3 +1,4 @@
+import { t } from "../i18n/index.ts";
 import type { ImportAccountsSummary } from "../types";
 import { requestWebCommand } from "./webSession.ts";
 
@@ -45,7 +46,7 @@ export async function pickAuthJsonFile(): Promise<FileSource | null> {
     const selected = await open({
       multiple: false,
       filters: [{ name: "JSON", extensions: ["json"] }],
-      title: "Select auth.json file",
+      title: t("Select auth.json file"),
     });
 
     if (!selected || Array.isArray(selected)) return null;
@@ -60,7 +61,7 @@ export async function pickCredentialFile(): Promise<FileSource | null> {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
       multiple: false,
-      title: "Select credentials file",
+      title: t("Select credentials file"),
     });
 
     if (!selected || Array.isArray(selected)) return null;
@@ -74,9 +75,9 @@ export async function exportFullBackupFile(passphrase: string): Promise<boolean>
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
-      title: "Export Full Encrypted Account Config",
+      title: t("Export Full Encrypted Account Config"),
       defaultPath: "codex-switcher-full.cswf",
-      filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+      filters: [{ name: t("Codex Switcher Full Backup"), extensions: ["cswf"] }],
     });
 
     if (!selected) return false;
@@ -98,8 +99,8 @@ export async function pickFullBackupFile(): Promise<FileSource | null> {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
       multiple: false,
-      title: "Import Full Encrypted Account Config",
-      filters: [{ name: "Codex Switcher Full Backup", extensions: ["cswf"] }],
+      title: t("Import Full Encrypted Account Config"),
+      filters: [{ name: t("Codex Switcher Full Backup"), extensions: ["cswf"] }],
     });
 
     return Array.isArray(selected) ? null : selected;

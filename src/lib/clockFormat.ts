@@ -1,0 +1,63 @@
+import { useSyncExternalStore } from "react";
+
+export type ClockFormat = "system" | "h12" | "h23";
+const key = "codex-switcher-clock-format";
+
+function normalize(raw: unknown): ClockFormat {
+  return raw === "h12" || raw === "h23" ? raw : "system";
+}
+
+function initial(): ClockFormat {
+  try {
+    return normalize(localStorage.getItem(key));
+  } catch {
+    return "system";
+  }
+}
+
+let current = initial();
+const listeners = new Set<() => void>();
+function notify(value: ClockFormat) {
+  if (value === current) return;
+  current = value;
+  for (const listener of listeners) listener();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === key || event.key === null) notify(normalize(event.newValue));
+  });
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function useClockFormat() {
+  return useSyncExternalStore(subscribe, () => current);
+}
+
+export function setClockFormat(value: string) {
+  const next = normalize(value);
+  notify(next);
+  try {
+    localStorage.setItem(key, next);
+  } catch {
+    // A storage-disabled browser can still apply it for this tab.
+  }
+}
+
+// Leave the locale and system clock defaults to Intl, independently of the UI language.
+// h23 uses 00:00 at midnight even in locales where hour12: false selects h24.
+export function clockOptions(format = current): Intl.DateTimeFormatOptions {
+  return {
+    hour: format === "h23" ? "2-digit" : "numeric",
+    minute: "2-digit",
+    ...(format === "system" ? {} : { hourCycle: format }),
+  };
+}
+
+export function formatClock(date: Date): string {
+  return new Intl.DateTimeFormat(undefined, clockOptions()).format(date);
+}

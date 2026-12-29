@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { invokeBackend } from "../lib/platform";
 
@@ -46,28 +47,26 @@ export function AccountRecovery({ onReload }: Props) {
         <>
           <p>
             {preview.source === "backup"
-              ? "A local backup is available."
-              : "A complete account list was found before the damaged trailing data."}
-            {" "}It contains {preview.account_count} {preview.account_count === 1 ? "account" : "accounts"}.
+              ? t("A local backup is available.")
+              : t("A complete account list was found before the damaged trailing data.")}
+            {" "}{preview.account_count === 1 ? t("It contains one account.") : t("It contains {0} accounts.", preview.account_count)}
           </p>
           {confirming && (
             <p role="alert">
-              Replace the account list? The damaged file will be kept as a separate copy.
-              Your current Codex login will stay unchanged. Some accounts may need to sign in again.
+              {t("Replace the account list? The damaged file will be kept as a separate copy. Your current Codex login will stay unchanged. Some accounts may need to sign in again.")}
             </p>
           )}
         </>
       ) : preview === null ? (
-        <p>No usable local copy was found. Keep the original accounts.json private and restore
-          a known good copy on the machine running Switcher, then reload.</p>
+        <p>{t("No usable local copy was found. Keep the original accounts.json private and restore a known good copy on the machine running Switcher, then reload.")}</p>
       ) : (
-        <p role="status">Checking for a recoverable account list…</p>
+        <p role="status">{t("Checking for a recoverable account list…")}</p>
       )}
       <div className="flex justify-center gap-2">
         {confirming && !failure ? (
-          <button className={secondary} disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
+          <button className={secondary} disabled={busy} onClick={() => setConfirming(false)}>{t("Cancel")}</button>
         ) : (
-          <button className={secondary} disabled={busy} onClick={() => void onReload(false)}>Reload</button>
+          <button className={secondary} disabled={busy} onClick={() => void onReload(false)}>{t("Reload")}</button>
         )}
         {preview && !failure && (
           <button
@@ -75,7 +74,7 @@ export function AccountRecovery({ onReload }: Props) {
             disabled={busy}
             onClick={() => confirming ? void restore() : setConfirming(true)}
           >
-            {busy ? "Restoring…" : confirming ? "Confirm restore" : "Recover accounts"}
+            {busy ? t("Restoring…") : confirming ? t("Confirm restore") : t("Recover accounts")}
           </button>
         )}
       </div>

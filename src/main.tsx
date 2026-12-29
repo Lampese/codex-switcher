@@ -1,13 +1,21 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { initializeLanguage, useLanguage } from "./i18n";
 import { WebAuthGate } from "./components/WebAuthGate";
+import { useClockFormat } from "./lib/clockFormat";
 import "./App.css";
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <WebAuthGate>
-      <App />
-    </WebAuthGate>
-  </React.StrictMode>
-);
+function LocalizedRoot() {
+  useLanguage();
+  useClockFormat();
+  return <WebAuthGate><App /></WebAuthGate>;
+}
+
+void initializeLanguage().then(() => {
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>
+      <LocalizedRoot />
+    </React.StrictMode>
+  );
+});

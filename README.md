@@ -189,6 +189,15 @@ the current Codex login alone. You may need to sign in again. These local
 copies contain credentials and may include recently removed accounts. Keep
 them private and never attach them to an issue.
 
+## Interface language
+
+In Settings, choose English, Simplified Chinese, or follow the system language.
+New installations follow the system. Existing installations stay in English
+until you change the setting. The browser dashboard remembers its own choice.
+Changing language keeps the device’s date, number and time zone settings.
+**Time format** is independent of the interface language. Quota resets and
+credit expiry times can follow the system clock or use 12- or 24-hour time.
+
 ## Usage and Reset Credits
 
 Codex Switcher shows two kinds of account usage information:
