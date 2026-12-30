@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Request, Response, Server};
 use tokio::sync::oneshot;
 
-use crate::types::{parse_chatgpt_id_token_claims, OAuthLoginInfo, StoredAccount};
+use crate::types::{parse_chatgpt_id_token_claims, OAuthLoginInfo, StoredAccount, UiLanguage};
 
 const DEFAULT_ISSUER: &str = "https://auth.openai.com";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -275,26 +275,29 @@ enum HandleResult {
     Error(anyhow::Error),
 }
 
-// Use fixed copy only. Never include provider parameters, codes or the
-// account name in the page shown by the callback listener.
-fn login_page(received: bool, chinese: bool) -> String {
-    let (title, message) = match (received, chinese) {
-        (true, false) => (
-            "Authorization received",
-            "You can close this tab. Return to Codex Switcher to finish signing in.",
-        ),
-        (false, false) => (
-            "Sign-in didn’t finish",
-            "Return to Codex Switcher and open a new sign-in link.",
-        ),
-        (true, true) => (
-            "已收到授权",
-            "可以关闭此标签页，回到 Codex Switcher 完成登录。",
-        ),
-        (false, true) => ("登录未完成", "请回到 Codex Switcher，重新生成登录链接。"),
+// Catalog values are plain text, including any template-like braces.
+fn html_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('{', "&#123;")
+}
+
+// Never include provider parameters, codes or the account name on this page.
+fn login_page(received: bool, language: UiLanguage) -> String {
+    let (title, message) = if received {
+        (
+            language.text("Authorization received"),
+            language.text("You can close this tab. Return to Codex Switcher to finish signing in."),
+        )
+    } else {
+        (
+            language.text("Sign-in didn’t finish"),
+            language.text("Return to Codex Switcher and open a new sign-in link."),
+        )
     };
     include_str!("oauth_result.html")
-        .replace("{{language}}", if chinese { "zh-CN" } else { "en" })
+        .replace("{{language}}", language.code())
         .replace("{{status}}", if received { "success" } else { "error" })
         .replace(
             "{{icon}}",
@@ -304,25 +307,20 @@ fn login_page(received: bool, chinese: bool) -> String {
                 "M12 7v6m0 4h.01"
             },
         )
-        .replace("{{title}}", title)
-        .replace("{{message}}", message)
+        .replace("{{title}}", &html_text(title))
+        .replace("{{message}}", &html_text(message))
 }
 
 fn respond_to_login(request: Request, status: u16) {
     // The browser can be on a different device to the one running Switcher.
-    let chinese = request
+    let language = request
         .headers()
         .iter()
         .find(|h| h.field.equiv("Accept-Language"))
-        .and_then(|h| h.value.as_str().split([',', ';']).next())
-        .is_some_and(|lang| {
-            matches!(
-                lang.trim().to_ascii_lowercase().as_str(),
-                "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" | "zh-sg"
-            )
-        });
+        .map(|h| UiLanguage::for_browser(h.value.as_str()))
+        .unwrap_or_default();
     let mut response =
-        Response::from_string(login_page(status == 200, chinese)).with_status_code(status);
+        Response::from_string(login_page(status == 200, language)).with_status_code(status);
     for (name, value) in [
         ("Content-Type", "text/html; charset=utf-8"),
         ("Cache-Control", "no-store"),
@@ -429,17 +427,22 @@ mod tests {
 
     #[test]
     fn callback_page_distinguishes_authorization_from_finishing_sign_in() {
-        for chinese in [false, true] {
-            let page = login_page(true, chinese);
-            assert!(page.contains(if chinese {
-                "已收到授权"
-            } else {
-                "Authorization received"
-            }));
+        for (locale, title) in [("en", "Authorization received"), ("zh-CN", "已收到授权")] {
+            let page = login_page(true, UiLanguage::for_browser(locale));
+            assert!(page.contains(title));
+            assert!(page.contains(&format!(r#"<html lang="{locale}">"#)));
             assert!(page.contains(r#"name="viewport""#));
             assert!(!page.contains("{{"));
             assert!(!page.contains("Login Successful"));
         }
+    }
+
+    #[test]
+    fn translations_are_text_and_cannot_add_template_slots() {
+        assert_eq!(
+            html_text("<b>&{{message}}"),
+            "&lt;b&gt;&amp;&#123;&#123;message}}"
+        );
     }
 
     #[test]

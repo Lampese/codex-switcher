@@ -1,15 +1,21 @@
 import { useSyncExternalStore } from "react";
-import { languageNameTag, preference, resolve, type Language, type Preference } from "./locale.ts";
+import { createLanguages, type Catalog, type Preference } from "./locale.ts";
 import { createPreferenceWriter } from "./preferenceWriter.ts";
 import { formatMessage } from "./format.ts";
-import chinese from "./zh-CN.json" with { type: "json" };
+
+// Vite expands the glob for both windows. Plain Node consumers use the source strings.
+const files = import.meta.env
+  ? import.meta.glob<Catalog>("./*.json", { eager: true, import: "default" })
+  : {};
+const { languages, languageNameTag, preference, resolve, catalog } = createLanguages(files);
+export { languages };
 
 const systemLanguage = () => resolve("system", navigator.language);
 const desktop = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const key = "switcher.browser.language";
 const subscribers = new Set<() => void>();
 let current: Preference = "en";
-let locale: Language = "en";
+let locale = "en";
 let snapshot = 0;
 
 function apply(next: Preference) {
@@ -23,7 +29,7 @@ function apply(next: Preference) {
 }
 
 export function t(source: string, ...values: (string | number)[]): string {
-  return formatMessage(source, values, locale === "zh-CN" ? chinese : undefined);
+  return formatMessage(source, values, catalog(locale));
 }
 
 function subscribe(notify: () => void) {
@@ -36,9 +42,9 @@ export function useLanguage() {
   return current;
 }
 
-const displayNames = new Map<Language, Intl.DisplayNames>();
+const displayNames = new Map<string, Intl.DisplayNames>();
 
-export function languageOptionName(code: Language, nativeName: string) {
+export function languageOptionName(code: string, nativeName: string) {
   if (code === locale) return nativeName;
   try {
     let names = displayNames.get(locale);
@@ -56,7 +62,7 @@ export function languageOptionName(code: Language, nativeName: string) {
 const writer = createPreferenceWriter(apply, async (next) => {
   if (desktop) {
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("set_ui_language", { preference: next, simplified: systemLanguage() === "zh-CN" });
+    await invoke("set_ui_language", { preference: next, systemLanguage: systemLanguage() });
   } else {
     try {
       localStorage.setItem(key, next);
@@ -66,7 +72,7 @@ const writer = createPreferenceWriter(apply, async (next) => {
   }
 });
 
-export const setLanguage = writer.set;
+export const setLanguage = (next: Preference) => writer.set(preference(next));
 
 export async function initializeLanguage() {
   if (!desktop) {
@@ -92,13 +98,13 @@ export async function initializeLanguage() {
       notified = true;
       writer.receive(preference(event.payload));
     });
-    const saved = await invoke<string>("get_ui_language", { simplified: systemLanguage() === "zh-CN" });
+    const saved = await invoke<string>("get_ui_language", { systemLanguage: systemLanguage() });
     if (!notified) writer.receive(preference(saved));
   } catch {
     if (!notified) writer.receive("en");
   }
   window.addEventListener("languagechange", () => {
     apply(current);
-    void invoke("get_ui_language", { simplified: systemLanguage() === "zh-CN" }).catch(() => {});
+    void invoke("get_ui_language", { systemLanguage: systemLanguage() }).catch(() => {});
   });
 }

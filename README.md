@@ -210,12 +210,39 @@ them private and never attach them to an issue.
 
 ## Interface language
 
-In Settings, choose English, Simplified Chinese, or follow the system language.
+In Settings, choose a language or follow the system language.
 New installations follow the system. Existing installations stay in English
 until you change the setting. The browser dashboard remembers its own choice.
 Changing language keeps the device’s date, number and time zone settings.
 **Time format** is independent of the interface language. Quota resets and
 credit expiry times can follow the system clock or use 12- or 24-hour time.
+
+### Adding a language
+
+Add **one JSON file** under [`src/i18n`](src/i18n), named with a canonical
+language tag such as `ja.json` or `pt-BR.json`. Run `pnpm i18n:new ja` to
+create a blank template, or start with a few messages in `src/i18n/ja.json`.
+
+```json
+{
+  "Settings": "設定",
+  "Language": "言語",
+  "Quit": "終了"
+}
+```
+
+Keep the English keys exactly as written, including spaces. Preserve
+placeholders such as `{0}` and `{1}` in any order. Missing or empty translations
+use English. Run `pnpm test`, then rebuild the app or restart `pnpm tauri dev`.
+The desktop and Web interfaces, tray, native menus and browser sign-in result
+page all use this file. The sign-in page follows the browser opening the link.
+
+The filename supplies the saved language code. A file such as `ja.json`
+also matches `ja-JP`. More specific files take precedence. Language names
+come from the platform. For variants, see [`zh-CN.json`](src/i18n/zh-CN.json)
+for optional overrides. `$name` is the native name, `$displayTag` selects the
+name shown in other languages, and `$aliases` lists additional matching tags
+separated by spaces. A bare alias matches only that tag.
 
 ## Usage and Reset Credits
 

@@ -1,6 +1,7 @@
 import { Fragment, useMemo, type ReactNode } from "react";
 import { t } from "../i18n";
 import type { UsageInfo } from "../types";
+import { Select } from "./Select";
 
 export type AccountSort =
   | "deadline_asc"
@@ -297,46 +298,33 @@ export function AccountList<T extends ListedAccount>({
               <label htmlFor="other-accounts-sort" className="text-xs text-gray-500 dark:text-gray-400">
                 {t("Sort")}
               </label>
-              <div className="relative min-w-0">
-                <select
-                  id="other-accounts-sort"
-                  value={shownSort}
-                  onChange={(e) =>
-                    onSortChange(e.target.value as AccountSort)
-                  }
-                  className="max-w-full appearance-none truncate font-sans text-xs sm:text-sm font-medium pl-3 pr-9 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
-                >
-                  <option value="deadline_asc">{t("Reset: earliest to latest")}</option>
-                  <option value="deadline_desc">{t("Reset: latest to earliest")}</option>
-                  <option value="remaining_desc">
-                    {t("% remaining: highest to lowest")}
-                  </option>
-                  <option value="remaining_asc">
-                    {t("% remaining: lowest to highest")}
-                  </option>
-                  {hasExpiry && (
-                    <>
-                      <option value="subscription_asc">
-                        {t("Expiry: earliest to latest")}
-                      </option>
-                      <option value="subscription_desc">
-                        {t("Expiry: latest to earliest")}
-                      </option>
-                    </>
-                  )}
-                </select>
-                <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-gray-500 dark:text-gray-400">
-                  <svg
-                    className="h-4 w-4"
-                    viewBox="0 0 20 20"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                  >
-                    <path d="M6 8l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                </span>
-              </div>
+              <Select
+                id="other-accounts-sort"
+                value={shownSort}
+                onChange={(e) =>
+                  onSortChange(e.target.value as AccountSort)
+                }
+                className="font-sans text-xs sm:text-sm font-medium py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
+              >
+                <option value="deadline_asc">{t("Reset: earliest to latest")}</option>
+                <option value="deadline_desc">{t("Reset: latest to earliest")}</option>
+                <option value="remaining_desc">
+                  {t("% remaining: highest to lowest")}
+                </option>
+                <option value="remaining_asc">
+                  {t("% remaining: lowest to highest")}
+                </option>
+                {hasExpiry && (
+                  <>
+                    <option value="subscription_asc">
+                      {t("Expiry: earliest to latest")}
+                    </option>
+                    <option value="subscription_desc">
+                      {t("Expiry: latest to earliest")}
+                    </option>
+                  </>
+                )}
+              </Select>
             </div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
