@@ -6,6 +6,7 @@ import type { CodexClosePreference } from "../lib/codexClosePreference";
 import type { useCodexClosePreference } from "../hooks/useCodexClosePreference";
 import type { useDesktopReopen } from "../hooks/useDesktopReopen";
 import { Modal } from "./Modal";
+import { Select } from "./Select";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
 import { readCarryChats, writeCarryChats } from "../lib/claudeChats";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
@@ -29,7 +30,7 @@ interface CloseChoices {
   reopen: ReturnType<typeof useDesktopReopen>;
 }
 
-const SELECT_CLASS_NAME = "h-10 w-full min-w-0 truncate rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
+const SELECT_CLASS_NAME = "h-10 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
 
 function SectionHeading({ children }: { children: string }) {
   return (
@@ -55,12 +56,12 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
       <label htmlFor={closeId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
         {appName} {t("close method")}
       </label>
-      <select id={closeId} value={canFollowCodex ? close.saved ?? "" : close.preference} onChange={(event) => savePreference(() => close.savePreference((event.target.value || null) as CodexClosePreference | null))} className={SELECT_CLASS_NAME}>
+      <Select id={closeId} value={canFollowCodex ? close.saved ?? "" : close.preference} onChange={(event) => savePreference(() => close.savePreference((event.target.value || null) as CodexClosePreference | null))} className={SELECT_CLASS_NAME}>
         {canFollowCodex && <option value="">{t("Same as Codex")}</option>}
         <option value="ask">{t("Ask every time")}</option>
         <option value="graceful">{t("Gracefully close")}</option>
         <option value="force">{t("Force close")}</option>
-      </select>
+      </Select>
       <p className="text-sm text-gray-500 dark:text-gray-400">
         {t("Graceful close lets")} {appName} {t("finish cleanup. Force close stops it immediately and may lose unsaved work.")}
       </p>
@@ -68,12 +69,12 @@ function CloseSettings({ appName, choices, savePreference, reopenHint, canFollow
       <label htmlFor={reopenId} className="block text-sm font-medium text-gray-900 dark:text-gray-100">
         {t("Reopen")} {appName} {t("after close")}
       </label>
-      <select id={reopenId} value={canFollowCodex ? reopen.saved ?? "" : reopen.preference} onChange={(event) => savePreference(() => reopen.savePreference((event.target.value || null) as DesktopReopenPreference | null))} className={SELECT_CLASS_NAME}>
+      <Select id={reopenId} value={canFollowCodex ? reopen.saved ?? "" : reopen.preference} onChange={(event) => savePreference(() => reopen.savePreference((event.target.value || null) as DesktopReopenPreference | null))} className={SELECT_CLASS_NAME}>
         {canFollowCodex && <option value="">{t("Same as Codex")}</option>}
         <option value="ask">{t("Ask every time")}</option>
         <option value="always">{t("Reopen desktop app")}</option>
         <option value="never">{t("Keep closed")}</option>
-      </select>
+      </Select>
       <p className="text-sm text-gray-500 dark:text-gray-400">{reopenHint && t(reopenHint)}</p>
       </>}
     </>
@@ -235,7 +236,7 @@ export function SettingsModal({
           <div className="grid gap-3 min-[500px]:grid-cols-2">
             <div className="min-w-0 space-y-1.5">
               <label htmlFor="ui-language" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Language")}</label>
-              <select
+              <Select
                 id="ui-language"
                 value={language}
                 className={SELECT_CLASS_NAME}
@@ -251,15 +252,15 @@ export function SettingsModal({
                 {languages.map(([code, name]) => (
                   <option key={code} value={code}>{languageOptionName(code, name)}</option>
                 ))}
-              </select>
+              </Select>
             </div>
             <div className="min-w-0 space-y-1.5">
               <label htmlFor="clock-format" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Time format")}</label>
-              <select id="clock-format" className={SELECT_CLASS_NAME} value={clockFormat} onChange={(event) => setClockFormat(event.target.value)}>
+              <Select id="clock-format" className={SELECT_CLASS_NAME} value={clockFormat} onChange={(event) => setClockFormat(event.target.value)}>
                 <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
                 <option value="h12">{t("12-hour (1:30 PM)")}</option>
                 <option value="h23">{t("24-hour (13:30)")}</option>
-              </select>
+              </Select>
             </div>
           </div>
           {languageError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{t("Could not save language.")}</p>}
@@ -313,7 +314,7 @@ export function SettingsModal({
                   <div className={trayTitle ? "grid gap-3 min-[500px]:grid-cols-2" : ""}>
                     <div className="min-w-0 space-y-1.5">
                       <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Tray")}</label>
-                      <select
+                      <Select
                         id="tray-display-mode"
                         value={displaySettings.tray_display_mode}
                         disabled={saving}
@@ -323,12 +324,12 @@ export function SettingsModal({
                         <option value="icon_and_session">{t("Icon + Usage")}</option>
                         <option value="active_usage_text">{t("Usage Only")}</option>
                         <option value="hidden">{t("Hidden")}</option>
-                      </select>
+                      </Select>
                     </div>
                     {trayTitle && (
                       <div className="min-w-0 space-y-1.5">
                         <label htmlFor="tray-limits" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Limits in the tray")}</label>
-                        <select
+                        <Select
                           id="tray-limits"
                           value={trayTitle.limits}
                           disabled={saving}
@@ -339,7 +340,7 @@ export function SettingsModal({
                           <option value="session">{t("5-hour")}</option>
                           <option value="week">{t("Weekly")}</option>
                           <option value="both">{t("5-hour and weekly")}</option>
-                        </select>
+                        </Select>
                       </div>
                     )}
                   </div>
@@ -348,7 +349,7 @@ export function SettingsModal({
                       {hasTrayAppChoice(trayTitle, displaySettings.tray_apps) && (
                         <>
                           <label htmlFor="tray-apps" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Apps in the tray")}</label>
-                          <select
+                          <Select
                             id="tray-apps"
                             value={trayTitle.follows_tab ? "tab" : "chosen"}
                             disabled={saving}
@@ -357,7 +358,7 @@ export function SettingsModal({
                           >
                             <option value="chosen">{t("Chosen apps")}</option>
                             <option value="tab">{t("Selected tab")}</option>
-                          </select>
+                          </Select>
                           {trayTitle.follows_tab ? (
                             <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
                               <input
@@ -395,7 +396,7 @@ export function SettingsModal({
                   {displaySettings.dock_display_mode !== null && (
                     <>
                       <label htmlFor="dock-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Dock Icon")}</label>
-                      <select
+                      <Select
                         id="dock-display-mode"
                         value={displaySettings.dock_display_mode}
                         disabled={saving}
@@ -404,7 +405,7 @@ export function SettingsModal({
                       >
                         <option value="show_in_dock">{t("Show in Dock")}</option>
                         <option value="menu_bar_only">{t("Menu Bar Only")}</option>
-                      </select>
+                      </Select>
                       <p className="text-xs text-gray-500 dark:text-gray-400">{t("At least one of the Dock or tray icons stays visible so you can reopen Codex Switcher.")}</p>
                     </>
                   )}

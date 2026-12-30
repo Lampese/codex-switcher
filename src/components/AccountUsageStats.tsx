@@ -7,6 +7,7 @@ import type {
   UsageInfo,
 } from "../types";
 import { invokeBackend } from "../lib/platform";
+import { Select } from "./Select";
 
 interface AccountUsageStatsProps {
   accountId: string;
@@ -182,13 +183,14 @@ function TokenActivity({ daily }: { daily: AccountDailyUsage[] }) {
         <span className="font-medium text-gray-600 dark:text-gray-300">{t("Token activity")}</span>
         <div className="flex items-center gap-2">
           <span className="text-gray-400 dark:text-gray-500">{activityRangeLabel(range)}</span>
-          <select
+          <Select
+            compact
             value={range}
             onChange={(event) => {
               const value = event.target.value;
               setRange(value === "all" ? "all" : (Number(value) as ActivityRange));
             }}
-            className="h-6 rounded-md border border-gray-200 bg-gray-50 px-1.5 text-[11px] text-gray-600 outline-none dark:border-gray-800 dark:bg-gray-900 dark:text-gray-300"
+            className="h-6 rounded-md border border-gray-200 bg-gray-50 text-[11px] text-gray-600 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-300"
             aria-label={t("Token activity range")}
           >
             {ACTIVITY_RANGE_OPTIONS.map((option) => (
@@ -196,7 +198,7 @@ function TokenActivity({ daily }: { daily: AccountDailyUsage[] }) {
                 {t(option.label)}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
       </div>
       <div
