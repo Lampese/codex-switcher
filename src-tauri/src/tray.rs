@@ -75,15 +75,9 @@ pub fn relabel(app: &AppHandle) {
     };
     let menu = &state.menu;
     for (id, label) in [
-        (
-            "empty",
-            crate::language::label("No accounts configured", "暂无账号"),
-        ),
-        (
-            OPEN_ITEM_ID,
-            crate::language::label("Open Codex Switcher", "打开 Codex Switcher"),
-        ),
-        (QUIT_ITEM_ID, crate::language::label("Quit", "退出")),
+        ("empty", crate::language::label("No accounts configured")),
+        (OPEN_ITEM_ID, crate::language::label("Open Codex Switcher")),
+        (QUIT_ITEM_ID, crate::language::label("Quit")),
     ] {
         if let Some(tauri::menu::MenuItemKind::MenuItem(item)) = menu.get(id) {
             let _ = item.set_text(label);
@@ -94,15 +88,15 @@ pub fn relabel(app: &AppHandle) {
         if let Ok(items) = menu.items() {
             for entry in items {
                 if let tauri::menu::MenuItemKind::Submenu(sub) = entry {
-                    let _ = sub.set_text(crate::language::label("Dock Icon", "程序坞图标"));
+                    let _ = sub.set_text(crate::language::label("Dock Icon"));
                     for (id, label) in [
                         (
                             crate::app_menu::DOCK_SHOW_IN_DOCK_ID,
-                            crate::language::label("Show in Dock", "在程序坞显示"),
+                            crate::language::label("Show in Dock"),
                         ),
                         (
                             crate::app_menu::DOCK_MENU_BAR_ONLY_ID,
-                            crate::language::label("Menu Bar Only", "仅菜单栏"),
+                            crate::language::label("Menu Bar Only"),
                         ),
                     ] {
                         if let Some(tauri::menu::MenuItemKind::Check(item)) = sub.get(id) {
@@ -450,15 +444,11 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
     #[cfg(target_os = "macos")]
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(
-        &MenuItemBuilder::with_id(
-            OPEN_ITEM_ID,
-            crate::language::label("Open Codex Switcher", "打开 Codex Switcher"),
-        )
-        .build(app)?,
+        &MenuItemBuilder::with_id(OPEN_ITEM_ID, crate::language::label("Open Codex Switcher"))
+            .build(app)?,
     )?;
     menu.append(
-        &MenuItemBuilder::with_id(QUIT_ITEM_ID, crate::language::label("Quit", "退出"))
-            .build(app)?,
+        &MenuItemBuilder::with_id(QUIT_ITEM_ID, crate::language::label("Quit")).build(app)?,
     )?;
     Ok(menu)
 }
@@ -468,18 +458,18 @@ fn append_dock_settings_menu<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> 
     let settings = load_app_settings().unwrap_or_default();
     let dock_settings = Submenu::with_items(
         app,
-        crate::language::label("Dock Icon", "程序坞图标"),
+        crate::language::label("Dock Icon"),
         true,
         &[
             &CheckMenuItemBuilder::with_id(
                 crate::app_menu::DOCK_SHOW_IN_DOCK_ID,
-                crate::language::label("Show in Dock", "在程序坞显示"),
+                crate::language::plain_label("Show in Dock"),
             )
             .checked(settings.dock_display_mode == crate::app_menu::DockDisplayMode::ShowInDock)
             .build(app)?,
             &CheckMenuItemBuilder::with_id(
                 crate::app_menu::DOCK_MENU_BAR_ONLY_ID,
-                crate::language::label("Menu Bar Only", "仅菜单栏"),
+                crate::language::plain_label("Menu Bar Only"),
             )
             .checked(settings.dock_display_mode == crate::app_menu::DockDisplayMode::MenuBarOnly)
             .build(app)?,
@@ -868,10 +858,6 @@ fn account_menu_id(account_id: &str) -> String {
     format!("{ACCOUNT_ITEM_PREFIX}{account_id}")
 }
 
-fn menu_label(label: &str) -> String {
-    label.replace('&', "&&")
-}
-
 // ============================================================================
 // Shared: react to external account changes
 // ============================================================================
@@ -1077,14 +1063,6 @@ mod tests {
     #[test]
     fn account_ids_are_namespaced_for_tray_events() {
         assert_eq!(account_menu_id("abc-123"), "account:abc-123");
-    }
-
-    #[test]
-    fn menu_labels_escape_mnemonic_markers() {
-        assert_eq!(
-            menu_label("Research & Development"),
-            "Research && Development"
-        );
     }
 
     #[test]

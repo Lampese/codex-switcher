@@ -82,16 +82,7 @@ fn default_close_behavior_prompt_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UiLanguage {
-    #[serde(rename = "system")]
-    System,
-    #[serde(rename = "zh-CN")]
-    SimplifiedChinese,
-    #[default]
-    #[serde(rename = "en", other)]
-    English,
-}
+pub use crate::language::UiLanguage;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -109,7 +100,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             start_minimized: false,
-            ui_language_preference: UiLanguage::English,
+            ui_language_preference: UiLanguage::default(),
             tray_display_mode: TrayDisplayMode::default(),
             tray_title: TrayTitle::default(),
             dock_display_mode: DockDisplayMode::default(),

@@ -1,6 +1,7 @@
 //! Keep the native menu attached for its entire lifetime. A usage report or
 //! selection change must not replace the menu currently tracking mouse events.
-use super::{account_menu_id, menu_label, usage_suffix, ACCOUNT_ITEM_PREFIX};
+use super::{account_menu_id, usage_suffix, ACCOUNT_ITEM_PREFIX};
+use crate::language::escape_mnemonics;
 use crate::types::{AccountsStore, AppSettings};
 use std::borrow::Cow;
 use tauri::{
@@ -18,7 +19,7 @@ fn rows(store: &AccountsStore) -> Vec<Row> {
     if store.accounts.is_empty() {
         return vec![Row {
             id: "empty".into(),
-            text: crate::language::label("No accounts configured", "暂无账号").into(),
+            text: crate::language::plain_label("No accounts configured").into(),
             checked: None,
         }];
     }
@@ -43,23 +44,23 @@ fn rows(store: &AccountsStore) -> Vec<Row> {
 impl Row {
     // In muda 0.17 the macOS check-item constructor and getter use literal
     // text, but set_text still parses mnemonics. Compare like with like.
-    fn check_text(&self) -> Cow<'_, str> {
+    fn display_text(&self) -> Cow<'_, str> {
         if cfg!(target_os = "macos") || !self.text.contains('&') {
             Cow::Borrowed(&self.text)
         } else {
-            Cow::Owned(menu_label(&self.text))
+            Cow::Owned(escape_mnemonics(&self.text))
         }
     }
 
     fn build<R: Runtime>(&self, app: &AppHandle<R>) -> tauri::Result<MenuItemKind<R>> {
         Ok(match self.checked {
             Some(checked) => MenuItemKind::Check(
-                CheckMenuItemBuilder::with_id(&self.id, self.check_text())
+                CheckMenuItemBuilder::with_id(&self.id, self.display_text())
                     .checked(checked)
                     .build(app)?,
             ),
             None => MenuItemKind::MenuItem(
-                MenuItemBuilder::with_id(&self.id, &self.text)
+                MenuItemBuilder::with_id(&self.id, escape_mnemonics(&self.text))
                     .enabled(false)
                     .build(app)?,
             ),
@@ -69,16 +70,16 @@ impl Row {
     fn update<R: Runtime>(&self, item: &MenuItemKind<R>) -> tauri::Result<()> {
         match (item, self.checked) {
             (MenuItemKind::Check(check), Some(selected)) => {
-                if check.text()? != self.check_text() {
-                    check.set_text(menu_label(&self.text))?;
+                if check.text()? != self.display_text() {
+                    check.set_text(escape_mnemonics(&self.text))?;
                 }
                 // Native menus may toggle a check before the backend accepts a switch.
                 if check.is_checked()? != selected {
                     check.set_checked(selected)?;
                 }
             }
-            (MenuItemKind::MenuItem(empty), None) if empty.text()? != self.text => {
-                empty.set_text(&self.text)?
+            (MenuItemKind::MenuItem(empty), None) if empty.text()? != self.display_text() => {
+                empty.set_text(escape_mnemonics(&self.text))?
             }
             _ => {}
         }
@@ -191,10 +192,10 @@ mod tests {
             checked: Some(true),
         };
         #[cfg(target_os = "macos")]
-        assert_eq!(row.check_text(), "R&D && QA");
+        assert_eq!(row.display_text(), "R&D && QA");
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(row.check_text(), "R&&D &&&& QA");
-        assert_eq!(menu_label(&row.text), "R&&D &&&& QA");
+        assert_eq!(row.display_text(), "R&&D &&&& QA");
+        assert_eq!(escape_mnemonics(&row.text), "R&&D &&&& QA");
     }
 
     #[test]

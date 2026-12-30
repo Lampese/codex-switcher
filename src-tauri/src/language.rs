@@ -1,23 +1,30 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+mod catalog;
+pub use catalog::UiLanguage;
+
+use std::sync::RwLock;
 use tauri::{AppHandle, Emitter};
 
 use crate::auth::{get_accounts_file, get_settings_file, load_app_settings, mutate_app_settings};
-use crate::types::UiLanguage;
 
-static CHINESE: AtomicBool = AtomicBool::new(false);
+static MENU_LANGUAGE: RwLock<UiLanguage> = RwLock::new(UiLanguage::ENGLISH);
 
-pub fn label(english: &'static str, chinese: &'static str) -> &'static str {
-    if CHINESE.load(Ordering::Relaxed) {
-        chinese
-    } else {
-        english
-    }
+pub fn plain_label(source: &'static str) -> &'static str {
+    MENU_LANGUAGE.read().unwrap().text(source)
 }
 
-fn publish_menu_language(app: &AppHandle, mode: UiLanguage, simplified: bool) {
-    let chinese =
-        mode == UiLanguage::SimplifiedChinese || (mode == UiLanguage::System && simplified);
-    if CHINESE.swap(chinese, Ordering::Relaxed) != chinese {
+// Tauri interprets '&' as a mnemonic in menu labels. Catalogs contain plain text.
+pub fn escape_mnemonics(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+pub fn label(source: &'static str) -> String {
+    escape_mnemonics(plain_label(source))
+}
+
+fn publish_menu_language(app: &AppHandle, mode: UiLanguage, system_language: &str) {
+    let next = mode.resolve(system_language);
+    let previous = std::mem::replace(&mut *MENU_LANGUAGE.write().unwrap(), next);
+    if previous != next {
         #[cfg(desktop)]
         {
             let handle = app.clone();
@@ -34,20 +41,22 @@ fn publish_menu_language(app: &AppHandle, mode: UiLanguage, simplified: bool) {
 
 // Decide once, before any menu can create settings. Legacy settings default to English.
 pub fn initialize() -> anyhow::Result<()> {
-    mutate_app_settings(|settings| {
+    let mode = mutate_app_settings(|settings| {
         if !get_settings_file()?.exists() && !get_accounts_file()?.exists() {
-            settings.ui_language_preference = UiLanguage::System;
+            settings.ui_language_preference = UiLanguage::SYSTEM;
         }
-        Ok(())
-    })
+        Ok(settings.ui_language_preference)
+    })?;
+    *MENU_LANGUAGE.write().unwrap() = mode.resolve("en");
+    Ok(())
 }
 
 #[tauri::command]
-pub fn get_ui_language(app: AppHandle, simplified: bool) -> Result<UiLanguage, String> {
+pub fn get_ui_language(app: AppHandle, system_language: &str) -> Result<UiLanguage, String> {
     let mode = load_app_settings()
         .map_err(|e| e.to_string())?
         .ui_language_preference;
-    publish_menu_language(&app, mode, simplified);
+    publish_menu_language(&app, mode, system_language);
     Ok(mode)
 }
 
@@ -59,15 +68,14 @@ fn save(mode: UiLanguage) -> anyhow::Result<()> {
 }
 
 #[tauri::command]
-pub fn set_ui_language(app: AppHandle, preference: &str, simplified: bool) -> Result<(), String> {
-    let mode = match preference {
-        "en" => UiLanguage::English,
-        "zh-CN" => UiLanguage::SimplifiedChinese,
-        "system" => UiLanguage::System,
-        _ => return Err("Unknown language".into()),
-    };
+pub fn set_ui_language(
+    app: AppHandle,
+    preference: &str,
+    system_language: &str,
+) -> Result<(), String> {
+    let mode = UiLanguage::parse(preference).ok_or("Unknown language")?;
     save(mode).map_err(|e| e.to_string())?;
-    publish_menu_language(&app, mode, simplified);
+    publish_menu_language(&app, mode, system_language);
     app.emit("ui-language-changed", mode)
         .map_err(|e| e.to_string())
 }
@@ -79,18 +87,26 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn menu_labels_escape_mnemonic_markers() {
+        assert_eq!(
+            escape_mnemonics("Research & Development"),
+            "Research && Development"
+        );
+    }
+
+    #[test]
     fn fresh_install_follows_system_and_keeps_explicit_choice() {
         let _home = TestHome::new();
         initialize().unwrap();
         assert_eq!(
             load_app_settings().unwrap().ui_language_preference,
-            UiLanguage::System
+            UiLanguage::SYSTEM
         );
-        save(UiLanguage::SimplifiedChinese).unwrap();
+        save(UiLanguage::parse("zh-CN").unwrap()).unwrap();
         initialize().unwrap();
         assert_eq!(
             load_app_settings().unwrap().ui_language_preference,
-            UiLanguage::SimplifiedChinese
+            UiLanguage::parse("zh-CN").unwrap()
         );
         assert!(!get_accounts_file().unwrap().exists());
     }
@@ -104,7 +120,7 @@ mod tests {
         initialize().unwrap();
         assert_eq!(
             load_app_settings().unwrap().ui_language_preference,
-            UiLanguage::English
+            UiLanguage::ENGLISH
         );
         let path = get_settings_file().unwrap();
         for input in [
@@ -115,9 +131,9 @@ mod tests {
             initialize().unwrap();
             assert_eq!(
                 load_app_settings().unwrap().ui_language_preference,
-                UiLanguage::English
+                UiLanguage::ENGLISH
             );
-            save(UiLanguage::SimplifiedChinese).unwrap();
+            save(UiLanguage::parse("zh-CN").unwrap()).unwrap();
             assert!(!load_app_settings().unwrap().close_behavior_prompt_enabled);
         }
         assert_eq!(fs::read_to_string(accounts).unwrap(), "sentinel");

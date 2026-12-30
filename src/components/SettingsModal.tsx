@@ -1,6 +1,5 @@
-import { languageOptionName, setLanguage, t, useLanguage } from "../i18n";
+import { languageOptionName, languages, setLanguage, t, useLanguage } from "../i18n";
 import { setClockFormat, useClockFormat } from "../lib/clockFormat";
-import { languages, preference } from "../i18n/locale";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { KEEP_MINIMIZED_STORAGE_KEY, readKeepMinimized, type DesktopReopenPreference } from "../lib/desktopReopen";
 import type { CodexClosePreference } from "../lib/codexClosePreference";
@@ -243,7 +242,7 @@ export function SettingsModal({
                 onChange={(event) => {
                   const request = ++languageRequest.current;
                   setLanguageError(false);
-                  void setLanguage(preference(event.target.value)).catch(() => {
+                  void setLanguage(event.target.value).catch(() => {
                     if (request === languageRequest.current) setLanguageError(true);
                   });
                 }}
