@@ -317,7 +317,7 @@
   "Import Slim Text": "匯入精簡文字",
   "Import credentials from an existing Codex auth.json file": "從現有的 Codex auth.json 檔案匯入登入憑證。",
   "Import results": "匯入結果",
-  "Imported {0} account.": "已匯入 {0} 個帳號。",
+  "Imported {0} account.": "已匯入 {0} 帳號。",
   "Imported {0}, skipped {1} (total {2})": "共 {2} 個帳號，已匯入 {0} 個，略過 {1} 個",
   "Importing...": "匯入中…",
   "Incorrect web token. Try again.": "存取權杖有誤，請再試一次。",
