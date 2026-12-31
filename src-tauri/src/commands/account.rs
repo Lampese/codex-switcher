@@ -345,16 +345,29 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
     let current = load_accounts().map_err(|e| e.to_string())?;
     let existing_names: HashSet<String> = current.accounts.iter().map(|a| a.name.clone()).collect();
 
-    let imported = build_store_from_slim_payload(slim_payload, &existing_names)
-        .await
-        .map_err(|e| {
-            format!(
-                "{e:#}\nHint: Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline."
-            )
-        })?;
+    // Restoring uses up the refresh token, so never spend one that a saved account still needs.
+    let saved_tokens: HashSet<String> = current
+        .accounts
+        .iter()
+        .filter_map(|account| match &account.auth_data {
+            AuthData::ChatGPT { refresh_token, .. } => Some(refresh_token.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let (imported, failures) =
+        build_store_from_slim_payload(slim_payload, &existing_names, &saved_tokens).await;
     validate_imported_store(&imported).map_err(|e| format!("{e:#}"))?;
 
+    // Save what worked before reporting what did not: those tokens exist only here now.
     let summary = merge_accounts_store(imported).map_err(|e| e.to_string())?;
+    if !failures.is_empty() {
+        return Err(format!(
+            "Imported {} of {total_in_payload} accounts. These failed:\n{}\nHint: Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline.",
+            summary.imported_count,
+            failures.join("\n")
+        ));
+    }
     Ok(ImportAccountsSummary {
         total_in_payload,
         imported_count: summary.imported_count,
@@ -572,15 +585,22 @@ fn validate_slim_payload(payload: &SlimPayload) -> anyhow::Result<()> {
 async fn build_store_from_slim_payload(
     payload: SlimPayload,
     existing_names: &HashSet<String>,
-) -> anyhow::Result<AccountsStore> {
+    saved_tokens: &HashSet<String>,
+) -> (AccountsStore, Vec<String>) {
     let active_name = payload.active_name;
     let import_candidates: Vec<SlimAccountPayload> = payload
         .accounts
         .into_iter()
         .filter(|entry| !existing_names.contains(&entry.name))
+        .filter(|entry| {
+            !entry
+                .refresh_token
+                .as_ref()
+                .is_some_and(|token| saved_tokens.contains(token))
+        })
         .collect();
 
-    let accounts = restore_slim_accounts(import_candidates).await?;
+    let (accounts, failures) = restore_slim_accounts(import_candidates).await;
     let mut active_account_id = None;
 
     if let Some(active) = active_name {
@@ -594,22 +614,20 @@ async fn build_store_from_slim_payload(
         active_account_id = accounts.first().map(|a| a.id.clone());
     }
 
-    Ok(AccountsStore {
+    let store = AccountsStore {
         version: 1,
         accounts,
         active_account_id,
         masked_account_ids: Vec::new(),
-    })
+    };
+    (store, failures)
 }
 
 async fn restore_slim_accounts(
     entries: Vec<SlimAccountPayload>,
-) -> anyhow::Result<Vec<StoredAccount>> {
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
+) -> (Vec<StoredAccount>, Vec<String>) {
     let mut restored = Vec::with_capacity(entries.len());
+    let mut failures = Vec::new();
     let mut tasks = stream::iter(entries.into_iter().map(|entry| async move {
         let account_name = entry.name;
         let account = match entry.auth_type {
@@ -636,10 +654,13 @@ async fn restore_slim_accounts(
     .buffered(SLIM_IMPORT_CONCURRENCY);
 
     while let Some(account_result) = tasks.next().await {
-        restored.push(account_result?);
+        match account_result {
+            Ok(account) => restored.push(account),
+            Err(error) => failures.push(format!("{error:#}")),
+        }
     }
 
-    Ok(restored)
+    (restored, failures)
 }
 
 fn encode_full_encrypted_store(store: &AccountsStore, passphrase: &str) -> anyhow::Result<Vec<u8>> {
@@ -777,6 +798,14 @@ fn merge_accounts_store(imported: AccountsStore) -> anyhow::Result<ImportAccount
 
         for account in imported.accounts {
             if existing_ids.contains(&account.id) || existing_names.contains(&account.name) {
+                continue;
+            }
+            // The same login under another name would share limits and fight over tokens.
+            if current
+                .accounts
+                .iter()
+                .any(|old| super::oauth::validate_relogin_identity(old, &account).is_ok())
+            {
                 continue;
             }
             existing_ids.insert(account.id.clone());
@@ -1143,6 +1172,55 @@ mod full_backup_tests {
         );
         remove_account(&b).unwrap();
         assert!(super::get_masked_account_ids().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_removed_login_is_gone_from_the_backup_too() {
+        let _home = TestHome::new();
+        let add = |name: &str, key: &str| {
+            add_account(StoredAccount::new_api_key(name.into(), key.into()))
+                .unwrap()
+                .id
+        };
+        add("kept", "kept-key");
+        let gone = add("gone", "removed-key");
+        remove_account(&gone).unwrap();
+        for file in ["accounts.json", "accounts.json.bak"] {
+            let text =
+                std::fs::read_to_string(crate::auth::get_config_dir().unwrap().join(file)).unwrap();
+            assert!(
+                text.contains("kept-key") && !text.contains("removed-key"),
+                "{file}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_bad_entry_does_not_discard_the_accounts_that_were_restored() {
+        let entry = |name: &str, auth_type, api_key: Option<&str>, refresh: Option<&str>| {
+            super::SlimAccountPayload {
+                name: name.into(),
+                auth_type,
+                api_key: api_key.map(Into::into),
+                refresh_token: refresh.map(Into::into),
+            }
+        };
+        let payload = super::SlimPayload {
+            version: 1,
+            active_name: None,
+            accounts: vec![
+                entry("good", super::SLIM_AUTH_API_KEY, Some("made-up"), None),
+                entry("broken", super::SLIM_AUTH_API_KEY, None, None),
+                // Already saved under another name: must not spend its token
+                entry("renamed", super::SLIM_AUTH_CHATGPT, None, Some("in-use")),
+            ],
+        };
+        let saved = std::collections::HashSet::from(["in-use".to_string()]);
+        let (store, failures) =
+            super::build_store_from_slim_payload(payload, &Default::default(), &saved).await;
+        assert_eq!(store.accounts.len(), 1);
+        assert_eq!(store.accounts[0].name, "good");
+        assert_eq!(failures.len(), 1);
     }
 
     #[tokio::test]

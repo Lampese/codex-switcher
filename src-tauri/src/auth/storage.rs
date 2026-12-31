@@ -217,7 +217,14 @@ pub fn remove_account(account_id: &str) -> Result<()> {
         }
 
         Ok(())
-    })
+    })?;
+    // The backup still holds the removed login. Someone who removes one expects it gone.
+    let _lock = lock_accounts()?;
+    if let (_, Some(bytes)) = read_accounts()? {
+        write_atomic(&accounts_backup_file()?, &bytes)
+            .context("Removed, but the previous account list still holds this login")?;
+    }
+    Ok(())
 }
 
 /// Get an account by ID

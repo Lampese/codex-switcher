@@ -52,6 +52,14 @@ pub(super) fn add_or_confirm(
             });
             return Ok(AccountAddition::Confirmation { confirmation_id, account_id: previous.id.clone() });
         }
+        // One login saved twice gives two cards that share limits and fight over tokens.
+        if let Some(existing) = store
+            .accounts
+            .iter()
+            .find(|old| super::oauth::validate_relogin_identity(old, &account).is_ok())
+        {
+            anyhow::bail!("This login is already saved as '{}'. Sign in with a different account.", existing.name);
+        }
         let stored = add_account_to_store(store, account)?;
         Ok(AccountAddition::Saved(AccountInfo::from_stored(&stored, store.active_account_id.as_deref())))
     }).map_err(|err| err.to_string())?;

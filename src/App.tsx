@@ -1091,6 +1091,8 @@ function App() {
       const message = err instanceof Error ? err.message : String(err);
       if (request === configRequest.current) setConfigModalError(message);
       showWarmupToast(t("Slim import failed"), true);
+      // Some accounts may have been saved before one failed.
+      void loadAccounts();
     } finally {
       setIsImportingSlim(false);
     }
