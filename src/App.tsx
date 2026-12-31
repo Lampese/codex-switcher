@@ -494,6 +494,8 @@ function App() {
     formatError: formatWarmupError,
   });
   const isForceClosingCodex = isKillingCodex || isCompletingForceClose;
+  const isSwitchOpenRef = useRef(false);
+  isSwitchOpenRef.current = forceCloseConfirmOpen || providerCloseOpen;
   const desktopReopen = useDesktopReopen(forceCloseConfirmOpen);
   const codexClose = useCodexClosePreference(forceCloseConfirmOpen);
   const claudeReopen = useDesktopReopen(
@@ -532,10 +534,11 @@ function App() {
         SWITCH_ACCOUNT_BLOCKED_EVENT,
         async (event) => {
           const provider = event.payload?.provider;
+          // Keep the account the open dialog asks about.
           if (
-            provider
+            isSwitchOpenRef.current || (provider
               ? providerSwitchInFlightRef.current
-              : forceCloseInFlightRef.current || autoSwitcher.switching.current
+              : forceCloseInFlightRef.current || autoSwitcher.switching.current)
           ) {
             showWarmupToast(t("An account switch is already in progress. Try again when it finishes."), true);
             return;
@@ -707,6 +710,10 @@ function App() {
       // The target is cleared below, so an open dialog would only close Codex.
       setForceCloseConfirmOpen(false);
       if (accountId && offerSwitchLogin(accountId, err, reopenAfterLogin)) return;
+      // The switch failed, but Codex was open before and should be again.
+      if (reopenAfterLogin && !reopened) {
+        await invokeBackend("reopen_closed_codex_desktop", desktopReopenArgs(reopenAfterLogin)).catch(() => undefined);
+      }
       console.error("Failed to close Codex and switch account:", err);
       showWarmupToast(closeStarted
         ? t("Switch failed after closing Codex: {0}", formatWarmupError(err))

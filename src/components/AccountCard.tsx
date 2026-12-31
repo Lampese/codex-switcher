@@ -202,7 +202,16 @@ export function AccountCard({
     }
   };
 
+  // The active card can show another account after a switch. End a rename meant for the old one.
+  const renamingId = useRef(account.id);
+  useEffect(() => {
+    if (renamingId.current === account.id) return;
+    renamingId.current = account.id;
+    setIsEditing(false);
+  }, [account.id]);
+
   const handleRename = async () => {
+    if (renamingId.current !== account.id) return;
     const trimmed = editName.trim();
     if (trimmed && trimmed !== account.name) {
       try {
