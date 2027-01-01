@@ -1,5 +1,6 @@
 import { languageOptionName, languages, setLanguage, t, useLanguage } from "../i18n";
 import { setClockFormat, useClockFormat } from "../lib/clockFormat";
+import { setDisplayTimeZone, timeZoneChoices, useDisplayTimeZone } from "../lib/displayTimeZone";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { KEEP_MINIMIZED_STORAGE_KEY, readKeepMinimized, type DesktopReopenPreference } from "../lib/desktopReopen";
 import type { CodexClosePreference } from "../lib/codexClosePreference";
@@ -109,6 +110,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const language = useLanguage();
   const clockFormat = useClockFormat();
+  const displayTimeZone = useDisplayTimeZone();
   const languageRequest = useRef(0);
   const [languageError, setLanguageError] = useState(false);
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings | null>(null);
@@ -260,6 +262,15 @@ export function SettingsModal({
                 <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
                 <option value="h12">{t("12-hour (1:30 PM)")}</option>
                 <option value="h23">{t("24-hour (13:30)")}</option>
+              </Select>
+            </div>
+            <div className="min-w-0 space-y-1.5">
+              <label htmlFor="display-time-zone" className="block text-sm font-medium text-gray-900 dark:text-gray-100">{t("Time zone")}</label>
+              <Select id="display-time-zone" className={SELECT_CLASS_NAME} value={displayTimeZone} onChange={(event) => setDisplayTimeZone(event.target.value)}>
+                <option value="system">{desktop ? t("Follow system") : t("Follow browser")}</option>
+                {timeZoneChoices().map((zone) => (
+                  <option key={zone} value={zone}>{zone}</option>
+                ))}
               </Select>
             </div>
           </div>

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { timeZoneOptions } from "./displayTimeZone.ts";
 
 export type ClockFormat = "system" | "h12" | "h23";
 const key = "codex-switcher-clock-format";
@@ -59,7 +60,7 @@ export function clockOptions(format = current): Intl.DateTimeFormatOptions {
 }
 
 export function formatClock(date: Date): string {
-  return new Intl.DateTimeFormat(undefined, clockOptions()).format(date);
+  return new Intl.DateTimeFormat(undefined, { ...clockOptions(), ...timeZoneOptions() }).format(date);
 }
 
 // A saved HH:mm is wall time on the host. Change its notation without

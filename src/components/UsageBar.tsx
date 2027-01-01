@@ -1,5 +1,6 @@
 import { resetCountdown } from "../lib/usageTime";
 import { clockOptions } from "../lib/clockFormat";
+import { timeZoneOptions } from "../lib/displayTimeZone";
 import { t } from "../i18n";
 import type { UsageInfo } from "../types";
 import { formatProviderUsageError, formatUsageError } from "../lib/usageError";
@@ -18,6 +19,7 @@ function formatExactResetTime(resetAt: number | null | undefined): string {
     month: "short",
     day: "numeric",
     ...clockOptions(),
+    ...timeZoneOptions(),
   }).format(new Date(resetAt * 1000));
 }
 

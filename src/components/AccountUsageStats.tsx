@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
+import { timeZoneOptions } from "../lib/displayTimeZone";
 import type {
   AccountDailyUsage,
   AccountTopInvocation,
@@ -88,7 +89,7 @@ function formatGeneratedAt(value: string | null): string {
   if (diff < 60_000) return t("just now");
   if (diff < 60 * 60_000) return `${Math.floor(diff / 60_000)}${t("m ago")}`;
   if (diff < 24 * 60 * 60_000) return `${Math.floor(diff / (60 * 60_000))}${t("h ago")}`;
-  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", ...timeZoneOptions() }).format(date);
 }
 
 function dayKey(offset: number): string {

@@ -1,4 +1,5 @@
 import { clockOptions, type ClockFormat } from "./clockFormat.ts";
+import { timeZoneOptions } from "./displayTimeZone.ts";
 import type { AccountResetCredit, AccountResetCredits } from "../types";
 
 interface ResetCreditDateTimeFormatOptions {
@@ -90,6 +91,6 @@ export function formatResetCreditDateTime(
     day: "numeric",
     ...(options.compact ? {} : { year: "numeric" }),
     ...clockOptions(options.clock),
-    ...(options.timeZone ? { timeZone: options.timeZone } : {}),
+    ...(options.timeZone ? { timeZone: options.timeZone } : timeZoneOptions()),
   }).format(expiry);
 }
