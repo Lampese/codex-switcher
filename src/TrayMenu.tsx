@@ -1,6 +1,7 @@
 import { shownWindows, type ShownWindow } from "./lib/trayWindows";
 import { resetCountdown } from "./lib/usageTime";
 import { formatClock } from "./lib/clockFormat";
+import { timeZoneOptions } from "./lib/displayTimeZone";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "./i18n";
 import type {
@@ -84,7 +85,7 @@ function formatExactResetTime(
   const diff = resetAt - Math.floor(Date.now() / 1000);
 
   if (isLongWindow && diff > 86_400) {
-    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
+    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", ...timeZoneOptions() }).format(date);
   }
 
   return formatClock(date);

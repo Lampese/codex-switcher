@@ -4,6 +4,7 @@ import type { RedemptionReport } from "../hooks/useWarmupPolicy";
 import { t } from "../i18n";
 import type { AccountResetCredits } from "../types";
 import { formatResetCreditDateTime, getResetCreditDetails } from "../lib/resetCredits";
+import { useDisplayTimeZone } from "../lib/displayTimeZone";
 
 function getResetCreditsTone(expiresAt: string | null): {
   container: string;
@@ -77,6 +78,7 @@ export function ResetCreditsMenu({
   resetCredits: AccountResetCredits | null;
   unverified: boolean;
 }) {
+  const displayTimeZone = useDisplayTimeZone();
   const [isOpen, setIsOpen] = useState(false);
   const [error, setError] = useState("");
   const titleId = useId();
@@ -217,7 +219,7 @@ export function ResetCreditsMenu({
               ) : !unverified && <p role="status">{t("Checking resets…")}</p>}
             </div>
             <div className="flex shrink-0 items-center justify-end gap-2 border-t border-gray-100 px-5 py-3 sm:px-6 dark:border-gray-800 [@media(max-height:28rem)]:py-2">
-              {available.length > 0 && <p className="mr-auto text-xs text-gray-500 dark:text-gray-400">{t("Times shown in your local time")}</p>}
+              {available.length > 0 && <p className="mr-auto text-xs text-gray-500 dark:text-gray-400">{displayTimeZone === "system" ? t("Times shown in your local time") : t("Times shown in {0}", displayTimeZone)}</p>}
               <button
                 type="button"
                 onClick={close}
