@@ -319,6 +319,8 @@
   "Import results": "가져오기 결과",
   "Imported {0} account.": "{0} 계정을 가져왔습니다.",
   "Imported {0}, skipped {1} (total {2})": "총 {2}개 중 {0}개 가져옴, {1}개 건너뜀",
+  "Imported {0}, skipped {1}, failed {2} (total {3})": "총 {3}개 중 {0}개 가져옴, {1}개 건너뜀, {2}개 실패",
+  "Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline.": "간편 텍스트 가져오기는 ChatGPT 토큰을 갱신하기 위해 네트워크 연결이 필요합니다. 오프라인에서는 암호화된 전체 백업 파일을 사용하세요.",
   "Importing...": "가져오는 중...",
   "Incorrect web token. Try again.": "웹 토큰이 올바르지 않습니다. 다시 시도하세요.",
   "Installing update. Complete any system authorization prompt...": "업데이트 설치 중입니다. 시스템에서 권한을 요청하면 승인하세요…",

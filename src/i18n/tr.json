@@ -319,6 +319,8 @@
   "Import results": "İçe aktarma sonuçları",
   "Imported {0} account.": "{0} hesabı içe aktarıldı.",
   "Imported {0}, skipped {1} (total {2})": "{0} içe aktarıldı, {1} atlandı (toplam {2})",
+  "Imported {0}, skipped {1}, failed {2} (total {3})": "{0} içe aktarıldı, {1} atlandı, {2} başarısız (toplam {3})",
+  "Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline.": "Kısa metin içe aktarma, ChatGPT belirteçlerini yenilemek için ağ bağlantısı gerektirir. Çevrimdışıyken tam şifreli dosyayı içe aktarın.",
   "Importing...": "İçe aktarılıyor...",
   "Incorrect web token. Try again.": "Web erişim belirteci yanlış. Tekrar deneyin.",
   "Installing update. Complete any system authorization prompt...": "Güncelleme yükleniyor. Sistem izin isterse onaylayın…",

@@ -553,6 +553,9 @@ pub struct ImportAccountsSummary {
     pub imported_count: usize,
     /// Number of accounts skipped because they already exist.
     pub skipped_count: usize,
+    /// Why each account that could not be restored failed.
+    #[serde(default)]
+    pub failures: Vec<String>,
 }
 
 /// OAuth login information returned to frontend

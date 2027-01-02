@@ -133,6 +133,8 @@ export interface ImportAccountsSummary {
   total_in_payload: number;
   imported_count: number;
   skipped_count: number;
+  /** Why each account that could not be restored failed. */
+  failures: string[];
 }
 
 // Providers besides Codex whose accounts can be switched

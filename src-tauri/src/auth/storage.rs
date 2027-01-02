@@ -150,6 +150,16 @@ pub(crate) fn mutate_accounts_with_auth<T>(
     mutate: impl FnOnce(&mut AccountsStore) -> Result<T>,
     sync_auth: impl FnOnce(&T) -> Result<()>,
 ) -> Result<T> {
+    mutate_accounts_keeping(mutate, sync_auth, true)
+}
+
+/// Without `keeps_previous` the backup gets the new list, for a removal that should
+/// leave nothing behind. It is written first, so a failure leaves the account in place.
+fn mutate_accounts_keeping<T>(
+    mutate: impl FnOnce(&mut AccountsStore) -> Result<T>,
+    sync_auth: impl FnOnce(&T) -> Result<()>,
+    keeps_previous: bool,
+) -> Result<T> {
     let _lock = lock_accounts()?;
     let (previous, bytes) = read_accounts()?;
     let mut store = previous.clone();
@@ -159,9 +169,12 @@ pub(crate) fn mutate_accounts_with_auth<T>(
         return Ok(result);
     }
     let path = get_accounts_file()?;
-    let staged = stage(&path, &serde_json::to_vec_pretty(&store)?)
-        .context("Could not stage account changes")?;
-    if let Some(bytes) = bytes {
+    let updated = serde_json::to_vec_pretty(&store)?;
+    let staged = stage(&path, &updated).context("Could not stage account changes")?;
+    if !keeps_previous {
+        write_atomic(&accounts_backup_file()?, &updated)
+            .context("Could not remove the login from the previous account list")?;
+    } else if let Some(bytes) = bytes {
         if validate_imported_store(&previous).is_ok() {
             write_atomic(&accounts_backup_file()?, &bytes)
                 .context("Could not save the previous account list")?;
@@ -203,7 +216,7 @@ pub(crate) fn add_account_to_store(
 
 /// Remove an account by ID
 pub fn remove_account(account_id: &str) -> Result<()> {
-    mutate_accounts(|store| {
+    let remove = |store: &mut AccountsStore| {
         let initial_len = store.accounts.len();
         store.accounts.retain(|a| a.id != account_id);
 
@@ -217,7 +230,8 @@ pub fn remove_account(account_id: &str) -> Result<()> {
         }
 
         Ok(())
-    })
+    };
+    mutate_accounts_keeping(remove, |_| Ok(()), false)
 }
 
 /// Get an account by ID
