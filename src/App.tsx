@@ -494,6 +494,8 @@ function App() {
     formatError: formatWarmupError,
   });
   const isForceClosingCodex = isKillingCodex || isCompletingForceClose;
+  const isSwitchOpenRef = useRef(false);
+  isSwitchOpenRef.current = forceCloseConfirmOpen || providerCloseOpen;
   const desktopReopen = useDesktopReopen(forceCloseConfirmOpen);
   const codexClose = useCodexClosePreference(forceCloseConfirmOpen);
   const claudeReopen = useDesktopReopen(
@@ -538,6 +540,11 @@ function App() {
               : forceCloseInFlightRef.current || autoSwitcher.switching.current
           ) {
             showWarmupToast(t("An account switch is already in progress. Try again when it finishes."), true);
+            return;
+          }
+          // Keep the account the open dialog asks about.
+          if (isSwitchOpenRef.current) {
+            showWarmupToast(t("Another switch is waiting for your answer. Confirm or cancel it first."), true);
             return;
           }
           if (provider) {
@@ -707,9 +714,18 @@ function App() {
       // The target is cleared below, so an open dialog would only close Codex.
       setForceCloseConfirmOpen(false);
       if (accountId && offerSwitchLogin(accountId, err, reopenAfterLogin)) return;
+      // The switch failed, but Codex was open before and should be again.
+      let reopenError = "";
+      if (reopenAfterLogin && !reopened) {
+        try {
+          await invokeBackend("reopen_closed_codex_desktop", desktopReopenArgs(reopenAfterLogin));
+        } catch (reopenErr) {
+          reopenError = `\n${t("Codex closed{0}, but reopening failed: {1}", "", formatWarmupError(reopenErr))}`;
+        }
+      }
       console.error("Failed to close Codex and switch account:", err);
       showWarmupToast(closeStarted
-        ? t("Switch failed after closing Codex: {0}", formatWarmupError(err))
+        ? t("Switch failed after closing Codex: {0}", formatWarmupError(err)) + reopenError
         : t("Could not check running conversations, so Codex was left open and the account was not switched: {0}", formatWarmupError(err)), true);
     } finally {
       setPendingSwitchAccountId(null);
@@ -1762,7 +1778,7 @@ function App() {
       {warmupToast && (
         <div
           role={warmupToast.isError ? "alert" : "status"}
-          className={`pointer-events-none fixed bottom-24 left-1/2 z-40 w-max max-w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 rounded-lg border px-4 py-3 text-balance text-center text-sm shadow-lg [overflow-wrap:anywhere] ${
+          className={`pointer-events-none fixed bottom-24 left-1/2 z-40 w-max max-w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 whitespace-pre-line rounded-lg border px-4 py-3 text-balance text-center text-sm shadow-lg [overflow-wrap:anywhere] ${
             warmupToast.isError
               ? "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
               : "border-gray-200 bg-white text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"

@@ -80,6 +80,7 @@
   "Already redeemed": "重置券已使用",
   "Also warm up the Claude and GPT models inside Antigravity": "同时预热 Antigravity 内的 Claude 和 GPT 模型",
   "An account switch is already in progress. Try again when it finishes.": "正在切换账号，请稍候。",
+  "Another switch is waiting for your answer. Confirm or cancel it first.": "另一个切换正在等待确认，请先确认或取消。",
   "Another close or switch is in progress": "已有关闭或切换操作正在进行",
   "Antigravity CLI is not installed": "未安装 Antigravity CLI",
   "Antigravity Settings": "Antigravity 设置",

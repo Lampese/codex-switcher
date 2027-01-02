@@ -78,6 +78,7 @@
   "Already redeemed": "이미 사용함",
   "Also warm up the Claude and GPT models inside Antigravity": "Antigravity의 Claude 및 GPT 모델도 워밍업",
   "An account switch is already in progress. Try again when it finishes.": "계정 전환 중입니다. 완료 후 다시 시도하세요.",
+  "Another switch is waiting for your answer. Confirm or cancel it first.": "다른 계정 전환이 확인을 기다리고 있습니다. 먼저 확인하거나 취소하세요.",
   "Another close or switch is in progress": "다른 종료 또는 전환 작업이 진행 중입니다",
   "Antigravity CLI is not installed": "Antigravity CLI가 설치되어 있지 않습니다",
   "Antigravity Settings": "Antigravity 설정",
