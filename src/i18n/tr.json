@@ -78,6 +78,7 @@
   "Already redeemed": "Zaten kullanıldı",
   "Also warm up the Claude and GPT models inside Antigravity": "Antigravity’deki Claude ve GPT modellerini de önceden ısıt",
   "An account switch is already in progress. Try again when it finishes.": "Hesap geçişi sürüyor. Tamamlandığında tekrar deneyin.",
+  "Another switch is waiting for your answer. Confirm or cancel it first.": "Başka bir hesap geçişi yanıtınızı bekliyor. Önce onaylayın veya iptal edin.",
   "Another close or switch is in progress": "Başka bir kapatma veya geçiş işlemi sürüyor",
   "Antigravity CLI is not installed": "Antigravity CLI yüklü değil",
   "Antigravity Settings": "Antigravity ayarları",
