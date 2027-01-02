@@ -319,6 +319,8 @@
   "Import results": "インポート結果",
   "Imported {0} account.": "{0} のアカウントをインポートしました。",
   "Imported {0}, skipped {1} (total {2})": "全 {2} 件のうち {0} 件をインポート、{1} 件をスキップ",
+  "Imported {0}, skipped {1}, failed {2} (total {3})": "全 {3} 件のうち {0} 件をインポート、{1} 件をスキップ、{2} 件は失敗",
+  "Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline.": "簡易テキストの読み込みでは、ChatGPT のトークン更新にネットワーク接続が必要です。オフラインでは暗号化された完全バックアップを使ってください。",
   "Importing...": "インポート中...",
   "Incorrect web token. Try again.": "Web トークンが違います。もう一度お試しください。",
   "Installing update. Complete any system authorization prompt...": "アップデートをインストール中です。システムから許可を求められた場合は承認してください…",

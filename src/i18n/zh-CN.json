@@ -321,6 +321,8 @@
   "Import results": "导入结果",
   "Imported {0} account.": "已导入 {0} 账号。",
   "Imported {0}, skipped {1} (total {2})": "共 {2} 个账号，导入 {0} 个，跳过 {1} 个",
+  "Imported {0}, skipped {1}, failed {2} (total {3})": "共 {3} 个账号，导入 {0} 个，跳过 {1} 个，失败 {2} 个",
+  "Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline.": "导入精简文本需要联网刷新 ChatGPT 令牌。离线时可以导入完整加密文件。",
   "Importing...": "导入中…",
   "Incorrect web token. Try again.": "访问令牌有误，请重试。",
   "Installing update. Complete any system authorization prompt...": "正在安装更新，请按系统提示完成授权…",

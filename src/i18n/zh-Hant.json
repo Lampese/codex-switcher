@@ -319,6 +319,8 @@
   "Import results": "匯入結果",
   "Imported {0} account.": "已匯入 {0} 帳號。",
   "Imported {0}, skipped {1} (total {2})": "共 {2} 個帳號，已匯入 {0} 個，略過 {1} 個",
+  "Imported {0}, skipped {1}, failed {2} (total {3})": "共 {3} 個帳號，已匯入 {0} 個，略過 {1} 個，失敗 {2} 個",
+  "Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline.": "匯入精簡文字需要連線以更新 ChatGPT 權杖。離線時可以匯入完整加密檔案。",
   "Importing...": "匯入中…",
   "Incorrect web token. Try again.": "存取權杖有誤，請再試一次。",
   "Installing update. Complete any system authorization prompt...": "正在安裝更新，請按系統提示完成授權…",

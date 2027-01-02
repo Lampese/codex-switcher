@@ -319,6 +319,8 @@
   "Import results": "Resultado de la importación",
   "Imported {0} account.": "Se importó la cuenta de {0}.",
   "Imported {0}, skipped {1} (total {2})": "Importadas: {0} · Omitidas: {1} · Total: {2}",
+  "Imported {0}, skipped {1}, failed {2} (total {3})": "Importadas: {0} · Omitidas: {1} · Fallidas: {2} · Total: {3}",
+  "Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline.": "La importación de texto breve necesita conexión para renovar los tokens de ChatGPT. Sin conexión, importa el archivo cifrado completo.",
   "Importing...": "Importando...",
   "Incorrect web token. Try again.": "El token web es incorrecto. Vuelve a intentarlo.",
   "Installing update. Complete any system authorization prompt...": "Instalando la actualización. Acepta las solicitudes de autorización del sistema…",

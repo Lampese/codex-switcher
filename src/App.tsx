@@ -1083,6 +1083,20 @@ function App() {
       setIsImportingSlim(true);
       setConfigModalError(null);
       const summary = await importAccountsSlimText(configPayload);
+      if (summary.failures.length > 0) {
+        // The dialog stays open with the reasons. Trying again skips the accounts that are saved now.
+        if (request === configRequest.current) {
+          setConfigModalError([
+            ...summary.failures,
+            t("Slim import needs network access to refresh ChatGPT tokens. You can use Full encrypted file import when offline."),
+          ].join("\n"));
+        }
+        showWarmupToast(
+          t("Imported {0}, skipped {1}, failed {2} (total {3})", summary.imported_count, summary.skipped_count, summary.failures.length, summary.total_in_payload),
+          true
+        );
+        return;
+      }
       if (request === configRequest.current) closeConfigModal();
       showWarmupToast(
         t("Imported {0}, skipped {1} (total {2})", summary.imported_count, summary.skipped_count, summary.total_in_payload)
@@ -1952,7 +1966,7 @@ function App() {
                 className="block w-full h-[clamp(5rem,25dvh,12rem)] resize-none px-4 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-800 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 font-mono"
               />
               {configModalError && (
-                <div ref={configAlert} role="alert" className="p-2 [overflow-wrap:anywhere] bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
+                <div ref={configAlert} role="alert" className="p-2 whitespace-pre-line [overflow-wrap:anywhere] bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
                   {configModalError}
                 </div>
               )}
